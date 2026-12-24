@@ -719,12 +719,10 @@ def test_an_unfilled_order_is_cancelled_after_the_ttl_and_reconciled(tmp_path, c
     assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 0}
     assert rig.ex.calls("DELETE") == []
     rig.ex.sleep(40)                                                           # past the 45 s TTL
-    assert rig.t.manage() == {"orders": 1, "cancels": 1, "reconciled": 0}
+    assert rig.t.manage() == {"orders": 1, "cancels": 1, "reconciled": 1}
     (delete,) = rig.ex.calls("DELETE")
     assert delete.endpoint == "/portfolio/events/orders/" + res.order_id
     assert delete.params == {"market_ticker": TICKER}
-    assert rig.order()["status"] == "cancel_requested"
-    assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 1}
     row = rig.order()
     assert row["status"] == "canceled" and row["reconciled_at"] is not None and D(str(row["pnl"])) == 0
     assert rig.ex.balances[2] == 20
@@ -732,14 +730,16 @@ def test_an_unfilled_order_is_cancelled_after_the_ttl_and_reconciled(tmp_path, c
     assert any("reason=ttl" in m for m in messages(caplog, "cancel"))
     assert any("result=confirmed" in m for m in messages(caplog, "cancel"))
     assert len(messages(caplog, "reconcile")) == 1
+    assert len(rig.ex.calls("DELETE")) == 1, "one cancel is enough; confirming it must not send another"
 
 
-def test_the_exchange_side_expiry_is_the_backstop(tmp_path):
+def test_an_order_that_expired_on_the_exchange_is_reconciled_after_a_harmless_cancel(tmp_path):
     rig = Rig(tmp_path)
     enter(rig.t)
     rig.ex.sleep(46)                                    # Kalshi expires the order on its own
-    assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 1}
-    assert rig.ex.calls("DELETE") == [] and rig.order()["status"] == "canceled"
+    assert rig.t.manage() == {"orders": 1, "cancels": 1, "reconciled": 1}
+    assert len(rig.ex.calls("DELETE")) == 1 and rig.order()["status"] == "canceled"
+    assert rig.t.blocked() is None
 
 
 def test_cancel_reasons():
@@ -808,24 +808,61 @@ def test_a_cancel_that_loses_the_race_to_a_fill_is_handled(tmp_path):
     rig.probe.before = fill_first
     assert rig.t.manage()["cancels"] == 1               # the cancel answered 404: already gone
     row = rig.order()
-    assert row["status"] == "cancel_requested" and row["cancel_attempts"] == 1
-    rig.t.manage()
-    row = rig.order()
-    assert row["status"] == "filled" and D(str(row["filled"])) == 1
+    assert row["status"] == "filled" and D(str(row["filled"])) == 1 and row["cancel_attempts"] == 1
     assert rig.t.blocked() is None and len(rig.ex.calls("DELETE")) == 1
+    rig.t.manage()
+    assert rig.order()["status"] == "filled" and len(rig.ex.calls("DELETE")) == 1
 
 
 def test_a_slow_cancel_confirmation_does_not_trigger_a_second_cancel(tmp_path):
     rig = Rig(tmp_path)
     rig.ex.honor_expiration = False
-    rig.ex.cancel_lag_reads = 2
+    rig.ex.cancel_lag_reads = 3
     enter(rig.t)
     rig.ex.sleep(50)
     assert rig.t.manage()["cancels"] == 1
+    assert rig.order()["status"] == "cancel_requested"
     for _ in range(2):
         assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 0}
     assert rig.t.manage()["reconciled"] == 1
     assert len(rig.ex.calls("DELETE")) == 1 and rig.t.blocked() is None
+
+
+@pytest.mark.parametrize("how", ["ttl", "halt"])
+def test_an_overdue_cancel_is_sent_before_a_read_that_fails(tmp_path, how):
+    rig = Rig(tmp_path, MAX_API_ERRORS=100)
+    rig.ex.honor_expiration = False
+    res = enter(rig.t)
+    rig.ex.sleep(50 if how == "ttl" else 5)
+    if how == "halt":
+        rig.t.halt("manual")
+    rig.ex.inject("GET", "/portfolio/orders/" + res.order_id, "status", status=503, code="service_unavailable",
+                  times=30)
+    sent = len(rig.ex.log)
+    assert rig.t.manage() == {"orders": 1, "cancels": 1, "reconciled": 0}
+    first = rig.ex.log[sent]
+    assert (first.method, first.endpoint) == ("DELETE", "/portfolio/events/orders/" + res.order_id)
+    assert len(rig.ex.calls("DELETE")) == 1 and rig.ex.orders[res.order_id]["status"] == "canceled"
+    assert rig.order()["status"] == "cancel_requested", "the read failed, so nothing confirms the cancel yet"
+
+
+def test_a_cancel_that_cannot_be_confirmed_is_sent_again_after_the_recheck_wait(tmp_path):
+    rig = Rig(tmp_path, MAX_API_ERRORS=100)
+    rig.ex.honor_expiration = False
+    res = enter(rig.t)
+    rig.ex.sleep(50)
+    rig.ex.inject("GET", "/portfolio/orders/" + res.order_id, "status", status=503, code="service_unavailable",
+                  times=30)
+    assert rig.t.manage() == {"orders": 1, "cancels": 1, "reconciled": 0}
+    rig.ex.sleep(5)
+    assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 0}
+    rig.ex.sleep(11)                                                           # 16 s since the cancel
+    assert rig.t.manage() == {"orders": 1, "cancels": 1, "reconciled": 0}
+    assert len(rig.ex.calls("DELETE")) == 2 and rig.order()["cancel_attempts"] == 2
+    rig.ex.faults.clear()
+    rig.ex.sleep(16)
+    assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 1}
+    assert rig.order()["status"] == "canceled" and rig.t.blocked() is None
 
 
 def test_repeated_cancel_failures_halt_trading(tmp_path):
@@ -841,7 +878,8 @@ def test_repeated_cancel_failures_halt_trading(tmp_path):
     assert rig.halt_text().startswith("cancel_failed") and len(rig.ex.calls("DELETE")) == 3
     rig.ex.faults.clear()
     rig.t.manage()
-    assert rig.order()["status"] == "cancel_requested"
+    row = rig.order()
+    assert row["status"] == "canceled" and row["reconciled_at"] is not None, "halted, but still cancelling"
 
 
 def test_an_unexpected_exception_in_manage_halts_and_does_not_raise(tmp_path):

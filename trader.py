@@ -747,6 +747,7 @@ class Trader:
 
     def _advance(self, client, row, now, blocked, summary):
         status = row["status"]
+        cancelled = False
         if status in ("submitting", "unknown"):
             order = self._resolve_unknown(client, row, now)
             if order is None:
@@ -756,12 +757,30 @@ class Trader:
             else:
                 row, _ = self._apply_order(client, row, order, now)
         elif status in ("resting", "partial", "cancel_requested"):
-            order = self._read_order(client, row, now)
+            if status != "cancel_requested" and row["exchange_order_id"]:
+                reason = self._cancel_reason(row, now, blocked)
+                if reason:
+                    # A cancel needs only the order id we hold, so it goes out before the read: a read that
+                    # fails or hangs must not delay it.
+                    self._cancel(client, row, reason, now)
+                    summary["cancels"] += 1
+                    row, cancelled = self._reload(row), True
+            try:
+                order = self._read_order(client, row, now)
+            except kc.KalshiError as exc:
+                _log(logging.WARNING, "error", ticker=row["ticker"], stage="read_order", error=exc)
+                if status == "cancel_requested":
+                    # The pending cancel cannot be confirmed; send it again once the recheck wait is over.
+                    reason = self._cancel_reason(row, now, blocked)
+                    if reason:
+                        self._cancel(client, row, reason, now)
+                        summary["cancels"] += 1
+                return
             if order is None:
                 return
-            row, _ = self._apply_order(client, row, order, now)
+            row, _ = self._apply_order(client, row, order, now, cancel_on_problem=not cancelled)
         if row["status"] in ("resting", "partial", "cancel_requested"):
-            reason = self._cancel_reason(row, now, blocked)
+            reason = None if cancelled else self._cancel_reason(row, now, blocked)
             if reason:
                 self._cancel(client, row, reason, now)
                 summary["cancels"] += 1
@@ -796,9 +815,9 @@ class Trader:
                  client_order_id=row["client_order_id"])
         return None
 
-    def _apply_order(self, client, row, order, now):
+    def _apply_order(self, client, row, order, now, cancel_on_problem=True):
         """Fold an order read back from Kalshi into the row. Returns (row, problem); a side/price/size
-        mismatch halts trading and cancels the order."""
+        mismatch halts trading and, unless a cancel was just sent, cancels the order."""
         cid, ticker = row["client_order_id"], row["ticker"]
         problem = kc.order_problem(order, ticker, row["outcome"], row["price_cents"], row["contracts"])
         if problem:
@@ -834,7 +853,7 @@ class Trader:
             if status == "canceled" and "status" in fields:
                 _log(logging.INFO, "cancel", ticker=ticker, order_id=row["exchange_order_id"], result="confirmed",
                      filled=fill)
-        if problem and row["status"] in ("resting", "partial", "cancel_requested"):
+        if cancel_on_problem and problem and row["status"] in ("resting", "partial", "cancel_requested"):
             self._cancel(client, row, "order_mismatch", now)
             row = self._reload(row)
         return row, problem
@@ -871,7 +890,8 @@ class Trader:
         _log(logging.INFO, "cancel", ticker=ticker, order_id=oid, reason=reason, result=result, attempt=attempts,
              client_order_id=cid)
         if attempts >= MAX_CANCEL_ATTEMPTS:
-            self.halt("cancel_failed", "%s: the order still reads as open after %d cancel requests" % (ticker, attempts))
+            self.halt("cancel_failed", "%s: the order is not confirmed cancelled after %d cancel requests"
+                      % (ticker, attempts))
 
     def _cancel_failed(self, row, attempts, exc):
         self._set_row(row, cancel_attempts=attempts)
