@@ -93,7 +93,8 @@ Run it on Railway, not on a PC: Kalshi rejects signed requests more than 30 s of
 ### Halts (always on)
 Trading stops, resting orders are cancelled and nothing new is sent until `python trader.py resume`. The reason is in the log (`trade halt | reason=...`) and in `trader.py status`.
 - Credentials or permission rejected (401, 403), a bad configuration, not enough money (`insufficient_balance`, `insufficient_shard_balance`), or this computer's clock being more than `MAX_CLOCK_SKEW_S` off Kalshi's (`clock_skew`: signed requests would be refused, so nothing is signed).
-- `MAX_API_ERRORS` unexplained errors or timeouts in a row, or any API error it does not recognise.
+- `MAX_API_ERRORS` unexplained errors or timeouts in a row from the same call (a success of a different call does not reset the count), or any API error it does not recognise.
+- Before every live entry it asks Kalshi for the orders on that market. An order there that is not cancelled-with-nothing-filled and that this bot's database did not write (a wiped database, another process) halts trading (`unowned_orders`).
 - An order whose side, price or size read back differently from what was sent (`order_mismatch`), an order status it does not know, or a cancel that will not take.
 - Reconcile, after every market, checks the fills and the balance against the books: fills the bot did not place (`unknown_fill`), fills that do not add up, a balance that stays off by more than the tolerance for 2 minutes (`balance_mismatch`), or a filled market still unsettled 10 minutes after the close.
 - Optional: `MAX_CONSECUTIVE_LOSSES`.
