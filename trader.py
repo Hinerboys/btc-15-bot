@@ -249,7 +249,7 @@ class Trader:
         self._clock, self._sleep = clock, sleep
         self._client = None
         self._ready = False
-        self._errors = 0
+        self._errors = {}
         self._unsaved_halt = None
         self._last_skip = {}
 
@@ -357,7 +357,7 @@ class Trader:
         """Clear the halt (not the KILL_SWITCH env var) and restart the consecutive-loss count."""
         self._set_state("halt", "")
         self._set_state("loss_reset_at", iso(self._now()))
-        self._unsaved_halt, self._errors = None, 0
+        self._unsaved_halt, self._errors = None, {}
         _log(logging.WARNING, "resume")
 
     def kill(self):
@@ -371,26 +371,28 @@ class Trader:
     # ---- API calls with the error policy
 
     def _api(self, fn, *args, auth=True, expect=(), **kwargs):
-        """Call the client. Failures are counted or halt trading per risk.classify_error, then re-raised.
-        `expect` lists HTTP statuses the caller handles itself (no policy applied)."""
+        """Call the client. Failures are counted per operation or halt trading per risk.classify_error, then
+        re-raised. A success clears only that operation's count, so one that keeps failing still halts while
+        others succeed. `expect` lists HTTP statuses the caller handles itself (no policy applied)."""
+        op = getattr(fn, "__name__", "api")
         try:
             out = fn(*args, **kwargs)
         except kc.KalshiError as exc:
             if not (isinstance(exc, kc.KalshiAPIError) and exc.status in expect):
-                self._apply_policy(exc)
+                self._apply_policy(exc, op)
             raise
         if auth:
-            self._errors = 0
+            self._errors.pop(op, None)
         return out
 
-    def _apply_policy(self, exc):
+    def _apply_policy(self, exc, op="api"):
         action, reason = risk.classify_error(exc)
         if action == "halt":
             self.halt(reason, str(exc))
         elif action in ("count", "unknown"):
-            self._errors += 1
-            if self._errors >= self.settings.max_api_errors:
-                self.halt("repeated_api_errors", "%d in a row, last: %s: %s" % (self._errors, reason, exc))
+            n = self._errors[op] = self._errors.get(op, 0) + 1
+            if n >= self.settings.max_api_errors:
+                self.halt("repeated_api_errors", "%s failed %d times in a row, last: %s: %s" % (op, n, reason, exc))
         return action, reason
 
     # ---- entry

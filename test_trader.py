@@ -527,13 +527,24 @@ def test_a_lost_reply_leaves_the_order_unknown_and_it_is_never_resent(tmp_path, 
 def test_repeated_api_errors_halt_trading(tmp_path):
     rig = Rig(tmp_path)
     rig.ex.inject("POST", "/portfolio/events/orders", "timeout")
-    assert enter(rig.t).status == "unknown"                                    # error 1
+    assert enter(rig.t).status == "unknown"                                    # create_order: 1 error
     rig.ex.inject("GET", "/portfolio/orders", "status", status=503, code="service_unavailable", times=30)
+    rig.t.manage()                                                             # list_orders: error 1
     rig.t.manage()                                                             # error 2
     assert rig.t.blocked() is None
-    rig.t.manage()                                                             # error 3
+    rig.t.manage()                                                             # error 3: the same operation
     assert rig.t.blocked() == "halted" and rig.halt_text().startswith("repeated_api_errors")
     assert enter(rig.t, NEXT_TICKER).reason == "halted"
+
+
+def test_a_failing_operation_halts_even_while_other_calls_succeed(tmp_path):
+    rig = Rig(tmp_path, MAX_API_ERRORS=2)
+    rig.ex.inject("GET", "/portfolio/balance", "status", status=503, code="service_unavailable", times=30)
+    assert enter(rig.t).status == "error"               # the orders read succeeds, the balance read fails
+    assert rig.t.blocked() is None
+    assert enter(rig.t).status == "error"               # the orders read succeeded again in between
+    assert rig.t.blocked() == "halted" and rig.halt_text().startswith("repeated_api_errors")
+    assert rig.ex.creates() == []
 
 
 def test_a_successful_call_resets_the_error_count(tmp_path):
