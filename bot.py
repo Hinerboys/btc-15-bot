@@ -1,4 +1,5 @@
-"""BTC 15 Bot main loop. Paper only: records one Mastermind prediction per Kalshi 15-minute market and grades it.
+"""BTC 15 Bot main loop. Records one Mastermind prediction per Kalshi 15-minute market and grades it. Paper only unless
+TRADE_SIGNAL and LIVE are both set (see live_hook.py and the README's Trading section).
 
 Each prediction is stored with what is needed to measure edge later: the Kalshi order book at decision time, Coinbase
 spot and its age, the distance to the strike and the model version (see store.py). A market that gets no prediction is
@@ -14,6 +15,7 @@ from datetime import timedelta
 import capture
 import capture_config as cfg
 import feeds
+import live_hook
 import scoring
 import store
 
@@ -64,7 +66,9 @@ def predict(market, closes, results, now, spot=None):
 
 
 def hand_to_trader(decision):
-    """TRADER HOOK - deliberately a no-op. This bot is paper only and places no orders.
+    """TRADER HOOK - hands the decision to live_hook.on_decision. With TRADE_SIGNAL unset (off) that does nothing: this
+    bot then places no orders. live_hook picks the direction, applies its timing guard and calls trader.py, whose
+    guards alone decide whether an order is paper or real.
 
     Called once for every newly saved prediction (UP, DOWN or STAY), after the prediction and its decision snapshot
     are stored, with a dict holding:
@@ -80,7 +84,7 @@ def hand_to_trader(decision):
           Kalshi's traded volume and open interest for the market
     It runs synchronously inside the 20-second cycle, so it must return quickly. Exceptions are logged and swallowed.
     """
-    return None
+    return live_hook.on_decision(decision)
 
 
 def skip(conn, markets, code, detail, at):
@@ -154,6 +158,15 @@ def decide(conn, pending, results, clock):
 
 
 def cycle(conn, now=None):
+    """One pass of the bot, then the trader's housekeeping, which runs even when the pass fails: orders already on
+    Kalshi must still be cancelled and reconciled whatever TRADE_SIGNAL says and however the predictions are doing."""
+    try:
+        predict_and_grade(conn, now)
+    finally:
+        live_hook.manage()
+
+
+def predict_and_grade(conn, now=None):
     if now is None:
         feeds.CLOCK.sync_if_due()
         clock = feeds.CLOCK.now
@@ -209,6 +222,7 @@ def main():
             capture.start()
         except Exception:
             LOG.exception("snapshot capture could not start; predictions continue without it")
+    live_hook.startup()
     while True:
         try:
             if conn is None:

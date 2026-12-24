@@ -1,5 +1,6 @@
 import logging
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -10,11 +11,36 @@ import pytest
 
 import bot
 import feeds
+import live_hook
+import risk
 import scoring
 import store
+import trader as tr
 from pgtest import conn, db_url  # noqa: F401
 
 T0 = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+
+
+class Housekeeping:
+    """Stands in for trader.manage, so that no test of the bot reaches the real trader or its tables."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def manage(self, now=None):
+        self.calls += 1
+        return {"orders": 0, "cancels": 0, "reconciled": 0}
+
+
+@pytest.fixture(autouse=True)
+def trading(monkeypatch):
+    """The bot as deployed without the new variables: trading off. Returns the trader.manage stand-in."""
+    for name in ("TRADE_SIGNAL", "SPOT_STRIKE_MIN_DISTANCE", "MAX_SECONDS_SINCE_OPEN"):
+        monkeypatch.delenv(name, raising=False)
+    fake = Housekeeping()
+    monkeypatch.setattr(tr, "manage", fake.manage)
+    monkeypatch.setattr(tr, "_default", None)  # whatever a test builds there is dropped afterwards
+    return fake
 
 
 def test_due_window():
@@ -77,8 +103,11 @@ def test_skip_logs_the_reason_and_never_raises(monkeypatch, caplog):
     assert "skip log write failed | T2" in caplog.text
 
 
-def test_the_shipped_trader_hook_does_nothing():
+def test_the_trader_hook_does_nothing_while_trading_is_off(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(live_hook, "_import_trader", lambda: loaded.append(1))
     assert bot.hand_to_trader({"ticker": "T", "decision": "UP"}) is None
+    assert loaded == [], "with TRADE_SIGNAL unset the trading code is not even imported"
 
 
 # --- the main loop ---------------------------------------------------------------------------------------------
@@ -100,13 +129,14 @@ class FakeConn:
         self.closed = True
 
 
-def run_main(monkeypatch, connect, cycle, naps=3, capture_start=None):
+def run_main(monkeypatch, connect, cycle, naps=3, capture_start=None, startup=lambda: None):
     """Run bot.main() with everything outside it faked; it stops after `naps` sleeps."""
     monkeypatch.setattr(store, "connect", connect)
     monkeypatch.setattr(store, "init", lambda conn: None)
     monkeypatch.setattr(store, "register_model_version", lambda *args: None)
     monkeypatch.setattr(feeds.CLOCK, "sync", lambda *args, **kw: False)
     monkeypatch.setattr(bot, "cycle", cycle)
+    monkeypatch.setattr(live_hook, "startup", startup)
     monkeypatch.setattr(bot.cfg, "CAPTURE_ENABLED", capture_start is not None)
     if capture_start is not None:
         monkeypatch.setattr(bot.capture, "start", capture_start)
@@ -169,6 +199,13 @@ def test_a_capture_thread_that_cannot_start_does_not_stop_predictions(monkeypatc
 
     run_main(monkeypatch, FakeConn, lambda conn: cycles.append(conn), naps=2, capture_start=no_capture)
     assert len(cycles) == 2 and "snapshot capture could not start" in caplog.text
+
+
+def test_the_trading_setup_is_reported_once_before_the_first_cycle(monkeypatch):
+    events = []
+    run_main(monkeypatch, FakeConn, lambda conn: events.append("cycle"), naps=2,
+             startup=lambda: events.append("startup"))
+    assert events == ["startup", "cycle", "cycle"]
 
 
 # --- a whole cycle against a real PostgreSQL, with the network faked ---------------------------------------------
@@ -439,3 +476,84 @@ def test_the_cycle_leaves_no_transaction_open(ready, net, trader):
     net.open_markets = []  # nothing pending: the no-decision path must not leave one either
     run_cycle(ready, net, 20)
     assert ready.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_IDLE
+
+
+# --- the trader in the cycle ------------------------------------------------------------------------------------
+
+REAL_MANAGE = tr.manage  # the autouse fixture replaces tr.manage; a test that needs the real one puts this back
+
+
+def paper_trader(net):
+    """A paper Trader on the test schema (through DATABASE_URL), whose clock is the fake network's."""
+    return tr.Trader(risk.Settings.from_env({}), clock=lambda: net.now.timestamp())
+
+
+@pytest.mark.parametrize("signal", [None, "off", "scorer", "spot_vs_strike", "nonsense"])
+def test_every_cycle_gives_the_trader_exactly_one_housekeeping_call(ready, net, trader, trading, monkeypatch, signal):
+    if signal is not None:
+        monkeypatch.setenv("TRADE_SIGNAL", signal)
+    run_cycle(ready, net)   # a cycle that predicts
+    assert trading.calls == 1
+    run_cycle(ready, net, 20)   # one with nothing new to do
+    assert trading.calls == 2
+    net.open_markets = []
+    run_cycle(ready, net, 40)   # one with no market at all
+    assert trading.calls == 3
+
+
+def test_the_housekeeping_runs_even_when_the_cycle_fails(ready, net, trading):
+    net.fail["kalshi_markets"] = feeds.FeedError("kalshi_unavailable", "both hosts failed")
+    with pytest.raises(feeds.FeedError):
+        run_cycle(ready, net)
+    assert trading.calls == 1
+
+
+def test_a_failing_trader_housekeeping_cannot_stop_the_cycle(ready, net, trader, monkeypatch, caplog):
+    def exploding(now=None):
+        raise RuntimeError("trader exploded")
+
+    monkeypatch.setattr(tr, "manage", exploding)
+    run_cycle(ready, net)
+    assert count(ready, "predictions") == 1 and "trade hook | manage failed" in caplog.text
+
+
+def test_a_trader_that_cannot_be_imported_cannot_stop_predictions(ready, net, monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "trader", None)
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")   # the hook would trade this decision, if it could
+    run_cycle(ready, net)
+    assert count(ready, "predictions") == 1 and count(ready, "snapshots") == 1
+    assert "cannot be imported" in caplog.text
+
+
+def test_a_deploy_without_the_new_variables_records_no_order(ready, net, monkeypatch, caplog):
+    monkeypatch.setattr(tr, "manage", REAL_MANAGE)
+    monkeypatch.setattr(tr, "_default", paper_trader(net))
+    run_cycle(ready, net)
+    assert count(ready, "predictions") == 1 and count(ready, "trader_orders") == 0
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_the_scorers_stay_is_not_traded(ready, net, monkeypatch):
+    monkeypatch.setattr(tr, "manage", REAL_MANAGE)
+    monkeypatch.setattr(tr, "_default", paper_trader(net))
+    monkeypatch.setenv("TRADE_SIGNAL", "scorer")
+    run_cycle(ready, net)
+    [pred] = fetch(ready, "SELECT decision FROM predictions")
+    assert pred["decision"] == "STAY" and count(ready, "trader_orders") == 0
+
+
+def test_a_cycle_turns_the_spot_against_the_strike_into_a_paper_order(ready, net, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(tr, "manage", REAL_MANAGE)
+    monkeypatch.setattr(tr, "_default", paper_trader(net))
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")   # spot 50080 against the strike 50000 gives UP
+    run_cycle(ready, net)
+    [order] = fetch(ready, "SELECT * FROM trader_orders")
+    assert (order["ticker"], order["mode"], order["status"], order["direction"], order["outcome"],
+            order["book_side"], order["price_cents"], order["contracts"]) == (
+        TICKER, "paper", "paper", "UP", "yes", "bid", 49, 1)
+    assert order["exchange_order_id"] is None
+    assert "trade signal | ticker=%s | signal=spot_vs_strike | direction=UP | scorer=STAY" % TICKER in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    run_cycle(ready, net, 20)
+    assert count(ready, "trader_orders") == 1 and count(ready, "predictions") == 1
