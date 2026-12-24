@@ -76,6 +76,9 @@ SCHEMA = (
         cancel_requested_at TEXT,
         mismatch_since TEXT
     )""",
+    # at most one live order may be open: the database refuses a second one, whatever the code does
+    """CREATE UNIQUE INDEX IF NOT EXISTS trader_one_open_live ON trader_orders (mode)
+        WHERE mode = 'live' AND reconciled_at IS NULL""",
     """CREATE TABLE IF NOT EXISTS trader_fills (
         fill_id TEXT PRIMARY KEY,
         client_order_id TEXT NOT NULL,
@@ -150,6 +153,23 @@ def _seconds(value):
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
         return None
     return float(value)
+
+
+def _older(age, elapsed):
+    """An age in seconds made older by `elapsed`; anything that is not a plain number is left as it is."""
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return age
+    return age + elapsed
+
+
+def _has_exposure(order):
+    """True unless Kalshi shows the order as cancelled with nothing filled."""
+    if str(order.get("status") or "").lower() != "canceled":
+        return True
+    try:
+        return Decimal(str(order.get("fill_count_fp") or "0")) > 0
+    except (InvalidOperation, ValueError):
+        return True
 
 
 def _clean(value):
@@ -466,7 +486,8 @@ class Trader:
                 if status == "halted":
                     return EntryResult("halted", reason, ticker, cid, mode=mode)
                 return self._skip(ticker, reason, mode)
-            return self._enter_live(ticker, direction.upper(), outcome, cid, limit, now)
+            return self._enter_live(ticker, direction.upper(), outcome, cid, limit, now,
+                                    (spot_age_s, quote_age_s, best_bid, best_ask))
         return self._enter_paper(ticker, direction.upper(), outcome, cid, limit, now, close_dt)
 
     def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before):
@@ -525,7 +546,7 @@ class Trader:
         _log(logging.WARNING, "error", ticker=ticker, reason=reason, action=action, error=exc)
         return EntryResult(status, reason, ticker, cid, "", "live")
 
-    def _enter_live(self, ticker, direction, outcome, cid, limit, now):
+    def _enter_live(self, ticker, direction, outcome, cid, limit, now, ages):
         s = self.settings
         try:
             client = self._get_client()
@@ -541,14 +562,31 @@ class Trader:
                     LOG.warning("trade error | ticker=%s | market is on exchange_index %s but KALSHI_EXCHANGE_INDEX is %s",
                                 ticker, market.get("exchange_index"), s.exchange_index)
                 return self._skip(ticker, problem, "live")
+            known = self._api(client.list_orders, ticker=ticker)
             balance = self._api(client.get_balance, s.exchange_index, force=True)["dollars"]
         except kc.KalshiError as exc:
             return self._failure(ticker, cid, exc)
+
+        # Kalshi is the source of truth: an order here that this database did not write (a wiped database, another
+        # process) means the market is not ours alone, so stop rather than stack a second order on it.
+        unowned = [o for o in known if _has_exposure(o)]
+        if unowned:
+            self.halt("unowned_orders", "Kalshi already shows %d order(s) on %s that this database does not know "
+                      "about, e.g. %s" % (len(unowned), ticker, unowned[0].get("order_id")))
+            return EntryResult("halted", "unowned_orders", ticker, cid, "", "live")
 
         cost = Decimal(limit * s.contracts) / 100
         if balance < cost:
             self.halt("insufficient_funds", "balance $%s is below the $%s cost of one entry" % (balance, cost))
             return EntryResult("halted", "insufficient_funds", ticker, cid, "", "live")
+        # the preflight calls took time: judge the caller's ages and the time to the close again, as of now
+        later = self._now()
+        elapsed = max(0.0, (later - now).total_seconds())
+        problem = risk.check_entry(s, direction, limit, _older(ages[0], elapsed), _older(ages[1], elapsed),
+                                   ages[2], ages[3], (close_dt - later).total_seconds())
+        if problem:
+            return self._skip(ticker, problem, "live")
+        now = later
         expiration_ts = risk.order_expiry(now.timestamp(), close_dt.timestamp(), s)
         try:
             kc.order_body(ticker, outcome, limit, s.contracts, cid, exchange_index=s.exchange_index,
@@ -560,10 +598,17 @@ class Trader:
         row = self._new_row(ticker, direction, outcome, cid, limit, "live", "submitting", now,
                             datetime.fromtimestamp(expiration_ts, timezone.utc), close_dt, balance)
         if not self._insert(row):
-            return self._skip(ticker, "already_attempted", "live")
+            # the unique index also refuses a second open live order for another market
+            same = self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s", (ticker,))
+            return self._skip(ticker, "already_attempted" if same else "other_market_open", "live")
         _log(logging.INFO, "order", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
              price_cents=limit, yes_price_cents=row["yes_price_cents"], contracts=s.contracts, status="submitting",
              client_order_id=cid, balance=balance)
+        blocked = self.blocked()          # the kill switch may have been thrown while the preflight ran
+        if blocked:
+            self._set_row(row, status="rejected", reconciled_at=iso(self._now()),
+                          error=("blocked before sending: %s" % blocked)[:300])
+            return EntryResult("halted", blocked, ticker, cid, "", "live")
         try:
             resp = self._api(client.create_order, ticker, outcome, limit, s.contracts, cid,
                              expiration_ts=expiration_ts)
@@ -575,7 +620,15 @@ class Trader:
             self._set_row(row, status="unknown", error=("%s: %s" % (type(exc).__name__, exc))[:300])
             self.halt("unexpected_%s" % type(exc).__name__, str(exc))
             return EntryResult("unknown", "unexpected_%s" % type(exc).__name__, ticker, cid, "", "live")
-        return self._after_create(client, row, resp)
+        try:
+            return self._after_create(client, row, resp)
+        except Exception as exc:
+            # Kalshi accepted the order and handling the reply failed: the order may be resting, so this is not an
+            # error "nothing sent". The row stays as it was written and manage() resolves it.
+            LOG.exception("trade error | ticker=%s | unexpected %s after the order was accepted", ticker,
+                          type(exc).__name__)
+            self.halt("unexpected_%s" % type(exc).__name__, str(exc))
+            return EntryResult("unknown", "unexpected_%s" % type(exc).__name__, ticker, cid, "", "live")
 
     def _market_problem(self, market, close_dt, now):
         s = self.settings

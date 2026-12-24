@@ -225,8 +225,8 @@ def test_live_up_rests_one_post_only_yes_bid(tmp_path, caplog):
     assert D(str(row["balance_before"])) == 20 and row["reconciled_at"] is None
     assert row["expires_at"] == at(T0 + 145) and row["close_time"] == at(T0 + 900)
     assert [(r.method, r.endpoint) for r in rig.ex.log if r.endpoint != "/exchange/status"] == [
-        ("GET", "/markets/" + TICKER), ("GET", "/portfolio/balance"), ("POST", "/portfolio/events/orders"),
-        ("GET", "/portfolio/orders/" + res.order_id)]
+        ("GET", "/markets/" + TICKER), ("GET", "/portfolio/orders"), ("GET", "/portfolio/balance"),
+        ("POST", "/portfolio/events/orders"), ("GET", "/portfolio/orders/" + res.order_id)]
     assert any("status=submitting" in m for m in messages(caplog, "order"))
     assert any("status=resting" in m for m in messages(caplog, "order"))
 
@@ -281,24 +281,118 @@ def test_one_attempt_per_market_even_across_restarts_and_directions(tmp_path):
 
 def test_a_lost_database_cannot_double_order(tmp_path):
     rig = Rig(tmp_path)
-    first = enter(rig.t)
+    enter(rig.t)
     rig.sql("DELETE FROM trader_orders")
-    res = enter(rig.t)                                  # same deterministic client_order_id
-    assert (res.status, res.reason) == ("unknown", "order_already_exists")
-    assert len(rig.ex.orders) == 1
-    rig.t.manage()
-    row = rig.order()
-    assert (row["status"], row["exchange_order_id"]) == ("resting", first.order_id)
+    res = enter(rig.t)                                  # Kalshi still shows the first order
+    assert (res.status, res.reason) == ("halted", "unowned_orders")
+    assert len(rig.ex.creates()) == 1 and rig.sql("SELECT 1 AS one FROM trader_orders") == []
+    assert rig.halt_text().startswith("unowned_orders")
+
+
+def test_an_unowned_filled_order_blocks_the_opposite_side_too(tmp_path):
+    rig = Rig(tmp_path)
+    first = enter(rig.t)
+    rig.ex.fill(first.order_id)
+    rig.sql("DELETE FROM trader_orders")
+    res = enter(rig.t, direction="DOWN", limit=46)
+    assert (res.status, res.reason) == ("halted", "unowned_orders")
+    assert len(rig.ex.creates()) == 1
+
+
+def test_a_cancelled_unfilled_order_on_the_market_is_not_exposure(tmp_path):
+    rig = Rig(tmp_path)
+    first = enter(rig.t)
+    rig.client.cancel_order(first.order_id, TICKER)
+    rig.sql("DELETE FROM trader_orders")
+    assert enter(rig.t).status == "placed"
+    assert len(rig.ex.creates()) == 2
+
+
+def test_an_orders_read_that_fails_is_not_trusted_as_empty(tmp_path):
+    rig = Rig(tmp_path)
+    rig.ex.inject("GET", "/portfolio/orders", "status", status=503, code="service_unavailable", times=30)
+    res = enter(rig.t)
+    assert not res.accepted and rig.ex.creates() == []
+    assert rig.sql("SELECT 1 AS one FROM trader_orders") == []
 
 
 def test_a_lost_insert_race_sends_nothing(tmp_path):
     rig = Rig(tmp_path)
     rig.seed(ticker=TICKER, mode="paper", status="paper", reconciled=T0)
-    real = rig.t._q
-    rig.t._q = lambda sql, params=(): [] if "SELECT 1 AS one" in sql else real(sql, params)
+    real, seen = rig.t._q, []
+
+    def hide_once(sql, params=()):
+        if "SELECT 1 AS one" in sql and not seen:
+            seen.append(1)
+            return []
+        return real(sql, params)
+
+    rig.t._q = hide_once
     res = enter(rig.t)
     assert (res.status, res.reason) == ("skipped", "already_attempted")
     assert rig.ex.creates() == []
+
+
+def test_the_database_refuses_a_second_open_live_order(tmp_path):
+    rig = Rig(tmp_path)
+    rig.seed(ticker="KXBTC15M-OPEN", status="resting", filled=0)
+    real, seen = rig.t._q, []
+
+    def hide_the_open_row_once(sql, params=()):
+        if "AND reconciled_at IS NULL" in sql and not seen:
+            seen.append(1)
+            return []
+        return real(sql, params)
+
+    rig.t._q = hide_the_open_row_once
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("skipped", "other_market_open")
+    assert rig.ex.creates() == [] and rig.sql("SELECT 1 AS one FROM trader_orders WHERE ticker = ?", (TICKER,)) == []
+
+
+def test_a_kill_switch_thrown_during_the_preflight_stops_the_send(tmp_path):
+    rig = Rig(tmp_path)
+
+    def before(method, endpoint):
+        if endpoint == "/portfolio/balance":
+            rig.sql("INSERT INTO trader_state (name, value, updated_at) VALUES ('kill_switch', '1', 'now')")
+
+    rig.probe.before = before
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("halted", "kill_switch")
+    assert rig.ex.creates() == []
+    row = rig.order()
+    assert row["status"] == "rejected" and row["reconciled_at"] is not None
+
+
+def test_ages_are_judged_again_after_a_slow_preflight(tmp_path):
+    rig = Rig(tmp_path)
+
+    def before(method, endpoint):
+        if endpoint == "/portfolio/balance":
+            rig.ex.sleep(10)
+
+    rig.probe.before = before
+    res = enter(rig.t, spot=8, quote=1)                 # fresh when called, 18 s old by the time it would be sent
+    assert (res.status, res.reason) == ("skipped", "spot_stale")
+    assert rig.ex.creates() == [] and rig.sql("SELECT 1 AS one FROM trader_orders") == []
+
+
+def test_a_failure_after_the_order_was_accepted_is_unknown_and_resolved_by_manage(tmp_path):
+    rig = Rig(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("reply handling broke")
+
+    rig.t._after_create = boom
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("unknown", "unexpected_RuntimeError")
+    assert len(rig.ex.creates()) == 1 and rig.order()["status"] == "submitting"
+    assert rig.halt_text().startswith("unexpected_RuntimeError")
+    rig.t.manage()                                      # reads the order back by client_order_id; the halt cancels it
+    row = rig.order()
+    assert row["exchange_order_id"] and row["status"] in ("cancel_requested", "canceled")
+    assert not rig.ex.resting()
 
 
 def test_one_market_at_a_time(tmp_path):

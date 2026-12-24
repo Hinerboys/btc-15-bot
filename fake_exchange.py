@@ -486,7 +486,7 @@ class FakeExchange:
         status = market["status"]
         if status != "active" and not (status == "initialized" and self.accept_preopen):
             return self._error(409, "market_inactive", "the market is %s" % status)
-        if cid and any(o["client_order_id"] == cid for o in self.orders.values()):
+        if cid and any(o["client_order_id"] == cid and o["status"] == "resting" for o in self.orders.values()):
             return self._error(409, "order_already_exists", "client_order_id is already in use")
 
         count = D(body["count"])
