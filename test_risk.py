@@ -26,15 +26,14 @@ def test_defaults_are_paper_and_conservative():
     assert s.min_seconds_to_close == 60
 
 
-@pytest.mark.parametrize("text,expected", [("1", True), ("true", True), ("YES", True), ("on", True),
-                                           ("0", False), ("", False), ("false", False), ("No", False),
-                                           ("off", False)])
+@pytest.mark.parametrize("text,expected", [("1", True), ("0", False), ("", False), ("false", False),
+                                           ("No", False), ("off", False)])
 def test_live_flag_values(text, expected):
     assert risk.Settings.from_env({"LIVE": text}).live is expected
 
 
-@pytest.mark.parametrize("text", ["maybe", "2", "enabled"])
-def test_live_typo_is_an_error_not_silently_paper_or_live(text):
+@pytest.mark.parametrize("text", ["maybe", "2", "enabled", "true", "TRUE", "YES", "on", "1 1", "11"])
+def test_live_must_be_exactly_one_so_a_typo_is_an_error_not_silently_paper_or_live(text):
     with pytest.raises(ValueError, match="LIVE"):
         risk.Settings.from_env({"LIVE": text})
 
@@ -235,12 +234,12 @@ def test_balance_tolerance_scales_with_contracts():
 
 # ---- error policy
 
-def api(status, code, message="m"):
-    return kc.KalshiAPIError(status, code, message, None, "POST", "/x")
+def api(status, code, message="m", details=None):
+    return kc.KalshiAPIError(status, code, message, details, "POST", "/x")
 
 
 @pytest.mark.parametrize("exc,expected", [
-    (kc.ClockSkewError(44.0), ("count", "clock_skew")),
+    (kc.ClockSkewError(44.0), ("halt", "clock_skew")),
     (kc.KalshiOutcomeUnknown("x"), ("unknown", "outcome_unknown")),
     (kc.KalshiNetworkError("x"), ("count", "network_error")),
     (kc.KalshiConfigError("x"), ("halt", "config_error")),
@@ -256,6 +255,9 @@ def api(status, code, message="m"):
     (api(409, "order_already_exists"), ("unknown", "order_already_exists")),
     (api(409, "order_in_progress"), ("unknown", "order_in_progress")),
     (api(400, "invalid_order", "post only order would cross the book"), ("skip", "post_only_would_cross")),
+    (api(400, "invalid_order", "invalid order", "post only cross"), ("skip", "post_only_would_cross")),
+    (api(400, "invalid_order", "invalid order", "POST_ONLY_CROSS"), ("skip", "post_only_would_cross")),
+    (api(400, "invalid_order", "invalid order", "bad expiration"), ("halt", "unexpected_invalid_order")),
     (api(400, "invalid_order", "something else"), ("halt", "unexpected_invalid_order")),
     (api(404, "market_not_found"), ("count", "market_not_found")),
     (api(503, "service_unavailable"), ("count", "server_error")),

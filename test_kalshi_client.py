@@ -426,8 +426,64 @@ def test_post_only_crossing_is_refused_not_filled():
     ex, client = make_exchange()
     with pytest.raises(kc.KalshiAPIError) as info:
         place(client, "yes", 49, cid="cross")                  # yes ask is 49
-    assert info.value.code == "invalid_order" and "cross" in info.value.message
+    assert info.value.code == "invalid_order" and info.value.details == "post only cross"
     assert ex.positions == {} and ex.orders == {}
+
+
+def redirecting_client(status=307):
+    def redirect(method, url, resp):
+        if "/exchange/" in url:
+            return                       # let the clock check through
+        resp.status_code = status
+        resp.headers["Location"] = "https://elsewhere.example" + url.split("/trade-api/v2", 1)[1]
+
+    ex = FakeExchange(key=ed_key())
+    return ex, kc.KalshiClient(KEY_ID, ed_key(), session=Mutate(ex, redirect), clock=ex.clock, sleep=ex.sleep)
+
+
+def test_a_redirect_is_never_followed_because_it_would_replay_the_signed_request():
+    # the fake exchange fails the test if any request is sent without allow_redirects=False
+    ex, client = redirecting_client()
+    with pytest.raises(kc.KalshiOutcomeUnknown, match="redirect"):
+        place(client, cid="r")
+    assert len(ex.creates()) == 1
+    with pytest.raises(kc.KalshiOutcomeUnknown, match="redirect"):
+        client.cancel_order("order-1", TICKER)
+    with pytest.raises(kc.KalshiNetworkError, match="redirect"):
+        client.get_balance(2)
+    assert len(ex.calls("GET", "/portfolio/balance")) == 1, "a redirect on a read is not retried"
+
+
+@pytest.mark.parametrize("call,endpoint", [
+    (lambda c: c.list_orders(ticker=TICKER), "/portfolio/orders"),
+    (lambda c: c.list_fills(ticker=TICKER), "/portfolio/fills"),
+    (lambda c: c.list_positions(ticker=TICKER), "/portfolio/positions"),
+])
+def test_a_list_reply_without_its_list_is_an_error_not_an_empty_list(call, endpoint):
+    body = {}
+
+    def replace(method, url, resp):
+        if url.endswith(endpoint):
+            resp._content = json.dumps(body).encode()
+
+    ex = FakeExchange(key=ed_key())
+    client = kc.KalshiClient(KEY_ID, ed_key(), session=Mutate(ex, replace), clock=ex.clock, sleep=ex.sleep)
+    with pytest.raises(kc.KalshiNetworkError, match="not trusted"):
+        call(client)
+    body.update(cursor="")
+    with pytest.raises(kc.KalshiNetworkError, match="not trusted"):
+        call(client)
+    body.update(orders=None, fills=None, market_positions=None)       # a Go backend may send null for empty
+    assert call(client) == []
+    body.update(orders={}, fills="x", market_positions=1)
+    with pytest.raises(kc.KalshiNetworkError, match="not trusted"):
+        call(client)
+
+
+@pytest.mark.parametrize("key_id,shown", [("abcdefgh-1234-ijkl", "abcd...ijkl"), ("abcd1234", "ab...34"),
+                                          ("abcdefghij", "ab...ij"), ("abc", "***"), ("", "***")])
+def test_a_short_key_id_is_never_shown_whole(key_id, shown):
+    assert kc.mask_key_id(key_id) == shown
 
 
 def test_a_2xx_that_is_not_json_is_unknown_for_a_write_and_an_error_for_a_read():

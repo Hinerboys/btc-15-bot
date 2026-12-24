@@ -276,7 +276,8 @@ def auth_headers(key_id, key, method, signed_path, now_ms):
 
 def mask_key_id(key_id):
     s = str(key_id or "")
-    return s if len(s) <= 8 else s[:4] + "..." + s[-4:]
+    n = min(4, len(s) // 4)
+    return s[:n] + "..." + s[-n:] if n else "***"
 
 
 # ---- HTTP plumbing -------------------------------------------------------------------------------------
@@ -426,7 +427,7 @@ class KalshiClient:
                 headers.update(auth_headers(self._key_id, self._key, method, signed_path, sent * 1000))
             try:
                 resp = self._session.request(method, url, params=params, data=payload, headers=headers,
-                                             timeout=self._timeout)
+                                             timeout=self._timeout, allow_redirects=False)
             except requests.RequestException as exc:
                 if write:
                     raise KalshiOutcomeUnknown("%s %s: no response (%s); the request may have been processed"
@@ -440,8 +441,14 @@ class KalshiClient:
                 if server is not None:
                     self._note_skew(sent, server)
             status = resp.status_code
-            if status < 400:
+            if status < 300:
                 return resp
+            if status < 400:
+                # following a redirect would replay the signed request and its credentials somewhere else
+                message = "%s %s: unexpected redirect (HTTP %s); not followed" % (method, endpoint, status)
+                if write:
+                    raise KalshiOutcomeUnknown(message)
+                raise KalshiNetworkError(message)
             error = _api_error(resp, method, endpoint)
             if status == 401 and error.code == "header_timestamp_expired":
                 self._clock_ok_until = 0.0
@@ -485,7 +492,12 @@ class KalshiClient:
         items, cursor = [], None
         for _ in range(max_pages):
             data = self._request("GET", endpoint, params=dict(params, limit=limit, cursor=cursor))
-            items.extend(data.get(key) or [])
+            page = data.get(key, False)
+            if page is None:
+                page = []         # an empty Go slice can arrive as null
+            if not isinstance(page, list):
+                raise KalshiNetworkError("%s: the reply has no %r list, so it is not trusted as empty" % (endpoint, key))
+            items.extend(page)
             cursor = data.get("cursor")
             if not cursor:
                 return items

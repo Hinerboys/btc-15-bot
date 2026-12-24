@@ -242,7 +242,8 @@ class FakeExchange:
 
     # ---- HTTP entry point
 
-    def request(self, method, url, params=None, data=None, headers=None, timeout=None):
+    def request(self, method, url, params=None, data=None, headers=None, timeout=None, allow_redirects=True):
+        assert allow_redirects is False, "a signed request must never follow a redirect"
         headers = dict(headers or {})
         base = kc.HOSTS[self.env]["write" if method != "GET" else "read"]
         assert url.startswith(base), "%s %s must go to %s" % (method, url, base)
@@ -505,7 +506,7 @@ class FakeExchange:
             crosses = False
         if crosses:
             assert body.get("post_only"), "the fake does not model taker fills; send post_only"
-            return self._error(400, "invalid_order", "post only order would cross the book")
+            return self._error(400, "invalid_order", "invalid order", "post only cross")
 
         self._seq += 1
         order_id = "order-%d" % self._seq

@@ -21,7 +21,7 @@ Unset means the default shown. An invalid value is an error that names the varia
 
 | Variable | Default | What it does |
 |---|---|---|
-| `LIVE` | off | `1` (or `true`, `yes`, `on`) places real orders. Unset or `0` is paper. Anything else is an error. |
+| `LIVE` | off | Exactly `1` places real orders. Unset, empty or `0` is paper. Anything else (including `true`, `yes`, `on`) is an error and the trader refuses to run, so a typo never trades. |
 | `KILL_SWITCH` | off | Any value except empty, `0`, `false`, `no` or `off` blocks entries and cancels resting orders. |
 | `KALSHI_ENV` | `prod` | `prod` or `demo`. Demo and prod keys and money are separate. |
 | `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY` | unset | The API key, with read and write permission. The private key is the PEM text (real line breaks, or written as `\n`, with or without quotes). Never a file in the repo, never logged. Ed25519 and RSA keys both work. |
@@ -92,7 +92,7 @@ Run it on Railway, not on a PC: Kalshi rejects signed requests more than 30 s of
 
 ### Halts (always on)
 Trading stops, resting orders are cancelled and nothing new is sent until `python trader.py resume`. The reason is in the log (`trade halt | reason=...`) and in `trader.py status`.
-- Credentials or permission rejected (401, 403), a bad configuration, or not enough money (`insufficient_balance`, `insufficient_shard_balance`).
+- Credentials or permission rejected (401, 403), a bad configuration, not enough money (`insufficient_balance`, `insufficient_shard_balance`), or this computer's clock being more than `MAX_CLOCK_SKEW_S` off Kalshi's (`clock_skew`: signed requests would be refused, so nothing is signed).
 - `MAX_API_ERRORS` unexplained errors or timeouts in a row, or any API error it does not recognise.
 - An order whose side, price or size read back differently from what was sent (`order_mismatch`), an order status it does not know, or a cancel that will not take.
 - Reconcile, after every market, checks the fills and the balance against the books: fills the bot did not place (`unknown_fill`), fills that do not add up, a balance that stays off by more than the tolerance for 2 minutes (`balance_mismatch`), or a filled market still unsettled 10 minutes after the close.

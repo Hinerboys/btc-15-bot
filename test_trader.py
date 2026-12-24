@@ -541,13 +541,12 @@ def test_missing_credentials_is_an_error_not_an_order(tmp_path):
     assert ok.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 0, "error": "no_credentials"}
 
 
-def test_a_slow_clock_stops_entries_loudly_and_repeated_failures_halt(tmp_path, caplog):
+def test_a_slow_clock_halts_loudly_before_anything_is_signed(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger="btc15.trader")
     rig = Rig(tmp_path)
     rig.ex.local_offset = -44.0
-    for _ in range(3):
-        res = enter(rig.t)
-        assert (res.status, res.reason) == ("error", "clock_skew")
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("halted", "clock_skew")
     assert rig.ex.creates() == [] and rig.sql("SELECT * FROM trader_orders") == []
     assert all(r.endpoint in ("/exchange/status",) or r.endpoint.startswith("/markets") for r in rig.ex.log)
     assert any("behind" in m for m in messages(caplog, "error"))

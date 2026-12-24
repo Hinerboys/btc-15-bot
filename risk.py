@@ -7,6 +7,7 @@ price for UP, the NO price for DOWN. best_bid and best_ask are the YES book's be
 """
 import math
 import os
+import re
 from dataclasses import dataclass
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,7 @@ from zoneinfo import ZoneInfo
 import kalshi_client as kc
 
 ET = ZoneInfo("America/New_York")
-_TRUE = {"1", "true", "yes", "on"}
+_TRUE = {"1"}          # only the literal 1 turns real-money trading on
 _FALSE = {"", "0", "false", "no", "off"}
 _OFF = {"", "0", "off", "none", "no", "false"}
 
@@ -71,7 +72,7 @@ class Settings:
 
         live_text = (raw("LIVE") or "").lower()
         if live_text not in _TRUE | _FALSE:
-            raise ValueError("LIVE must be 1/true/yes/on or 0/false/no/off, got %r" % live_text)
+            raise ValueError("LIVE must be exactly 1 (real orders) or 0/empty (paper), got %r" % live_text)
         kill_text = (raw("KILL_SWITCH") or "").lower()
         kalshi_env = (raw("KALSHI_ENV") or d.env).lower()
         if kalshi_env not in kc.HOSTS:
@@ -237,16 +238,23 @@ FUNDS_CODES = {"insufficient_balance", "insufficient_shard_balance"}
 EXISTS_CODES = {"order_already_exists", "order_in_progress"}
 
 
+def _post_only_cross(exc):
+    """Kalshi answers a post-only cross with 400 invalid_order and the reason in details ("post only cross")."""
+    text = re.sub(r"[_-]+", " ", "%s %s" % (exc.message or "", exc.details or "")).lower()
+    return "post" in text and "cross" in text
+
+
 def classify_error(exc):
     """(action, reason) for an exception from KalshiClient.
 
     skip    - nothing was placed and nothing is wrong with us (market paused, rate limited, would cross)
     count   - transient; the trader halts after MAX_API_ERRORS in a row
-    halt    - stop trading until an operator resumes (auth failure, insufficient funds, anything unexpected)
+    halt    - stop trading until an operator resumes (clock skew, auth failure, insufficient funds, anything
+              unexpected)
     unknown - a write may have been processed; read the order back by client_order_id, never resend
     """
     if isinstance(exc, kc.ClockSkewError):
-        return "count", "clock_skew"
+        return "halt", "clock_skew"
     if isinstance(exc, kc.KalshiOutcomeUnknown):
         return "unknown", "outcome_unknown"
     if isinstance(exc, kc.KalshiNetworkError):
@@ -265,7 +273,7 @@ def classify_error(exc):
             return "skip", code
         if code in EXISTS_CODES:
             return "unknown", code
-        if code == "invalid_order" and "cross" in (exc.message or "").lower():
+        if code == "invalid_order" and _post_only_cross(exc):
             return "skip", "post_only_would_cross"
         if code == "market_not_found" or exc.status >= 500:
             return "count", "server_error" if exc.status >= 500 else code
