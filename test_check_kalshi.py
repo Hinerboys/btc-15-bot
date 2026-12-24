@@ -500,7 +500,73 @@ def test_a_test_order_that_gets_filled_is_reported_and_stops_the_test():
     run.go("--place-test-orders")
     assert run.code == 1
     assert "was FILLED, so a position exists" in run.text
+    assert "POSITION HELD" in run.text and "filled 1.00 contract(s)" in run.text
     assert len(run.ex.creates()) == 1 and "!!!" not in run.text
+
+
+def test_a_test_order_that_fills_in_part_before_the_cancel_still_reports_the_position_and_stops():
+    # Kalshi then shows the order as canceled, so only fill_count_fp tells that contracts were bought
+    run = Run()
+
+    def fill_part_before_cancel(method, endpoint):
+        if method == "DELETE" and not run.ex.fills:
+            run.ex.fill(endpoint.rsplit("/", 1)[1], "0.40")
+
+    run.probe.before = fill_part_before_cancel
+    run.go("--place-test-orders")
+    assert run.code == 1, run.text
+    assert [o["status"] for o in run.ex.orders.values()] == ["canceled"] and run.ex.resting() == []
+    assert run.ex.positions[TICKER]["yes"] == D("0.40")
+    assert "YES 1c bid was FILLED, so a position exists: 0.40 contract(s) on %s" % TICKER in run.text
+    assert "fill_count_fp 0.40" in run.text and "cancel confirmed: status" not in run.text
+    assert "POSITION HELD" in run.text and "filled 0.40 contract(s)" in run.text
+    assert "stopping after the YES test" in run.text
+    assert len(run.ex.creates()) == 1, "the NO leg must not be sent"
+    assert "!!!" not in run.text and "0 failures" not in run.text
+
+
+def test_an_unreadable_fill_count_on_a_cancelled_order_is_a_failure_that_stops_the_test():
+    run = Run()
+
+    def drop_the_fill_count(method, endpoint, resp):
+        if method == "GET" and endpoint.startswith("/portfolio/orders/") and resp.status_code == 200:
+            payload = resp.json()
+            if payload["order"]["status"] == "canceled":
+                payload["order"].pop("fill_count_fp")
+                resp._content = json.dumps(payload).encode()
+
+    run.probe.after = drop_the_fill_count
+    run.go("--place-test-orders")
+    assert run.code == 1, run.text
+    assert "no readable fill_count_fp" in run.text and "a fill cannot be ruled out" in run.text
+    assert "cancel confirmed: status" not in run.text and "POSITION HELD" not in run.text
+    assert len(run.ex.creates()) == 1 and run.ex.resting() == [] and "!!!" not in run.text
+
+
+def test_a_clean_cancel_reports_the_zero_fill_count():
+    run = Run().go("--place-test-orders")
+    assert run.code == 0, run.text
+    assert "YES 1c bid cancel confirmed: status canceled, fill_count_fp 0.00" in run.text
+    assert "NO 1c bid cancel confirmed: status canceled, fill_count_fp 0.00" in run.text
+    assert "POSITION HELD" not in run.text
+
+
+def test_the_cleanup_reports_a_fill_it_finds():
+    run = Run()
+    armed = [True]
+
+    def fill_then_crash(method, endpoint):
+        if armed[0] and method == "GET" and endpoint.startswith("/portfolio/orders/"):
+            armed[0] = False
+            run.ex.fill("order-1", "0.40")
+            raise RuntimeError("boom")
+
+    run.probe.before = fill_then_crash
+    run.go("--place-test-orders")
+    assert run.code == 1
+    assert "cleanup: cancelling test order chk:%d:yes" % RUN_TS in run.text
+    assert "YES 1c bid was FILLED, so a position exists: 0.40 contract(s)" in run.text
+    assert "POSITION HELD" in run.text and run.ex.resting() == [] and len(run.ex.creates()) == 1
 
 
 def test_a_create_reply_that_shows_a_fill_is_a_failure():

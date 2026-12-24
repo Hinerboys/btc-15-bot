@@ -7,7 +7,8 @@
 KALSHI_ENV=demo checks the demo exchange. Run it from Railway, whose clock is right, not from a PC whose clock
 drifts: Kalshi rejects requests signed more than 30 s off. Do not run it while the bot is trading live.
 The credentials come only from KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY and are never printed.
-Exit status: 0 all checks passed, 1 a check failed, 2 a test order may still be resting (cancel it by hand).
+Exit status: 0 all checks passed, 1 a check failed (including a test order that filled: you then hold a position),
+2 a test order may still be resting (cancel it by hand).
 """
 import argparse
 import json
@@ -56,6 +57,17 @@ def explain(exc):
 
 def money(value):
     return "$" + format(value, ".2f")
+
+
+def fill_count(order):
+    """An order's fill_count_fp as a Decimal, or None when it is missing or not a number."""
+    value = (order or {}).get("fill_count_fp")
+    if value in (None, ""):
+        return None
+    try:
+        return kc.dec(value)
+    except ValueError:
+        return None
 
 
 def market_close_ts(market):
@@ -133,7 +145,14 @@ class Check:
 
     def finish(self):
         stray = [e for e in self.entries if not e["done"]]
+        held = [e for e in self.entries if e["held"]]
         self.out("")
+        if held:
+            self.out("POSITION HELD: a test order was filled, so you now own contracts you did not mean to buy "
+                     "(1 cent each at most):")
+            for e in held:
+                self.out("  %s | %s | client_order_id %s | filled %s" % (e["ticker"], e["label"], e["cid"], e["held"]))
+            self.out("  Look at Kalshi (Portfolio, Positions). It settles with the market like any other position.")
         if stray:
             self.out("!!! A TEST ORDER MAY STILL BE RESTING. Cancel it by hand in Kalshi (Portfolio, Orders):")
             for e in stray:
@@ -270,7 +289,7 @@ class Check:
             self.out("    body " + json.dumps(body))
             self.out("    then GET %s/portfolio/orders/<order_id>: expect status resting, same side and price" % read)
             self.out("    then DELETE %s/portfolio/events/orders/<order_id>?market_ticker=%s, and read it back: expect "
-                     "status canceled" % (write, ticker))
+                     "status canceled and fill_count_fp 0 (a fill stops the check)" % (write, ticker))
         if self.args.test_preopen:
             self.out(" 3. pre-open test: the same 1 cent YES bid on the next market while it is not yet open")
         self.out("")
@@ -321,7 +340,8 @@ class Check:
         """Rest, read back, cancel and confirm the cancel of one 1 cent bid. True when every step held."""
         label = label or "%s 1c bid" % outcome.upper()
         cid, expiration, _ = self.order_args(ticker, outcome, tag, closes)
-        entry = {"ticker": ticker, "cid": cid, "order_id": None, "done": False, "error": None}
+        entry = {"ticker": ticker, "cid": cid, "order_id": None, "done": False, "error": None, "label": label,
+                 "held": None}
         self.entries.append(entry)
         if not self.submit(entry, outcome, expiration, label, strict):
             return False
@@ -395,15 +415,29 @@ class Check:
             self.say("OK", "%s cancel accepted: reduced_by %s" % (label, kc.dec(resp.get("reduced_by"))))
         order = self.read_until(entry, lambda o: o.get("status") in ("canceled", "executed"))
         state = None if order is None else order.get("status")
-        if state == "canceled":
-            entry["done"] = True
-            self.say("OK", "%s cancel confirmed: status canceled" % label)
-            return True
-        if state == "executed":
-            entry["done"] = True
-            self.say("FAIL", "%s was FILLED, so a position exists: look at your Kalshi portfolio" % label)
+        if state not in ("canceled", "executed"):
+            self.say("FAIL", "%s: cancel not confirmed (status %s)" % (label, state))
             return False
-        self.say("FAIL", "%s: cancel not confirmed (status %s)" % (label, state))
+        entry["done"] = True    # nothing rests any more; whether it filled first is judged next
+        if self.filled(entry, order):
+            return False
+        self.say("OK", "%s cancel confirmed: status canceled, fill_count_fp %s" % (label, fill_count(order)))
+        return True
+
+    def filled(self, entry, order):
+        """True, after a FAIL line, when a test order that no longer rests was filled (a position exists) or when its
+        fill count cannot be read, so a fill cannot be ruled out. The check then sends no further order."""
+        count = fill_count(order)
+        if order.get("status") == "executed" or (count is not None and count > 0):
+            entry["held"] = "%s contract(s)" % count if count else "an unknown number of contracts"
+            self.say("FAIL", "%s was FILLED, so a position exists: %s on %s (status %s, fill_count_fp %s). Look at your "
+                     "Kalshi portfolio" % (entry["label"], entry["held"], entry["ticker"], order.get("status"),
+                                           order.get("fill_count_fp")))
+            return True
+        if count is None:
+            self.say("FAIL", "%s: the cancelled order has no readable fill_count_fp (%r), so a fill cannot be ruled "
+                     "out: look at your Kalshi portfolio" % (entry["label"], order.get("fill_count_fp")))
+            return True
         return False
 
     def preopen(self, closes):
@@ -489,6 +523,7 @@ class Check:
         order = self.read_until(entry, lambda o: o.get("status") in ("canceled", "executed"))
         if order is not None and order.get("status") in ("canceled", "executed"):
             entry["done"] = True
+            self.filled(entry, order)
 
 
 def build_parser():
