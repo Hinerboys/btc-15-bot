@@ -216,11 +216,12 @@ class _Db:
 @dataclass(frozen=True)
 class EntryResult:
     """What enter() did. status is one of:
-    placed   a live order was accepted (resting or filled)
+    placed   a live order was accepted and the read-back shows it resting, part filled or filled
     paper    the intent was recorded; nothing was sent
     skipped  a guard said no and nothing was sent; the bot may call again next cycle
     halted   the kill switch or a halt is on, or this entry just caused one
-    rejected Kalshi refused the order; this market is done
+    rejected Kalshi refused the order, or cancelled it the moment it was placed (reason canceled_on_placement,
+             nothing filled); this market is done
     unknown  the order may exist; manage() will resolve it, do not enter again
     error    nothing was sent (database or credentials problem)
     """
@@ -686,9 +687,25 @@ class Trader:
             _log(logging.WARNING, "fill", ticker=ticker, order_id=order_id, filled=fill,
                  note="filled at placement despite post_only")
         problem = self._verify_placed(client, row) or problem
+        row = self._reload(row)
         if problem:
             return EntryResult("halted", "order_mismatch", ticker, cid, order_id, "live")
-        return EntryResult("placed", "", ticker, cid, order_id, "live")
+        return self._verified_result(row)
+
+    def _verified_result(self, row):
+        """The EntryResult for an accepted order, from the status its read-back left in the row (not from the
+        create reply: Kalshi can cancel an order the moment it is placed)."""
+        ticker, cid, order_id = row["ticker"], row["client_order_id"], row["exchange_order_id"]
+        status = row["status"]
+        if status in ("resting", "partial", "filled"):
+            return EntryResult("placed", "", ticker, cid, order_id, "live")
+        if status == "canceled":
+            if (num(row["filled"]) or Decimal(0)) > 0:
+                return EntryResult("placed", "canceled_after_partial_fill", ticker, cid, order_id, "live")
+            _log(logging.WARNING, "order", ticker=ticker, status="canceled", reason="canceled_on_placement",
+                 order_id=order_id, client_order_id=cid)
+            return EntryResult("rejected", "canceled_on_placement", ticker, cid, order_id, "live")
+        return EntryResult("unknown", "unconfirmed", ticker, cid, order_id, "live")  # manage() resolves it
 
     def _verify_placed(self, client, row):
         """Read the order back now and check side, price and size. Returns the problem text, or None."""

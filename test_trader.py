@@ -599,6 +599,56 @@ def test_an_echoed_client_order_id_that_differs_halts(tmp_path):
     assert rig.t.manage()["cancels"] == 1, "a halted trader cancels what it left resting"
 
 
+def test_an_order_cancelled_by_kalshi_on_placement_is_rejected_not_placed(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="btc15.trader")
+    rig = Rig(tmp_path)
+
+    def cancel_at_once(method, endpoint, resp):
+        if method == "POST" and resp.status_code == 201:
+            rig.ex._cancel(rig.ex.orders[resp.json()["order_id"]])
+
+    rig.probe.after = cancel_at_once
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("rejected", "canceled_on_placement") and not res.accepted
+    assert res.order_id == "order-1" and rig.order()["status"] == "canceled" and rig.t.blocked() is None
+    assert any("reason=canceled_on_placement" in m for m in messages(caplog, "order"))
+    assert rig.t.manage() == {"orders": 1, "cancels": 0, "reconciled": 1}, "the row closes on the next manage"
+    assert rig.order()["reconciled_at"] is not None and rig.ex.balances[2] == 20
+    assert enter(rig.t).reason == "already_attempted" and len(rig.ex.creates()) == 1
+
+
+def test_a_partly_filled_order_that_kalshi_cancels_is_still_a_position(tmp_path):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=3)
+
+    def fill_some_and_cancel(method, endpoint, resp):
+        if method == "POST" and resp.status_code == 201:
+            order_id = resp.json()["order_id"]
+            rig.ex.fill(order_id, 1)
+            rig.ex._cancel(rig.ex.orders[order_id])
+
+    rig.probe.after = fill_some_and_cancel
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("placed", "canceled_after_partial_fill")
+    row = rig.order()
+    assert row["status"] == "canceled" and D(str(row["filled"])) == 1 and row["reconciled_at"] is None
+
+
+def test_an_accepted_order_that_cannot_be_confirmed_is_unknown_not_placed(tmp_path):
+    rig = Rig(tmp_path)
+    rig.ex.new_order_404_reads = 5
+
+    def without_counts(method, endpoint, resp):
+        if method == "POST" and resp.status_code == 201:
+            body = {k: v for k, v in resp.json().items() if k not in ("fill_count", "remaining_count")}
+            resp._content = json.dumps(body).encode()
+
+    rig.probe.after = without_counts
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("unknown", "unconfirmed") and res.order_id == "order-1"
+    assert rig.order()["status"] == "unknown"
+    assert enter(rig.t).status == "skipped", "an unconfirmed order is never entered again"
+
+
 def test_new_orders_that_are_not_readable_yet_are_tolerated(tmp_path):
     rig = Rig(tmp_path)
     rig.ex.new_order_404_reads = 2
