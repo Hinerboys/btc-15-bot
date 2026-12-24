@@ -76,7 +76,8 @@ SCHEMA = (
         error TEXT,
         cancel_attempts INTEGER NOT NULL DEFAULT 0,
         cancel_requested_at TEXT,
-        mismatch_since TEXT
+        mismatch_since TEXT,
+        mismatch_kind TEXT
     )""",
     # at most one live order may be open: the database refuses a second one, whatever the code does
     """CREATE UNIQUE INDEX IF NOT EXISTS trader_one_open_live ON trader_orders (mode)
@@ -99,6 +100,12 @@ SCHEMA = (
         value TEXT,
         updated_at TEXT NOT NULL
     )""",
+)
+
+# Columns added after their table first shipped. CREATE TABLE IF NOT EXISTS leaves an existing table as it was, so
+# each (table, column, type) is added when missing; running this again changes nothing.
+COLUMNS_ADDED_LATER = (
+    ("trader_orders", "mismatch_kind", "TEXT"),
 )
 
 
@@ -214,6 +221,19 @@ class _Db:
         cur.execute(sql, params)
         return cur
 
+    def add_missing_columns(self, columns):
+        """Add each (table, column, type) the table lacks. Safe to repeat and to run in two processes at once."""
+        for table, column, kind in columns:
+            if self.lite:
+                have = {r[1] for r in self.run("PRAGMA table_info(%s)" % table).fetchall()}
+            else:
+                have = {r[0] for r in self.run(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = %s", (table,)).fetchall()}
+            if column not in have:      # checked first: ALTER TABLE takes a lock even when it changes nothing
+                self.run("ALTER TABLE %s ADD COLUMN %s%s %s" % (table, "" if self.lite else "IF NOT EXISTS ",
+                                                                column, kind))
+
 
 @dataclass(frozen=True)
 class EntryResult:
@@ -277,6 +297,7 @@ class Trader:
             if not self._ready:
                 for ddl in SCHEMA:
                     db.run(ddl)
+                db.add_missing_columns(COLUMNS_ADDED_LATER)
                 conn.commit()
                 self._ready = True
             yield db
@@ -507,7 +528,7 @@ class Trader:
             "expires_at": iso(expires) if expires else None, "close_time": iso(close_dt) if close_dt else None,
             "balance_before": balance_before, "result": None, "cost": None, "fees": None, "payout": None,
             "pnl": None, "reconciled_at": None, "error": None, "cancel_attempts": 0,
-            "cancel_requested_at": None, "mismatch_since": None,
+            "cancel_requested_at": None, "mismatch_since": None, "mismatch_kind": None,
         }
 
     def _live_gate(self, now):
@@ -922,17 +943,25 @@ class Trader:
     # ---- reconcile
 
     def _mismatch(self, row, now, kind, detail):
-        """Record a mismatch; True once it has outlasted the grace period and halted trading."""
+        """Record a mismatch; True once it has outlasted the grace period and halted trading. Each kind has its
+        own clock: a different kind starts a new one instead of inheriting the time the last one began."""
         since = parse_time(row.get("mismatch_since"))
-        if since is None:
-            self._set_row(row, mismatch_since=iso(now))
-            row["mismatch_since"] = iso(now)
+        if since is None or row.get("mismatch_kind") != kind:
+            self._set_row(row, mismatch_since=iso(now), mismatch_kind=kind)
+            row["mismatch_since"], row["mismatch_kind"] = iso(now), kind
             _log(logging.WARNING, "reconcile", ticker=row["ticker"], waiting=kind, detail=detail)
             return False
         if (now - since).total_seconds() < RECONCILE_GRACE_S:
             return False
         self.halt(kind, "%s %s: %s" % (row["ticker"], row["client_order_id"], detail))
         return True
+
+    def _clear_mismatch(self, row, kind):
+        """A check that passes again ends its own pending mismatch; another kind's clock keeps running."""
+        if row.get("mismatch_kind") == kind:
+            self._set_row(row, mismatch_since=None, mismatch_kind=None)
+            row["mismatch_since"] = row["mismatch_kind"] = None
+            _log(logging.INFO, "reconcile", ticker=row["ticker"], cleared=kind)
 
     @staticmethod
     def _fill_totals(fills, outcome):
@@ -974,6 +1003,7 @@ class Trader:
             if not self._mismatch(row, now, "fills_mismatch", detail):
                 return
             return self._finish(row, ours, summary, now, issue="fills_mismatch")
+        self._clear_mismatch(row, "fills_mismatch")
 
         cost, fees = self._fill_totals(ours, row["outcome"])
         result, payout = None, Decimal(0)
@@ -1012,7 +1042,7 @@ class Trader:
                      row["outcome"], kc.dec(fill.get("count_fp")), kc.dec(price), kc.dec(fill.get("fee_cost")),
                      bool(fill.get("is_taker")), fill.get("created_time"), iso(now)))
         self._set_row(row, result=result, cost=cost, fees=fees, payout=payout, pnl=pnl, reconciled_at=iso(now),
-                      mismatch_since=None, error=issue or row.get("error"))
+                      mismatch_since=None, mismatch_kind=None, error=issue or row.get("error"))
         summary["reconciled"] += 1
         _log(logging.ERROR if issue else logging.INFO, "reconcile", ticker=row["ticker"], status=row["status"],
              outcome=row["outcome"], filled=row["filled"], result=result, cost=cost, fees=fees, payout=payout,

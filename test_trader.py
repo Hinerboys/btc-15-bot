@@ -1057,6 +1057,81 @@ def test_fills_that_do_not_add_up_halt_after_the_grace_period(tmp_path):
     assert rig.halt_text().startswith("fills_mismatch")
 
 
+def test_a_different_kind_of_mismatch_starts_its_own_grace_period(tmp_path):
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    rig.ex.balances[2] += 5
+    rig.t.manage()
+    first = rig.order()
+    assert first["mismatch_kind"] == "balance_mismatch" and first["mismatch_since"] is not None
+    rig.ex.sleep(100)
+    rig.ex.fills.clear()                                # now the fills do not add up either
+    rig.t.manage()
+    second = rig.order()
+    assert second["mismatch_kind"] == "fills_mismatch" and second["mismatch_since"] != first["mismatch_since"]
+    rig.ex.sleep(30)                                    # 130 s after the balance mismatch began, 30 s after this
+    assert rig.t.manage()["reconciled"] == 0 and rig.t.blocked() is None
+    rig.ex.sleep(100)
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] == "fills_mismatch" and rig.halt_text().startswith("fills_mismatch")
+
+
+def test_a_check_that_passes_again_clears_its_clock(tmp_path):
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(5)
+    fills = list(rig.ex.fills)
+    rig.ex.fills.clear()
+    rig.t.manage()
+    assert rig.order()["mismatch_kind"] == "fills_mismatch"
+    rig.ex.sleep(60)
+    rig.ex.fills.extend(fills)                          # the fills show up after all
+    rig.t.manage()
+    row = rig.order()
+    assert row["mismatch_since"] is None and row["mismatch_kind"] is None and row["reconciled_at"] is None
+    rig.ex.sleep(40)
+    rig.ex.fills.clear()                                # and vanish again: a new mismatch, a new clock
+    rig.t.manage()
+    assert rig.order()["mismatch_kind"] == "fills_mismatch"
+    rig.ex.sleep(30)                                    # 130 s after the first mismatch began, 30 s after this
+    assert rig.t.manage()["reconciled"] == 0 and rig.t.blocked() is None
+    rig.ex.sleep(100)
+    assert rig.t.manage()["reconciled"] == 1 and rig.order()["error"] == "fills_mismatch"
+
+
+def test_a_finished_order_keeps_no_mismatch_clock(tmp_path):
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    rig.ex.balances[2] += 5
+    rig.t.manage()
+    assert rig.order()["mismatch_kind"] == "balance_mismatch"
+    rig.ex.sleep(121)
+    assert rig.t.manage()["reconciled"] == 1
+    row = rig.order()
+    assert row["error"] == "balance_mismatch" and row["mismatch_since"] is None and row["mismatch_kind"] is None
+
+
+def test_a_table_from_before_mismatch_kind_gains_the_column_and_keeps_its_rows(tmp_path):
+    rig = Rig(tmp_path)
+    legacy = tr.SCHEMA[0].replace(",\n        mismatch_kind TEXT", "")
+    assert "mismatch_kind" not in legacy
+    rig.sql("DROP TABLE trader_orders")
+    rig.sql(legacy)
+    rig.seed()
+    for _ in range(3):                                  # every later start finds the column and changes nothing
+        with rig.trader()._db():
+            pass
+    assert rig.sql("SELECT client_order_id, mismatch_kind FROM trader_orders") == [
+        {"client_order_id": "seed-1", "mismatch_kind": None}]
+
+
 def test_a_fill_from_another_order_halts_at_once(tmp_path):
     rig = Rig(tmp_path)
     res = enter(rig.t)
