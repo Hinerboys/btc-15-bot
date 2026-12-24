@@ -36,6 +36,10 @@ def zulu(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _unix(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
 def money(value, places=4):
     return format(D(value).quantize(D(1).scaleb(-places)), "f")
 
@@ -421,9 +425,11 @@ class FakeExchange:
         return self._resp(200, {"order": view})
 
     def _list_fills(self, params):
+        since = params.get("min_ts")
         items = [f for f in self.fills
                  if (not params.get("ticker") or f["ticker"] == params["ticker"])
-                 and (not params.get("order_id") or f["order_id"] == params["order_id"])]
+                 and (not params.get("order_id") or f["order_id"] == params["order_id"])
+                 and (since is None or _unix(f["created_time"]) >= int(since))]
         return self._page(items, "fills", params)
 
     def _list_positions(self, params):

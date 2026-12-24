@@ -22,6 +22,7 @@ CLI: python trader.py status | manage | kill | unkill | halt REASON | resume
 import argparse
 import json
 import logging
+import math
 import sys
 import time
 from contextlib import contextmanager
@@ -41,6 +42,7 @@ READ_LAG_S = 30.0            # Kalshi's order reads are eventually consistent: a
 RECONCILE_GRACE_S = 120.0    # fills and balance may trail an order; a mismatch past this halts trading
 SETTLE_GRACE_S = 600.0       # a filled order unsettled this long after the close halts trading
 CANCEL_RECHECK_S = 15.0      # wait this long for a cancel to show before sending another
+FILLS_SLACK_S = 5.0          # reconcile reads fills from (clock-skew limit + this) before the order was created
 MAX_CANCEL_ATTEMPTS = 3
 VERIFY_TRIES = 3
 STATEMENT_TIMEOUT_MS = 20000  # a stalled database must not freeze the bot's cycle inside a trade call
@@ -944,15 +946,27 @@ class Trader:
             fees += kc.dec(fill.get("fee_cost"))
         return cost, fees
 
+    def _fills_since_creation(self, client, row):
+        """Every fill on the account since the order was created, whatever the market (Kalshi lists fills without
+        a ticker filter). The start is moved back by the clock-skew limit plus a little, so a local clock that is
+        off by that much cannot hide the order's own fills."""
+        created = parse_time(row["created_at"])
+        if created is None:
+            raise ValueError("order %s has no readable created_at" % row["client_order_id"])
+        since = int(created.timestamp()) - int(math.ceil(self.settings.max_clock_skew_s + FILLS_SLACK_S))
+        return self._api(client.list_fills, min_ts=since)
+
     def _reconcile(self, client, row, now, summary):
         """Check fills, settlement and balance for a finished order. A mismatch halts trading and closes the row."""
         s, ticker = self.settings, row["ticker"]
         oid, filled = row["exchange_order_id"], num(row["filled"]) or Decimal(0)
-        fills = self._api(client.list_fills, ticker=ticker)
-        ours = [f for f in fills if oid and f.get("order_id") == oid]
-        if len(ours) != len(fills):
-            self.halt("unknown_fill", "%s has fills from other orders; do not trade this account by hand while "
-                      "the bot runs" % ticker)
+        ours, foreign = [], []
+        for fill in self._fills_since_creation(client, row):
+            (ours if oid and fill.get("order_id") == oid else foreign).append(fill)
+        if foreign:
+            seen = sorted({"%s on %s" % (f.get("order_id") or "no order id", f.get("ticker")) for f in foreign})
+            self.halt("unknown_fill", "%s: %d fill(s) since the order was created belong to other orders (%s); do "
+                      "not trade this account by hand while the bot runs" % (ticker, len(foreign), "; ".join(seen[:3])))
             return self._finish(row, ours, summary, now, issue="unknown_fill")
         got = sum((kc.dec(f.get("count_fp")) for f in ours), Decimal(0))
         if got != filled:

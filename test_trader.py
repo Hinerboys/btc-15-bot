@@ -13,7 +13,7 @@ import requests
 import kalshi_client as kc
 import risk
 import trader as tr
-from fake_exchange import KEY_ID, NEXT_TICKER, T0, TICKER, FakeExchange, Probe, ed_key, pem
+from fake_exchange import KEY_ID, NEXT_TICKER, T0, TICKER, FakeExchange, Probe, ed_key, pem, zulu
 
 D = Decimal
 PG_URL = os.getenv("TEST_DATABASE_URL")   # set it to run this whole module on PostgreSQL (a schema per test)
@@ -1067,6 +1067,60 @@ def test_a_fill_from_another_order_halts_at_once(tmp_path):
     assert rig.t.manage()["reconciled"] == 1
     assert rig.order()["error"] == "unknown_fill" and rig.halt_text().startswith("unknown_fill")
     assert [f["fill_id"] for f in rig.sql("SELECT fill_id FROM trader_fills")] == [own]
+
+
+def test_a_fill_on_another_market_since_the_order_was_created_halts_at_once(tmp_path):
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    own = rig.ex.fills[0]["fill_id"]
+    rig.ex.fills.append(dict(rig.ex.fills[0], fill_id="fill-by-hand", order_id="order-by-hand", ticker=NEXT_TICKER))
+    rig.ex.sleep(5)
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] == "unknown_fill"
+    assert rig.halt_text().startswith("unknown_fill") and "order-by-hand on %s" % NEXT_TICKER in rig.halt_text()
+    assert [f["fill_id"] for f in rig.sql("SELECT fill_id FROM trader_fills")] == [own]
+
+
+def test_reconcile_asks_for_every_fill_since_just_before_the_order_was_created(tmp_path):
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(5)
+    rig.t.manage()
+    calls = rig.ex.calls("GET", "/portfolio/fills")
+    assert calls, "reconcile must read the fills"
+    created = int(tr.parse_time(rig.order()["created_at"]).timestamp())
+    for call in calls:
+        assert call.params["min_ts"] == created - 15, "the 10 s clock-skew limit plus 5 s"
+        assert not call.params.get("ticker") and not call.params.get("order_id")
+
+
+@pytest.mark.parametrize("seconds_before,error", [(60, None), (10, "unknown_fill")],
+                         ids=["older_than_the_window", "just_before_the_order"])
+def test_only_fills_from_around_the_orders_lifetime_count_as_foreign(tmp_path, seconds_before, error):
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    created = tr.parse_time(rig.order()["created_at"]).timestamp()
+    rig.ex.fills.append(dict(rig.ex.fills[0], fill_id="fill-by-hand", order_id="order-by-hand", ticker=NEXT_TICKER,
+                             created_time=zulu(created - seconds_before)))
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] == error and (rig.t.blocked() == "halted") == (error is not None)
+
+
+@pytest.mark.parametrize("offset", [9.0, -9.0], ids=["clock_ahead", "clock_behind"])
+def test_a_clock_a_few_seconds_off_does_not_hide_the_orders_own_fills(tmp_path, offset):
+    rig = Rig(tmp_path)
+    rig.ex.local_offset = offset
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] is None and rig.t.blocked() is None
 
 
 def test_an_order_that_is_never_paid_out_halts_but_stays_open(tmp_path):
