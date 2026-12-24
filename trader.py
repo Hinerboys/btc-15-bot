@@ -202,7 +202,7 @@ def _default_connect():
 
 def _default_client(settings):
     return kc.KalshiClient.from_env(env=settings.env, exchange_index=settings.exchange_index,
-                                    max_skew_s=settings.max_clock_skew_s)
+                                    subaccount=settings.subaccount, max_skew_s=settings.max_clock_skew_s)
 
 
 class _Db:

@@ -114,6 +114,15 @@ def _check_cents(cents):
     return cents
 
 
+def check_subaccount(value):
+    """None (leave the field out) or a subaccount number, 0 (the primary account) to 63. Raises ValueError."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 63:
+        raise ValueError("subaccount must be a whole number from 0 to 63 (or unset), got %r" % (value,))
+    return value
+
+
 # ---- order mapping -------------------------------------------------------------------------------------
 
 def order_leg(outcome, price_cents):
@@ -131,9 +140,10 @@ def order_leg(outcome, price_cents):
 
 
 def order_body(ticker, outcome, price_cents, count, client_order_id, *, exchange_index=2,
-               expiration_ts=None, post_only=True):
+               expiration_ts=None, post_only=True, subaccount=None):
     """JSON body for POST /portfolio/events/orders: a resting good-till-canceled limit order that is
-    rejected rather than crossing the book (post_only)."""
+    rejected rather than crossing the book (post_only). subaccount None leaves the field out, which Kalshi
+    reads as the primary account (or the one a restricted key is locked to)."""
     side, yes_cents = order_leg(outcome, price_cents)
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError("count must be a whole number of contracts >= 1, got %r" % (count,))
@@ -154,6 +164,8 @@ def order_body(ticker, outcome, price_cents, count, client_order_id, *, exchange
     }
     if expiration_ts is not None:
         body["expiration_time"] = int(expiration_ts)
+    if check_subaccount(subaccount) is not None:
+        body["subaccount"] = subaccount
     return body
 
 
@@ -320,13 +332,22 @@ def _server_time(headers):
 
 
 class KalshiClient:
-    def __init__(self, key_id, private_key, env="prod", *, exchange_index=2, session=None, clock=time.time,
-                 sleep=time.sleep, timeout=(5, 15), max_skew_s=10.0, read_retries=2,
+    """subaccount: None sends no subaccount field anywhere (what a key restricted to one subaccount needs, and
+    the primary account otherwise for orders, cancels and positions). A number sends it on balance, order list,
+    fills and positions reads, on new orders and on cancels, so money, orders and fills are all in that one
+    subaccount. Reading a single order by id takes no subaccount."""
+
+    def __init__(self, key_id, private_key, env="prod", *, exchange_index=2, subaccount=None, session=None,
+                 clock=time.time, sleep=time.sleep, timeout=(5, 15), max_skew_s=10.0, read_retries=2,
                  balance_gap_s=1.1, balance_ttl_s=5.0):
         if env not in HOSTS:
             raise KalshiConfigError("KALSHI_ENV must be 'prod' or 'demo', got %r" % (env,))
         self.env = env
         self.exchange_index = exchange_index
+        try:
+            self.subaccount = check_subaccount(subaccount)
+        except ValueError as exc:
+            raise KalshiConfigError(str(exc)) from None
         if key_id is None and private_key is None:
             self._key_id, self._key = "", None   # public-only: clock, markets and order books need no key
         else:
@@ -357,7 +378,8 @@ class KalshiClient:
         return cls(key_id, pem, env=env, **kw)
 
     def __repr__(self):
-        return "KalshiClient(env=%r, key_type=%r, exchange_index=%r)" % (self.env, self.key_type, self.exchange_index)
+        return "KalshiClient(env=%r, key_type=%r, exchange_index=%r, subaccount=%r)" % (
+            self.env, self.key_type, self.exchange_index, self.subaccount)
 
     @property
     def has_key(self):
@@ -548,7 +570,8 @@ class KalshiClient:
             wait = self._balance_gap - (now - self._balance_last)
             if wait > 0:
                 self._sleep(wait)
-        data = self._request("GET", "/portfolio/balance", params={"exchange_index": exchange_index})
+        data = self._request("GET", "/portfolio/balance",
+                             params={"exchange_index": exchange_index, "subaccount": self.subaccount})
         self._balance_last = self._clock()
         if data.get("balance_dollars") not in (None, ""):
             amount = dec(data["balance_dollars"])
@@ -568,7 +591,8 @@ class KalshiClient:
         return data.get("order") or data
 
     def list_orders(self, *, ticker=None, status=None, min_ts=None):
-        return self._paged("/portfolio/orders", "orders", {"ticker": ticker, "status": status, "min_ts": min_ts})
+        return self._paged("/portfolio/orders", "orders", {"ticker": ticker, "status": status, "min_ts": min_ts,
+                                                           "subaccount": self.subaccount})
 
     def find_order(self, ticker, client_order_id):
         """The order with this client_order_id on the market, or None."""
@@ -578,10 +602,12 @@ class KalshiClient:
         return None
 
     def list_fills(self, *, ticker=None, order_id=None, min_ts=None):
-        return self._paged("/portfolio/fills", "fills", {"ticker": ticker, "order_id": order_id, "min_ts": min_ts})
+        return self._paged("/portfolio/fills", "fills", {"ticker": ticker, "order_id": order_id, "min_ts": min_ts,
+                                                         "subaccount": self.subaccount})
 
     def list_positions(self, *, ticker=None):
-        return self._paged("/portfolio/positions", "market_positions", {"ticker": ticker, "count_filter": "position"})
+        return self._paged("/portfolio/positions", "market_positions",
+                           {"ticker": ticker, "count_filter": "position", "subaccount": self.subaccount})
 
     # ---- writes (never retried)
 
@@ -589,10 +615,11 @@ class KalshiClient:
                      post_only=True):
         """Place a resting limit order. 201 means accepted, not resting: check remaining_count."""
         body = order_body(ticker, outcome, price_cents, count, client_order_id,
-                          exchange_index=self.exchange_index, expiration_ts=expiration_ts, post_only=post_only)
+                          exchange_index=self.exchange_index, expiration_ts=expiration_ts, post_only=post_only,
+                          subaccount=self.subaccount)
         return self._request("POST", "/portfolio/events/orders", body=body)
 
     def cancel_order(self, order_id, ticker):
         """Cancel a resting order. market_ticker lets Kalshi route the cancel to the right shard."""
         return self._request("DELETE", "/portfolio/events/orders/%s" % quote(order_id, safe=""),
-                             params={"market_ticker": ticker})
+                             params={"market_ticker": ticker, "subaccount": self.subaccount})

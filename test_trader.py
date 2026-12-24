@@ -18,7 +18,7 @@ from fake_exchange import KEY_ID, NEXT_TICKER, T0, TICKER, FakeExchange, Probe, 
 D = Decimal
 PG_URL = os.getenv("TEST_DATABASE_URL")   # set it to run this whole module on PostgreSQL (a schema per test)
 PG_SCHEMAS = []
-ENV_NAMES = ("LIVE", "KILL_SWITCH", "KALSHI_ENV", "KALSHI_EXCHANGE_INDEX", "CONTRACTS_PER_MARKET",
+ENV_NAMES = ("LIVE", "KILL_SWITCH", "KALSHI_ENV", "KALSHI_EXCHANGE_INDEX", "KALSHI_SUBACCOUNT", "CONTRACTS_PER_MARKET",
              "MIN_ENTRY_CENTS", "MAX_ENTRY_CENTS", "MAX_SPREAD_CENTS", "MAX_SPOT_AGE_S", "MAX_QUOTE_AGE_S",
              "ORDER_TTL_S", "CANCEL_BEFORE_CLOSE_S", "DAILY_LOSS_LIMIT", "MAX_CONSECUTIVE_LOSSES",
              "BALANCE_TOLERANCE_CENTS", "MAX_API_ERRORS", "MAX_CLOCK_SKEW_S", "KALSHI_API_KEY_ID",
@@ -44,12 +44,13 @@ class Rig:
     """A Trader on sqlite (or on PostgreSQL when TEST_DATABASE_URL is set), using the real KalshiClient against the
     fake exchange. Time only moves when a test calls rig.ex.sleep()."""
 
-    def __init__(self, tmp_path, live=True, client=True, **env):
+    def __init__(self, tmp_path, live=True, client=True, via_default_client=False, **env):
         self.ex = FakeExchange(key=ed_key())
         self.probe = Probe(self.ex)
         self.client = kc.KalshiClient(KEY_ID, ed_key(), session=self.probe, clock=self.ex.clock,
                                       sleep=self.ex.sleep)
         self.has_client = client
+        self.via_default_client = via_default_client    # build the client the way production does (needs the key env)
         self.seeded = 0
         if PG_URL:
             import psycopg2
@@ -71,7 +72,11 @@ class Rig:
 
     def _factory(self, settings):
         assert self.has_client, "the Kalshi client must not be built here"
-        return self.client
+        if not self.via_default_client:
+            return self.client
+        client = tr._default_client(settings)           # what production builds, pointed at the fake exchange
+        client._session, client._clock, client._sleep = self.probe, self.ex.clock, self.ex.sleep
+        return client
 
     def trader(self, live=True, **env):
         environ = {"LIVE": "1" if live else "0"}
@@ -1422,3 +1427,118 @@ def test_the_default_client_is_built_from_the_environment(monkeypatch):
     monkeypatch.delenv("KALSHI_PRIVATE_KEY")
     with pytest.raises(kc.KalshiConfigError):
         tr._default_client(risk.Settings.from_env({}))
+
+
+# ---- KALSHI_SUBACCOUNT
+
+def subaccount_rig(tmp_path, monkeypatch, money_in=0, restricted_to=None, **env):
+    """A live trader built the way production builds it (key from the environment, subaccount from the setting),
+    talking to the fake exchange with its $20 in subaccount `money_in`."""
+    monkeypatch.setenv("KALSHI_API_KEY_ID", KEY_ID)
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY", pem(ed_key()).replace("\n", "\\n"))
+    rig = Rig(tmp_path, via_default_client=True, **env)
+    rig.ex.restricted_to = restricted_to
+    if money_in:
+        rig.ex.wallet(money_in)[2], rig.ex.balances[2] = rig.ex.balances[2], D(0)
+    return rig
+
+
+def named(request):
+    return request.params.get("subaccount", (request.body or {}).get("subaccount"))
+
+
+@pytest.mark.parametrize("env,expected", [({}, None), ({"KALSHI_SUBACCOUNT": "0"}, 0), ({"KALSHI_SUBACCOUNT": "3"}, 3)])
+def test_the_default_client_carries_the_subaccount_setting(monkeypatch, env, expected):
+    monkeypatch.setenv("KALSHI_API_KEY_ID", KEY_ID)
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY", pem(ed_key()).replace("\n", "\\n"))
+    assert tr._default_client(risk.Settings.from_env(env)).subaccount == expected
+
+
+def test_without_the_setting_no_request_of_a_whole_trade_names_a_subaccount(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1 and rig.order()["error"] is None
+    assert len(rig.ex.log) > 8 and [r for r in rig.ex.log if named(r) is not None] == []
+    assert rig.ex.orders[res.order_id]["_sub"] == 0 and rig.ex.balances[2] == D("20.52")
+
+
+def test_with_the_setting_the_orders_money_fills_and_payout_stay_in_that_subaccount(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch, money_in=3, KALSHI_SUBACCOUNT=3)
+    res = enter(rig.t)
+    assert res.status == "placed"
+    (create,) = rig.ex.creates()
+    assert create.body["subaccount"] == 3 and rig.ex.orders[res.order_id]["_sub"] == 3
+    assert rig.ex.wallet(3)[2] == D("19.52") and rig.ex.balances[2] == 0
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1
+    row = rig.order()
+    assert (D(str(row["pnl"])), row["error"], rig.t.blocked()) == (D("0.52"), None, None)
+    assert rig.ex.wallet(3)[2] == D("20.52") and rig.ex.balances[2] == 0
+    money = [r for r in rig.ex.log
+             if r.endpoint.startswith("/portfolio") and not r.endpoint.startswith("/portfolio/orders/")]
+    assert len(money) > 4 and [r.endpoint for r in money if named(r) != 3] == []
+
+
+def test_a_resting_order_in_a_subaccount_is_cancelled_in_that_subaccount(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch, money_in=3, KALSHI_SUBACCOUNT=3)
+    rig.ex.honor_expiration = False                    # only the bot's own cancel can remove the order
+    res = enter(rig.t)
+    rig.ex.sleep(46)
+    assert rig.t.manage()["cancels"] == 1
+    assert rig.ex.orders[res.order_id]["status"] == "canceled" and rig.ex.wallet(3)[2] == 20
+    (cancel,) = rig.ex.calls("DELETE")
+    assert cancel.params["subaccount"] == 3 and rig.t.blocked() is None
+
+
+def test_a_subaccount_without_money_places_nothing_even_when_the_primary_has_it(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch, KALSHI_SUBACCOUNT=3)      # the $20 stays in the primary
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("halted", "insufficient_funds")
+    assert rig.ex.creates() == [] and rig.halt_text().startswith("insufficient_funds")
+
+
+def test_only_fills_in_the_chosen_subaccount_are_checked_against_the_order(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch, money_in=3, KALSHI_SUBACCOUNT=3)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.fills.append(dict(rig.ex.fills[0], fill_id="fill-by-hand", order_id="order-by-hand", subaccount_number=4))
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] is None and rig.t.blocked() is None
+
+
+def test_without_the_setting_a_fill_in_any_subaccount_is_foreign(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.fills.append(dict(rig.ex.fills[0], fill_id="fill-by-hand", order_id="order-by-hand", subaccount_number=4))
+    rig.ex.sleep(5)
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] == "unknown_fill" and rig.halt_text().startswith("unknown_fill")
+
+
+def test_a_key_locked_to_a_subaccount_works_when_the_setting_is_left_out(tmp_path, monkeypatch):
+    rig = subaccount_rig(tmp_path, monkeypatch, money_in=3, restricted_to=3)
+    res = enter(rig.t)
+    assert res.status == "placed" and rig.ex.orders[res.order_id]["_sub"] == 3
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1 and rig.t.blocked() is None
+    assert [r for r in rig.ex.log if named(r) is not None] == []
+    assert rig.ex.wallet(3)[2] == D("20.52")
+
+
+def test_a_key_locked_to_another_subaccount_halts_trading_with_its_own_reason(tmp_path, monkeypatch, caplog):
+    rig = subaccount_rig(tmp_path, monkeypatch, money_in=3, restricted_to=3, KALSHI_SUBACCOUNT=5)
+    res = enter(rig.t)
+    assert (res.status, res.reason) == ("halted", "subaccount_restricted")
+    assert rig.ex.creates() == [] and rig.halt_text().startswith("subaccount_restricted")
+    assert rig.t.blocked() == "halted"
+    assert KEY_ID not in caplog.text

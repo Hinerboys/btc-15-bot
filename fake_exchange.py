@@ -4,7 +4,9 @@ FakeExchange.request has the signature of requests.Session.request, so the real 
 request bodies, parsing, retries) runs against it unchanged. It enforces what Kalshi's docs promise: signed
 headers inside a 30 s window, reads on the read host and writes on the write host, the v2 order schema, YES-leg
 side and price semantics (bid buys YES, ask buys NO at 1 - price), post-only crossing, the 1 call per second
-balance limit and eventually consistent order reads. A request it does not model fails the test.
+balance limit, eventually consistent order reads and subaccounts: balance, order and fill reads that leave the
+field out cover every subaccount, orders, cancels and positions default to the primary one (0), and a key locked
+to one subaccount (restricted_to) gets a 403 for any other. A request it does not model fails the test.
 """
 import base64
 import functools
@@ -103,9 +105,12 @@ class FakeExchange:
         self.public_key = key.public_key() if key is not None else None
         self.now = float(now)            # the server clock, unix seconds
         self.local_offset = 0.0          # local clock minus server clock
-        self.balances = {0: D(0), 2: D(20)}
+        self.balances = {0: D(0), 2: D(20)}   # the primary subaccount (0), dollars by exchange_index
+        self.sub_balances = {}           # every other subaccount: {number: {exchange_index: dollars}}, see wallet()
+        self.restricted_to = None        # a key locked to one subaccount: it may omit the field or name that one
         self.markets, self.books = {}, {}
         self.orders, self.fills, self.positions = {}, [], {}
+        self.sub_positions = {}          # contracts held by other subaccounts: {number: {ticker: {yes, no}}}
         self.log, self.faults = [], []
         self.accept_preopen = False      # take orders on a market that is still 'initialized'
         self.new_order_404_reads = 0     # a new order 404s for this many reads (eventual consistency)
@@ -127,6 +132,15 @@ class FakeExchange:
         self.now += max(float(seconds), 0.0)
 
     # ---- world setup
+
+    def wallet(self, sub=0):
+        """One subaccount's dollars by exchange_index. Subaccount 0 is the primary account (self.balances);
+        every other subaccount starts empty."""
+        return self.balances if sub == 0 else self.sub_balances.setdefault(sub, {0: D(0), 2: D(0)})
+
+    def holdings(self, sub=0):
+        """One subaccount's contracts by ticker (self.positions for the primary account)."""
+        return self.positions if sub == 0 else self.sub_positions.setdefault(sub, {})
 
     def add_market(self, ticker, open_ts, close_ts, *, status=None, exchange_index=2, yes=None, no=None):
         status = status or ("initialized" if self.now < open_ts else "active")
@@ -182,18 +196,20 @@ class FakeExchange:
         n = remaining if count is None else D(str(count))
         assert 0 < n <= remaining
         fee = D(str(fee))
+        sub = order["_sub"]
         order["fill_count_fp"] = money(D(order["fill_count_fp"]) + n, 2)
         order["remaining_count_fp"] = money(remaining - n, 2)
         if remaining == n:
             order["status"] = "executed"
-        self.balances[order["exchange_index"]] -= fee
+        self.wallet(sub)[order["exchange_index"]] -= fee
         self._seq += 1
         fill = {"fill_id": "fill-%d" % self._seq, "order_id": order_id, "ticker": order["ticker"],
                 "outcome_side": order["outcome_side"], "book_side": order["book_side"], "count_fp": money(n, 2),
                 "yes_price_dollars": order["yes_price_dollars"], "no_price_dollars": order["no_price_dollars"],
-                "is_taker": taker, "created_time": zulu(self.now), "fee_cost": money(fee)}
+                "is_taker": taker, "created_time": zulu(self.now), "fee_cost": money(fee),
+                "subaccount_number": sub}
         self.fills.append(fill)
-        pos = self.positions.setdefault(order["ticker"], {"yes": D(0), "no": D(0)})
+        pos = self.holdings(sub).setdefault(order["ticker"], {"yes": D(0), "no": D(0)})
         pos[order["outcome_side"]] += n
         return fill
 
@@ -208,12 +224,13 @@ class FakeExchange:
         self.markets[ticker].update(status="determined", result=result)
 
     def finalize(self, ticker):
-        """Pay $1 per winning contract and mark the market finalized."""
+        """Pay $1 per winning contract, into the subaccount that holds it, and mark the market finalized."""
         market = self.markets[ticker]
         assert market["result"] in ("yes", "no"), "determine() first"
         market["status"] = "finalized"
-        won = self.positions.get(ticker, {}).get(market["result"], D(0))
-        self.balances[market["exchange_index"]] += won
+        for sub in [0, *self.sub_positions]:
+            won = self.holdings(sub).get(ticker, {}).get(market["result"], D(0))
+            self.wallet(sub)[market["exchange_index"]] += won
 
     def settle(self, ticker, result):
         self.determine(ticker, result)
@@ -227,7 +244,7 @@ class FakeExchange:
     def _cancel(self, order):
         remaining = D(order["remaining_count_fp"])
         side_price = D(order["yes_price_dollars"]) if order["book_side"] == "bid" else D(order["no_price_dollars"])
-        self.balances[order["exchange_index"]] += side_price * remaining
+        self.wallet(order["_sub"])[order["exchange_index"]] += side_price * remaining
         order["status"] = "canceled"
         order["remaining_count_fp"] = "0.00"
         order["_stale"] = self.cancel_lag_reads
@@ -391,24 +408,49 @@ class FakeExchange:
             return self._error(404, "not_found", "market not found")
         return self._resp(200, {"orderbook_fp": self.books[ticker]})
 
+    def _subaccount(self, source, default):
+        """(subaccount, error reply): the subaccount a request acts on. `default` is what Kalshi assumes when the
+        field is left out: 0 for orders, cancels and positions, None (every subaccount) for balance, order and
+        fill lists. A key locked to one subaccount acts on that one when the field is left out and gets a 403
+        when it names another."""
+        named = source.get("subaccount")
+        if named is None:
+            return (default if self.restricted_to is None else self.restricted_to), None
+        if isinstance(named, bool) or not re.fullmatch(r"\d{1,2}", str(named)) or int(named) > 63:
+            return None, self._error(400, "invalid_parameters", "subaccount must be a whole number from 0 to 63")
+        named = int(named)
+        if self.restricted_to is not None and named != self.restricted_to:
+            return None, self._error(403, "subaccount_is_restricted_by_API_key",
+                                     "this API key is restricted to subaccount %d" % self.restricted_to)
+        return named, None
+
     def _balance(self, params):
         if self._last_balance_call is not None and self.now - self._last_balance_call < 1.0:
             return self._error(429, "too_many_requests", "balance is limited to 1 call per second")
         self._last_balance_call = self.now
+        sub, bad = self._subaccount(params, None)
+        if bad is not None:
+            return bad
+        subs = [0, *self.sub_balances] if sub is None else [sub]
+        books = [self.wallet(s) for s in subs]
         shard = params.get("exchange_index")
-        total = self.balances[int(shard)] if shard is not None else sum(self.balances.values())
+        total = sum(b[int(shard)] for b in books) if shard is not None else sum(sum(b.values()) for b in books)
+        by_shard = {i: sum(b.get(i, D(0)) for b in books) for i in sorted({i for b in books for i in b})}
         reply = {"balance": int(total * 100), "balance_dollars": money(total), "portfolio_value": 0,
                  "updated_ts": int(self.now),
-                 "balance_breakdown": [{"exchange_index": i, "balance": money(v)}
-                                       for i, v in sorted(self.balances.items())]}
+                 "balance_breakdown": [{"exchange_index": i, "balance": money(v)} for i, v in by_shard.items()]}
         if self.balance_style == "cents":
             del reply["balance_dollars"]
         return self._resp(200, reply)
 
     def _list_orders(self, params):
+        sub, bad = self._subaccount(params, None)
+        if bad is not None:
+            return bad
         items = [self._view(o) for o in self.orders.values()
                  if (not params.get("ticker") or o["ticker"] == params["ticker"])
-                 and (not params.get("status") or o["status"] == params["status"])]
+                 and (not params.get("status") or o["status"] == params["status"])
+                 and (sub is None or o["_sub"] == sub)]
         return self._page(items, "orders", params)
 
     def _get_order(self, order_id):
@@ -425,15 +467,22 @@ class FakeExchange:
         return self._resp(200, {"order": view})
 
     def _list_fills(self, params):
+        sub, bad = self._subaccount(params, None)
+        if bad is not None:
+            return bad
         since = params.get("min_ts")
         items = [f for f in self.fills
                  if (not params.get("ticker") or f["ticker"] == params["ticker"])
                  and (not params.get("order_id") or f["order_id"] == params["order_id"])
-                 and (since is None or _unix(f["created_time"]) >= int(since))]
+                 and (since is None or _unix(f["created_time"]) >= int(since))
+                 and (sub is None or f.get("subaccount_number", 0) == sub)]
         return self._page(items, "fills", params)
 
     def _list_positions(self, params):
-        items = [{"ticker": t, "position_fp": money(p["yes"] - p["no"], 2)} for t, p in self.positions.items()
+        sub, bad = self._subaccount(params, 0)
+        if bad is not None:
+            return bad
+        items = [{"ticker": t, "position_fp": money(p["yes"] - p["no"], 2)} for t, p in self.holdings(sub).items()
                  if (not params.get("ticker") or t == params["ticker"]) and (p["yes"] or p["no"])]
         return self._page(items, "market_positions", params)
 
@@ -484,6 +533,11 @@ class FakeExchange:
         if "exchange_index" in body and (isinstance(body["exchange_index"], bool)
                                          or not isinstance(body["exchange_index"], int)):
             return bad("exchange_index must be an integer")
+        if "subaccount" in body and (isinstance(body["subaccount"], bool) or not isinstance(body["subaccount"], int)):
+            return bad("subaccount must be an integer")
+        sub, denied = self._subaccount(body, 0)
+        if denied is not None:
+            return denied
         market = self.markets.get(body["ticker"])
         if market is None:
             return self._error(404, "market_not_found", "no such market")
@@ -499,8 +553,9 @@ class FakeExchange:
         bid = body["side"] == "bid"
         cost = (yes_price if bid else 1 - yes_price) * count
         shard = market["exchange_index"]
-        if self.balances[shard] < cost:
-            if sum(self.balances.values()) >= cost:
+        funds = self.wallet(sub)
+        if funds[shard] < cost:
+            if sum(funds.values()) >= cost:
                 return self._error(404, "insufficient_shard_balance", "move funds to this exchange shard")
             return self._error(400, "insufficient_balance", "not enough balance")
         best_yes, best_no = self.best(body["ticker"])
@@ -516,7 +571,7 @@ class FakeExchange:
 
         self._seq += 1
         order_id = "order-%d" % self._seq
-        self.balances[shard] -= cost
+        funds[shard] -= cost
         self.orders[order_id] = {
             "order_id": order_id, "client_order_id": cid, "ticker": body["ticker"], "status": "resting",
             "outcome_side": "yes" if bid else "no", "book_side": body["side"],
@@ -525,14 +580,18 @@ class FakeExchange:
             "taker_fees_dollars": "0.0000", "maker_fees_dollars": "0.0000",
             "expiration_time": zulu(expiry) if expiry else None, "created_time": zulu(self.now),
             "last_update_time": zulu(self.now), "exchange_index": shard,
-            "_exp": expiry, "_lag": self.new_order_404_reads, "_stale": 0, "_stale_remaining": "0.00",
+            "_sub": sub, "_exp": expiry, "_lag": self.new_order_404_reads, "_stale": 0, "_stale_remaining": "0.00",
         }
         return self._resp(201, {"order_id": order_id, "client_order_id": cid, "fill_count": "0.00",
                                 "remaining_count": money(count, 2), "ts_ms": int(self.now * 1000)})
 
     def _cancel_route(self, order_id, params):
+        sub, denied = self._subaccount(params, 0)
+        if denied is not None:
+            return denied
         order = self.orders.get(order_id)
-        if order is None or order["status"] != "resting" or params.get("market_ticker") != order["ticker"]:
+        if order is None or order["status"] != "resting" or params.get("market_ticker") != order["ticker"] \
+                or order["_sub"] != sub:
             return self._error(404, "not_found", "order not found or no longer resting")
         remaining = order["remaining_count_fp"]
         self._cancel(order)

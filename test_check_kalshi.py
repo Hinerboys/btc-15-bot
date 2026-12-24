@@ -30,7 +30,7 @@ class Run:
     """One run of check_kalshi.main against a fake exchange. Extra keyword arguments set attributes on the fake."""
 
     def __init__(self, env="prod", *, key=None, client_key=None, client_key_id=KEY_ID, keyed=True,
-                 now=T0 + 100, offset=0.0, **attrs):
+                 now=T0 + 100, offset=0.0, subaccount=None, **attrs):
         key = key if key is not None else ed_key()
         self.env = env
         self.ex = FakeExchange(env=env, key=key, now=now)
@@ -40,7 +40,7 @@ class Run:
         self.probe = Probe(self.ex)
         id_, signer = (client_key_id, client_key if client_key is not None else key) if keyed else (None, None)
         self.client = kc.KalshiClient(id_, signer, env=env, session=self.probe, clock=self.ex.clock,
-                                      sleep=self.ex.sleep)
+                                      sleep=self.ex.sleep, subaccount=subaccount)
         self.lines, self.prompts, self.code = [], [], None
 
     def go(self, *argv, answer="PLACE-PROD", environ=None):
@@ -297,6 +297,32 @@ def test_the_order_test_works_with_an_rsa_key():
     assert "(rsa)" in run.text and len(run.ex.creates()) == 2 and run.ex.resting() == []
 
 
+def test_a_subaccount_is_used_by_the_reads_the_preview_and_the_test_orders():
+    run = Run(subaccount=3)
+    run.ex.balances[2] = D(0)
+    run.ex.wallet(3)[2] = D(20)
+    run.go("--place-test-orders")
+    assert run.code == 0, run.text
+    assert "logged in; balance $20.00 in total, $20.00 on shard 2" in run.text
+    shown, sent = run.shown(), run.sent()
+    assert len(shown) == len(sent) == 2 and all(b["subaccount"] == 3 for b in shown + sent)
+    assert [without_expiry(b) for b in shown] == [without_expiry(b) for b in sent]
+    assert run.ex.resting() == [] and all(o["_sub"] == 3 for o in run.ex.orders.values())
+    assert run.ex.wallet(3)[2] == D(20) and run.ex.balances[2] == 0, "paid from subaccount 3 and refunded there"
+    named = [r for r in run.ex.log if r.endpoint.startswith("/portfolio")
+             and not (r.method == "GET" and r.endpoint.startswith("/portfolio/orders/"))]
+    assert named and all(3 in (r.params.get("subaccount"), (r.body or {}).get("subaccount")) for r in named)
+
+
+def test_money_in_a_subaccount_is_pointed_out_when_the_setting_is_missing():
+    run = Run()
+    run.ex.balances[2] = D(0)
+    run.ex.wallet(3)[2] = D(20)
+    run.go("--place-test-orders")
+    assert run.code == 1 and run.ex.orders == {}
+    assert "refused" in run.text and "set KALSHI_SUBACCOUNT to its number" in run.text
+
+
 @pytest.mark.parametrize("answer", ["", "yes", "y", "place-prod", "PLACE-DEMO", "PLACE-PROD now", "PLACE PROD"])
 def test_without_the_exact_phrase_no_order_is_sent(answer):
     run = Run().go("--place-test-orders", answer=answer)
@@ -461,6 +487,7 @@ def test_explain_blames_the_key_only_for_authentication_errors():
     assert "does not match the key id" in ck.explain(err(401, "authentication_error", "bad", "INCORRECT_API_KEY_SIGNATURE"))
     assert "wrong KALSHI_ENV" in ck.explain(err(401, "authentication_error", "bad", "NOT_FOUND"))
     assert "IP allowlist" in ck.explain(err(403, "permission_denied", "no"))
+    assert "KALSHI_SUBACCOUNT" in ck.explain(err(403, "subaccount_is_restricted_by_API_key", "locked"))
     assert ck.explain(err(404, "market_not_found", "no such market")) == ""
     assert ck.explain(err(404, "not_found", "order not found")) == ""
     assert ck.explain(err(500, "internal_error", "boom")) == ""
@@ -715,6 +742,23 @@ def test_default_client_without_any_key_is_public_only(monkeypatch):
     monkeypatch.delenv("KALSHI_API_KEY_ID", raising=False)
     monkeypatch.delenv("KALSHI_PRIVATE_KEY", raising=False)
     assert not ck.default_client(risk.Settings.from_env({})).has_key
+
+
+@pytest.mark.parametrize("env,expected", [({}, None), ({"KALSHI_SUBACCOUNT": "3"}, 3), ({"KALSHI_SUBACCOUNT": "0"}, 0)])
+def test_default_client_carries_the_subaccount_setting(monkeypatch, env, expected):
+    monkeypatch.setenv("KALSHI_API_KEY_ID", KEY_ID)
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY", pem(ed_key()))
+    assert ck.default_client(risk.Settings.from_env(env)).subaccount == expected
+
+
+def test_a_bad_subaccount_setting_stops_the_check_before_any_client_is_built():
+    lines = []
+
+    def never(settings):
+        raise AssertionError("no client should be built")
+
+    assert ck.main([], client_factory=never, out=lines.append, environ={"KALSHI_SUBACCOUNT": "64"}) == 1
+    assert "invalid setting" in lines[0] and "KALSHI_SUBACCOUNT" in lines[0]
 
 
 def test_a_half_configured_key_is_an_error_that_names_the_missing_variable(monkeypatch):

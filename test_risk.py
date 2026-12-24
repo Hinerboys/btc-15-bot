@@ -87,6 +87,19 @@ def test_settings_read_the_process_environment_by_default(monkeypatch):
     assert risk.Settings.from_env().contracts == 4
 
 
+@pytest.mark.parametrize("text,expected", [(None, None), ("", None), ("   ", None), ("0", 0), ("3", 3), ("07", 7),
+                                           (" 12 ", 12), ("63", 63)])
+def test_the_subaccount_is_left_out_unless_a_number_is_given(text, expected):
+    s = risk.Settings.from_env({} if text is None else {"KALSHI_SUBACCOUNT": text})
+    assert s.subaccount == expected and s.describe()["subaccount"] == expected
+
+
+@pytest.mark.parametrize("text", ["64", "100", "-1", "3.0", "+3", "1_0", "1e1", "0x3", "three", "true", "٣", "3 4"])
+def test_a_subaccount_that_is_not_a_plain_number_from_0_to_63_names_the_variable(text):
+    with pytest.raises(ValueError, match="KALSHI_SUBACCOUNT"):
+        risk.Settings.from_env({"KALSHI_SUBACCOUNT": text})
+
+
 # ---- entry guards
 
 def test_a_clean_entry_passes():
@@ -246,6 +259,8 @@ def api(status, code, message="m", details=None):
     (api(401, "authentication_error"), ("halt", "auth_failed")),
     (api(403, "permission_denied"), ("halt", "auth_failed")),
     (api(403, "insufficient_scope:orders"), ("halt", "auth_failed")),
+    (api(403, "subaccount_is_restricted_by_API_key"), ("halt", "subaccount_restricted")),
+    (api(403, "Subaccount_Is_Restricted_By_Api_Key"), ("halt", "subaccount_restricted")),
     (api(404, "insufficient_shard_balance"), ("halt", "insufficient_funds")),
     (api(400, "insufficient_balance"), ("halt", "insufficient_funds")),
     (api(429, "too_many_requests"), ("skip", "rate_limited")),

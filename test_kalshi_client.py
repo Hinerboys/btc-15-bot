@@ -643,3 +643,131 @@ def test_nothing_secret_reaches_the_logs(caplog):
     for req in ex.log:
         signature = req.headers.get("KALSHI-ACCESS-SIGNATURE")
         assert signature is None or signature not in text
+
+
+# ---- subaccounts
+
+def every_call(client):
+    """Balance (both forms), create, order list, order read, fills, positions and cancel: every call that could
+    carry a subaccount. Returns the calls made as (method, endpoint) pairs."""
+    client.get_balance(2)
+    client.get_balance(force=True)
+    order_id = place(client, cid="sub")["order_id"]
+    client.list_orders(ticker=TICKER)
+    client.get_order(order_id)
+    client.list_fills(ticker=TICKER)
+    client.list_positions(ticker=TICKER)
+    client.cancel_order(order_id, TICKER)
+    return {("GET", "/portfolio/balance"), ("POST", "/portfolio/events/orders"), ("GET", "/portfolio/orders"),
+            ("GET", "/portfolio/orders/" + order_id), ("GET", "/portfolio/fills"), ("GET", "/portfolio/positions"),
+            ("DELETE", "/portfolio/events/orders/" + order_id)}
+
+
+def test_without_a_subaccount_no_request_names_one():
+    ex, client = make_exchange()
+    calls = every_call(client)
+    assert calls <= {(r.method, r.endpoint) for r in ex.log}
+    assert all("subaccount" not in r.params and "subaccount" not in (r.body or {}) for r in ex.log), \
+        "an unset KALSHI_SUBACCOUNT must leave the field out of every request"
+    assert client.subaccount is None and "subaccount=None" in repr(client)
+
+
+def test_a_subaccount_is_sent_on_every_money_and_order_call_except_the_read_of_one_order():
+    ex, client = make_exchange(subaccount=3)
+    ex.wallet(3)[2] = Decimal(20)
+    calls = every_call(client)
+    (read_one,) = (c for c in calls if c[1].startswith("/portfolio/orders/"))
+    named = {(r.method, r.endpoint): r for r in ex.log if "subaccount" in r.params or "subaccount" in (r.body or {})}
+    assert set(named) == calls - {read_one}
+    create = named[("POST", "/portfolio/events/orders")]
+    assert create.body["subaccount"] == 3 and type(create.body["subaccount"]) is int
+    (cancel,) = ex.calls("DELETE")
+    assert cancel.params == {"market_ticker": TICKER, "subaccount": 3}
+    for read in ("/portfolio/balance", "/portfolio/orders", "/portfolio/fills", "/portfolio/positions"):
+        assert all(r.params["subaccount"] == 3 for r in ex.calls("GET", read) if r.endpoint == read)
+    assert [r.params for r in ex.calls("GET", read_one[1])] == [{}]
+    assert "subaccount=3" in repr(client)
+
+
+def test_a_subaccount_keeps_money_orders_fills_and_positions_in_that_subaccount():
+    ex, client = make_exchange(subaccount=3)
+    ex.set_book(TICKER, [], [])
+    ex.wallet(3)[2] = Decimal(5)
+    assert client.get_balance(2)["dollars"] == 5, "only the named subaccount's money"
+    created = place(client, "yes", 48, cid="sub3")
+    assert ex.wallet(3)[2] == Decimal("4.52") and ex.balances[2] == 20, "the order is paid from subaccount 3"
+    assert ex.orders[created["order_id"]]["_sub"] == 3
+    ex.fill(created["order_id"])
+    assert [f["subaccount_number"] for f in client.list_fills()] == [3]
+    assert [p["ticker"] for p in client.list_positions()] == [TICKER]
+
+    primary = make_client(ex)
+    ex.sleep(2)
+    assert primary.get_balance(2)["dollars"] == Decimal("24.52"), "without the field Kalshi adds every subaccount up"
+    assert [o["order_id"] for o in primary.list_orders()] == [created["order_id"]], "and lists every order"
+    assert primary.list_positions() == [], "while positions default to the primary account"
+    other = make_client(ex, subaccount=4)
+    ex.sleep(2)
+    assert other.list_orders() == [] and other.list_fills() == [] and other.list_positions() == []
+    assert other.get_balance(2)["dollars"] == 0
+
+
+def test_a_cancel_must_name_the_subaccount_that_holds_the_order():
+    ex, client = make_exchange(subaccount=3)
+    ex.wallet(3)[2] = Decimal(5)
+    oid = place(client, cid="sub3")["order_id"]
+    for wrong in (make_client(ex), make_client(ex, subaccount=4)):
+        with pytest.raises(kc.KalshiAPIError) as err:
+            wrong.cancel_order(oid, TICKER)
+        assert err.value.status == 404
+    assert ex.orders[oid]["status"] == "resting"
+    client.cancel_order(oid, TICKER)
+    assert ex.orders[oid]["status"] == "canceled" and ex.wallet(3)[2] == 5
+
+
+def test_money_in_another_subaccount_does_not_pay_for_an_order():
+    ex, client = make_exchange(subaccount=3)
+    with pytest.raises(kc.KalshiAPIError) as err:
+        place(client)                       # subaccount 3 is empty although the primary account holds $20
+    assert (err.value.status, err.value.code) == (400, "insufficient_balance")
+    assert ex.orders == {} and ex.balances[2] == 20
+
+
+def test_a_key_locked_to_one_subaccount_may_leave_the_field_out_or_name_its_own():
+    ex, _ = make_exchange()
+    ex.restricted_to = 3
+    ex.wallet(3)[2] = Decimal(5)
+    for subaccount in (None, 3):
+        client = make_client(ex, subaccount=subaccount)
+        ex.sleep(2)
+        assert client.get_balance(2)["dollars"] == 5
+    unnamed = make_client(ex)
+    created = place(unnamed, cid="locked")
+    assert ex.orders[created["order_id"]]["_sub"] == 3 and ex.wallet(3)[2] == Decimal("4.53")
+    assert unnamed.cancel_order(created["order_id"], TICKER)["order_id"] == created["order_id"]
+    assert ex.balances[2] == 20, "nothing touched the primary account"
+
+    for wrong in (0, 5):
+        client = make_client(ex, subaccount=wrong)
+        ex.sleep(2)
+        for call in (lambda: client.get_balance(2), client.list_orders, client.list_fills, client.list_positions,
+                     lambda: place(client, cid="wrong"), lambda: client.cancel_order(created["order_id"], TICKER)):
+            with pytest.raises(kc.KalshiAPIError) as err:
+                call()
+            assert (err.value.status, err.value.code) == (403, "subaccount_is_restricted_by_API_key")
+
+
+@pytest.mark.parametrize("bad", [-1, 64, 100, True, False, "3", 3.0, 2.5])
+def test_a_subaccount_that_is_not_a_whole_number_from_0_to_63_is_refused(bad):
+    with pytest.raises(kc.KalshiConfigError, match="subaccount"):
+        kc.KalshiClient(KEY_ID, ed_key(), subaccount=bad)
+    with pytest.raises(ValueError, match="subaccount"):
+        kc.order_body("T", "yes", 10, 1, "cid", subaccount=bad)
+
+
+@pytest.mark.parametrize("good", [0, 1, 63])
+def test_subaccounts_0_to_63_are_accepted_and_0_is_sent_when_named(good):
+    assert kc.order_body("T", "yes", 10, 1, "cid", subaccount=good)["subaccount"] == good
+    assert "subaccount" not in kc.order_body("T", "yes", 10, 1, "cid")
+    assert "subaccount" not in kc.order_body("T", "yes", 10, 1, "cid", subaccount=None)
+    assert kc.KalshiClient(KEY_ID, ed_key(), subaccount=good).subaccount == good

@@ -30,6 +30,8 @@ READBACK_PAUSE_S = 0.8
 MIN_SHARD_DOLLARS = Decimal("0.02")
 CONFIRM = {"prod": "PLACE-PROD", "demo": "PLACE-DEMO"}
 AUTH_HINTS = (     # Kalshi's 401 and 403 causes
+    ("subaccount_is_restricted_by_API_key", "this key is locked to one subaccount: unset KALSHI_SUBACCOUNT, or set "
+                                            "it to the subaccount the key is locked to"),
     ("INCORRECT_API_KEY_SIGNATURE", "the private key does not match the key id, or its line breaks were damaged"),
     ("NOT_FOUND", "Kalshi does not know this key here: wrong KALSHI_ENV (prod and demo keys are separate) "
                   "or the key was deleted"),
@@ -40,7 +42,8 @@ AUTH_HINTS = (     # Kalshi's 401 and 403 causes
 ORDER_HINTS = (
     ("insufficient_shard_balance", "no money on this exchange shard; move funds to the Crypto & Commodities "
                                    "shard in Kalshi"),
-    ("insufficient_balance", "not enough balance for even a 1 cent order"),
+    ("insufficient_balance", "not enough balance for even a 1 cent order; if the money is in a subaccount, set "
+                            "KALSHI_SUBACCOUNT to its number"),
 )
 
 
@@ -81,7 +84,7 @@ def market_close_ts(market):
 
 def default_client(settings):
     return kc.KalshiClient.from_env(env=settings.env, exchange_index=settings.exchange_index, require_key=False,
-                                    max_skew_s=settings.max_clock_skew_s)
+                                    subaccount=settings.subaccount, max_skew_s=settings.max_clock_skew_s)
 
 
 def _print(text):
@@ -266,7 +269,7 @@ class Check:
         cid = "chk:%d:%s" % (self.run_ts, tag)
         expiration = int(min(self.clock() + TEST_TTL_S, closes - 15))
         body = kc.order_body(ticker, outcome, TEST_CENTS, 1, cid, exchange_index=self.c.exchange_index,
-                             expiration_ts=expiration)
+                             expiration_ts=expiration, subaccount=self.c.subaccount)
         return cid, expiration, body
 
     def preview(self, market):

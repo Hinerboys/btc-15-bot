@@ -41,6 +41,7 @@ class Settings:
     balance_tolerance_cents: int = 5
     max_api_errors: int = 3
     max_clock_skew_s: float = 10.0
+    subaccount: Optional[int] = None    # KALSHI_SUBACCOUNT; None sends no subaccount field at all
 
     @property
     def min_seconds_to_close(self):
@@ -86,6 +87,12 @@ class Settings:
         streak = None
         if streak_text not in _OFF:
             streak = number("MAX_CONSECUTIVE_LOSSES", None, int, 1, 1000)
+        sub_text = raw("KALSHI_SUBACCOUNT") or ""
+        subaccount = None
+        if sub_text:      # strict: plain digits only, so "+3", "1_0" or "3.0" fail instead of quietly meaning 3 or 10
+            if not re.fullmatch(r"[0-9]{1,2}", sub_text) or int(sub_text) > 63:
+                raise ValueError("KALSHI_SUBACCOUNT must be a whole number from 0 to 63 (or unset), got %r" % sub_text)
+            subaccount = int(sub_text)
 
         settings = cls(
             live=live_text in _TRUE,
@@ -105,6 +112,7 @@ class Settings:
             balance_tolerance_cents=number("BALANCE_TOLERANCE_CENTS", d.balance_tolerance_cents, int, 0, 10000),
             max_api_errors=number("MAX_API_ERRORS", d.max_api_errors, int, 1, 100),
             max_clock_skew_s=number("MAX_CLOCK_SKEW_S", d.max_clock_skew_s, float, 1.0, 25.0),
+            subaccount=subaccount,
         )
         if settings.min_entry_cents > settings.max_entry_cents:
             raise ValueError("MIN_ENTRY_CENTS (%d) is above MAX_ENTRY_CENTS (%d)"
@@ -236,6 +244,7 @@ def balance_matches(expected, actual, s, contracts):
 BENIGN_CODES = {"market_inactive", "trading_is_paused", "exchange_is_paused"}
 FUNDS_CODES = {"insufficient_balance", "insufficient_shard_balance"}
 EXISTS_CODES = {"order_already_exists", "order_in_progress"}
+SUBACCOUNT_RESTRICTED_CODE = "subaccount_is_restricted_by_API_key"   # 403: the key is locked to another subaccount
 
 
 def _post_only_cross(exc):
@@ -249,8 +258,8 @@ def classify_error(exc):
 
     skip    - nothing was placed and nothing is wrong with us (market paused, rate limited, would cross)
     count   - transient; the trader halts after MAX_API_ERRORS in a row
-    halt    - stop trading until an operator resumes (clock skew, auth failure, insufficient funds, anything
-              unexpected)
+    halt    - stop trading until an operator resumes (clock skew, auth failure, a key locked to another subaccount,
+              insufficient funds, anything unexpected)
     unknown - a write may have been processed; read the order back by client_order_id, never resend
     """
     if isinstance(exc, kc.ClockSkewError):
@@ -263,6 +272,8 @@ def classify_error(exc):
         return "halt", "config_error"
     if isinstance(exc, kc.KalshiAPIError):
         code = exc.code or ""
+        if code.lower() == SUBACCOUNT_RESTRICTED_CODE.lower():
+            return "halt", "subaccount_restricted"
         if exc.status in (401, 403):
             return "halt", "auth_failed"
         if code in FUNDS_CODES:
