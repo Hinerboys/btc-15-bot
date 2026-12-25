@@ -221,33 +221,32 @@ def test_the_hooks_dict_is_never_changed_and_the_trader_gets_a_copy(monkeypatch,
     [entered] = fake.entered
     assert entered["decision"] == "DOWN" and entered is not sent
     assert sent == before and sent["decision"] == "UP"
-    assert entered["contracts"] == 5
-    assert entered["tier"] == 5
-    assert {k: v for k, v in entered.items() if k not in ("decision", "contracts", "tier")} == \
+    assert entered["contracts"] == 3
+    assert "tier" not in entered
+    assert {k: v for k, v in entered.items() if k not in ("decision", "contracts")} == \
         {k: v for k, v in sent.items() if k != "decision"}
 
 
-@pytest.mark.parametrize("distance,contracts", [
-    (D("15"), 1), (D("-24.99"), 1), (D("25"), 2), (D("-34.99"), 2), (D("35"), 3), (D("-49.99"), 3),
-    (D("50"), 4), (D("-64.99"), 4), (D("65"), 5), (D("-400"), 5)])
-def test_spot_vs_strike_sizes_by_the_gap(monkeypatch, fake, distance, contracts):
+@pytest.mark.parametrize("distance", [D("15"), D("-24.99"), D("25"), D("-34.99"), D("35"),
+                                      D("-49.99"), D("50"), D("-64.99"), D("65"), D("-400")])
+def test_spot_vs_strike_requests_three_contracts_at_every_gap(monkeypatch, fake, distance):
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     live_hook.on_decision(hook(strike_distance=distance))
     [entered] = fake.entered
-    assert entered["contracts"] == contracts
-    assert entered["tier"] == contracts
+    assert entered["contracts"] == 3
+    assert "tier" not in entered
     assert entered["decision"] == ("UP" if distance > 0 else "DOWN")
 
 
-@pytest.mark.parametrize("distance", [D("35"), D("-35")])
-def test_tier_three_is_based_on_gap_not_contract_cap(tmp_path, monkeypatch, distance):
-    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=1)
+@pytest.mark.parametrize("distance", [D("15"), D("-15"), D("90"), D("-90")])
+def test_flat_spot_vs_strike_size_remains_capped_by_contracts_per_market(tmp_path, monkeypatch, distance):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=2)
     monkeypatch.setattr(tr, "_default", rig.t)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     result = bot.hand_to_trader(hook(strike_distance=distance))
-    assert result.status == "placed" and result.entry == "taker" and result.cap == 65
+    assert result.status == "placed" and result.entry == "taker" and result.cap == 60
     [create] = rig.ex.creates()
-    assert create.body["count"] == "1.00" and create.body["post_only"] is False
+    assert create.body["count"] == "2.00" and create.body["post_only"] is False
     assert rig.order()["direction"] == ("UP" if distance > 0 else "DOWN")
 
 
@@ -261,10 +260,10 @@ def test_scorer_signal_keeps_the_configured_size(monkeypatch, fake):
 def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
-    fake.result = tr.EntryResult("skipped", "quote_stale", TICKER, entry="taker", cap=65)
+    fake.result = tr.EntryResult("skipped", "quote_stale", TICKER, entry="taker", cap=60)
     live_hook.on_decision(hook(decision="STAY", strike_distance=D("-80")))
-    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | contracts_requested=5 | "
-            "tier=5 | entry=taker | cap=65 | "
+    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | contracts_requested=3 | "
+            "entry=taker | cap=60 | "
             "spot=87012.34 | strike=87000.50 | strike_distance=-80 "
             "| result=skipped (quote_stale)" % TICKER) in [r.getMessage() for r in caplog.records]
 
@@ -340,17 +339,16 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog):
     monkeypatch.setenv("KALSHI_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----\nsecretsecret\n-----END PRIVATE KEY-----")
     live_hook.startup()
     assert ("trade hook | TRADE_SIGNAL=spot_vs_strike | MAX_SECONDS_SINCE_OPEN=180 | SPOT_STRIKE_MIN_DISTANCE=15 "
-            "| size_tiers=$25:2,$35:3,$50:4,$65:5 | mode=paper | "
-            "MAX_ENTRY_CENTS_STRONG=65 | STRONG_TAKER=1 | kalshi_key=set") in caplog.text
+            "| mode=paper | kalshi_key=set") in caplog.text
     assert "trade rules | live=False | kill_switch=False" in caplog.text
+    assert "trade rules |" in caplog.text and "max_entry_cents=60" in caplog.text
     assert "key-id-9f3a7c" not in caplog.text and "secretsecret" not in caplog.text
 
 
 def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(caplog):
     caplog.set_level(logging.INFO)
     live_hook.startup()
-    assert ("trade hook | TRADE_SIGNAL=off | mode=paper | MAX_ENTRY_CENTS_STRONG=65 | STRONG_TAKER=1 | "
-            "kalshi_key=missing") in caplog.text
+    assert "trade hook | TRADE_SIGNAL=off | mode=paper | kalshi_key=missing" in caplog.text
 
 
 def test_startup_says_so_when_the_trading_settings_are_invalid(monkeypatch, caplog):
@@ -391,7 +389,7 @@ def test_a_paper_decision_becomes_a_paper_row(tmp_path, monkeypatch):
     assert (result.status, result.mode, result.ticker) == ("paper", "paper", TICKER)
     row = rig.order()
     assert (row["mode"], row["status"], row["direction"], row["outcome"], row["book_side"], row["price_cents"]) == (
-        "paper", "paper", "UP", "yes", "bid", 47)
+        "paper", "paper", "UP", "yes", "bid", 49)
     assert row["exchange_order_id"] is None and rig.ex.log == []
     assert sent == before
     assert bot.hand_to_trader(hook()).reason == "already_attempted"
@@ -418,7 +416,7 @@ def test_price_band_skip_includes_checked_no_ask_for_spot_signal(tmp_path, monke
     result = bot.hand_to_trader(hook(strike_distance=D("-73.24"), yes_bid=D("0.34"), yes_ask=D("0.35")))
     assert (result.status, result.reason) == ("skipped", "price_out_of_band")
     assert ("outcome=no | entry=taker | price_cents=66 | yes_bid_cents=34 | yes_ask_cents=35 | "
-            "min_cents=40 | cap_cents=65 | band_reason=above_cap") in caplog.text
+            "min_cents=40 | cap_cents=60 | band_reason=above_cap") in caplog.text
     assert "result=skipped (price_out_of_band)" in caplog.text
     assert not rig.sql("SELECT * FROM trader_orders")
 
@@ -444,27 +442,25 @@ def test_with_no_variables_set_nothing_is_traded_even_when_every_guard_would_pas
 
 
 @pytest.mark.parametrize("signal,over,side,price", [
-    ("scorer", dict(decision="UP"), "bid", "0.4700"),
-    ("scorer", dict(decision="DOWN"), "ask", "0.4900"),
-    ("spot_vs_strike", dict(decision="STAY", strike_distance=D("25")), "bid", "0.4700"),
-    ("spot_vs_strike", dict(decision="UP", strike_distance=D("-25")), "ask", "0.4900")])
-def test_live_one_order_is_placed_then_cancelled_by_the_housekeeping(tmp_path, monkeypatch, signal, over, side,
-                                                                      price):
-    rig = Rig(tmp_path)
+    ("scorer", dict(decision="UP"), "bid", "0.4900"),
+    ("scorer", dict(decision="DOWN"), "ask", "0.4700"),
+    ("spot_vs_strike", dict(decision="STAY", strike_distance=D("25")), "bid", "0.4900"),
+    ("spot_vs_strike", dict(decision="UP", strike_distance=D("-25")), "ask", "0.4700")])
+def test_live_entries_are_immediate_takers_and_reconcile(tmp_path, monkeypatch, signal, over, side, price):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=3 if signal == "spot_vs_strike" else 1)
     monkeypatch.setattr(tr, "_default", rig.t)
     monkeypatch.setenv("TRADE_SIGNAL", signal)
     result = bot.hand_to_trader(hook(**over))
     assert (result.status, result.mode) == ("placed", "live")
     (create,) = rig.ex.creates()
-    assert (create.body["side"], create.body["price"], create.body["count"]) == (side, price, "1.00")
-    assert rig.order()["status"] == "resting"
-
-    assert live_hook.manage() == {"orders": 1, "cancels": 0, "reconciled": 0}, "not yet overdue"
-    rig.ex.sleep(46)
-    assert live_hook.manage()["cancels"] == 1
-    assert rig.ex.orders[result.order_id]["status"] == "canceled"
-    row = rig.order()
-    assert (row["status"], row["filled"]) == ("canceled", 0) and row["reconciled_at"] is not None
+    expected_count = "3.00" if signal == "spot_vs_strike" else "1.00"
+    assert (create.body["side"], create.body["price"], create.body["count"], create.body["post_only"]) == (
+        side, price, expected_count, False)
+    assert rig.order()["status"] == "filled"
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert live_hook.manage()["reconciled"] == 1
+    assert rig.order()["reconciled_at"] is not None
     assert len(rig.ex.creates()) == 1
 
 

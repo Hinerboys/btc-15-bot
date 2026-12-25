@@ -212,7 +212,7 @@ def test_enter_never_raises_even_when_the_database_is_down(tmp_path):
 
 # ---- live entry
 
-def test_live_up_rests_one_post_only_yes_bid(tmp_path, caplog):
+def test_live_up_places_a_non_post_only_yes_limit(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger="btc15.trader")
     rig = Rig(tmp_path)
     res = enter(rig.t)
@@ -220,7 +220,7 @@ def test_live_up_rests_one_post_only_yes_bid(tmp_path, caplog):
     (create,) = rig.ex.creates()
     assert create.body == {"ticker": TICKER, "client_order_id": "b15:%s:yes" % TICKER, "side": "bid",
                            "count": "1.00", "price": "0.4800", "time_in_force": "good_till_canceled",
-                           "self_trade_prevention_type": "taker_at_cross", "post_only": True,
+                           "self_trade_prevention_type": "taker_at_cross", "post_only": False,
                            "exchange_index": 2, "expiration_time": int(T0 + 100 + 45)}
     order = rig.ex.orders[res.order_id]
     assert (order["status"], order["outcome_side"], order["yes_price_dollars"]) == ("resting", "yes", "0.4800")
@@ -454,7 +454,7 @@ def test_an_invalid_requested_size_is_skipped(tmp_path, bad):
     assert rig.sql("SELECT * FROM trader_orders") == []
 
 
-def test_a_tiered_size_the_balance_cannot_cover_is_reduced_not_halted(tmp_path):
+def test_requested_size_the_balance_cannot_cover_is_reduced_not_halted(tmp_path):
     rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
     rig.ex.balances = {0: D(0), 2: D("1.00")}
     res = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
@@ -463,9 +463,9 @@ def test_a_tiered_size_the_balance_cannot_cover_is_reduced_not_halted(tmp_path):
     assert rig.order()["contracts"] == 2
 
 
-@pytest.mark.parametrize("balance,expected", [("0.47", 0), ("0.48", 1), ("0.95", 1), ("0.96", 2),
-                                                ("2.39", 4), ("2.40", 5)])
-def test_sized_live_orders_obey_affordability_boundaries(tmp_path, balance, expected):
+@pytest.mark.parametrize("balance,expected", [("0.49", 0), ("0.50", 1), ("0.99", 1), ("1.00", 2),
+                                                ("1.99", 4), ("2.49", 5)])
+def test_sized_live_orders_obey_taker_fee_affordability_boundaries(tmp_path, balance, expected):
     rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
     rig.ex.balances = {0: D(0), 2: D(balance)}
     result = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
@@ -504,14 +504,14 @@ def test_the_market_itself_is_checked_before_any_order(tmp_path, change, reason)
     assert rig.sql("SELECT * FROM trader_orders") == []
 
 
-def test_a_stale_quote_that_would_cross_is_refused_by_the_exchange_and_never_chased(tmp_path):
+def test_non_post_only_limit_fills_when_a_stale_quote_is_marketable(tmp_path):
     rig = Rig(tmp_path)
     rig.ex.set_book(TICKER, [("0.4700", "10.00")], [("0.5200", "10.00")])      # the real YES ask is 48
     res = enter(rig.t)                                                         # the caller still believes 49
-    assert (res.status, res.reason) == ("skipped", "post_only_would_cross")
+    assert res.status == "placed"
     row = rig.order()
-    assert row["status"] == "rejected" and row["reconciled_at"] is not None
-    assert rig.t.blocked() is None and rig.ex.balances[2] == 20
+    assert row["status"] == "filled" and row["reconciled_at"] is None
+    assert rig.t.blocked() is None and rig.ex.balances[2] < 20
     assert enter(rig.t).reason == "already_attempted"
     assert len(rig.ex.creates()) == 1
 
@@ -1397,17 +1397,17 @@ def decision(**over):
 
 
 @pytest.mark.parametrize("direction,yes_bid,yes_ask,side,wire_price", [
-    ("UP", "0.61", "0.63", "bid", "0.6300"),
-    ("DOWN", "0.37", "0.39", "ask", "0.3700"),
+    ("UP", "0.56", "0.58", "bid", "0.5800"),
+    ("DOWN", "0.42", "0.44", "ask", "0.4200"),
 ])
-def test_tier_three_taker_fills_at_chosen_side_ask_and_reconciles_fee(
+def test_down_taker_fills_at_chosen_side_ask_and_reconciles_fee(
         tmp_path, caplog, direction, yes_bid, yes_ask, side, wire_price):
     caplog.set_level(logging.INFO)
     rig = Rig(tmp_path, CONTRACTS_PER_MARKET=1)
     rig.ex.set_book(TICKER, [(yes_bid, "20")], [(str(D(1) - D(yes_ask)), "20")])
     out = rig.t.enter_decision(decision(decision=direction, yes_bid=D(yes_bid), yes_ask=D(yes_ask),
-                                        tier=3, contracts=3))
-    assert out.status == "placed" and out.entry == "taker" and out.cap == 65
+                                        contracts=3))
+    assert out.status == "placed" and out.entry == "taker" and out.cap == 60
     [create] = rig.ex.creates()
     assert (create.body["side"], create.body["price"], create.body["count"], create.body["post_only"]) == (
         side, wire_price, "1.00", False)
@@ -1415,83 +1415,89 @@ def test_tier_three_taker_fills_at_chosen_side_ask_and_reconciles_fee(
     assert create.body["self_trade_prevention_type"] == "taker_at_cross"
     assert create.body["expiration_time"] and rig.order()["status"] == "filled"
     assert rig.ex.fills[0]["is_taker"] is True
-    assert "tier=3 | entry=taker | cap=65" in caplog.text
+    assert "entry=taker | cap=60" in caplog.text
     rig.ex.sleep(905)
     rig.ex.settle(TICKER, "yes" if direction == "UP" else "no")
     assert rig.t.manage()["reconciled"] == 1
     row = rig.order()
-    assert D(str(row["fees"])) == D("0.02") and D(str(row["pnl"])) == D("0.35")
+    assert D(str(row["fees"])) == D("0.02") and D(str(row["pnl"])) == D("0.40")
     assert rig.t.blocked() is None
 
 
-@pytest.mark.parametrize("tier,direction,bid,ask,expected", [
-    (1, "UP", "0.61", "0.63", "price_out_of_band"),
-    (2, "UP", "0.61", "0.63", "price_out_of_band"),
-    (3, "UP", "0.65", "0.66", "price_out_of_band"),
-    (3, "DOWN", "0.34", "0.35", "price_out_of_band"),
-    (None, "UP", "0.61", "0.63", "price_out_of_band"),
+@pytest.mark.parametrize("direction,bid,ask,expected,price", [
+    ("UP", "0.58", "0.60", "paper", 60),
+    ("UP", "0.59", "0.61", "skipped", None),
+    ("DOWN", "0.40", "0.42", "paper", 60),
+    ("DOWN", "0.39", "0.41", "skipped", None),
 ])
-def test_weak_and_strong_entry_price_caps(tmp_path, tier, direction, bid, ask, expected):
+def test_every_entry_uses_the_standard_band_and_a_taker_limit(tmp_path, direction, bid, ask, expected, price):
     rig = Rig(tmp_path, live=False, client=False)
-    result = rig.t.enter_decision(decision(tier=tier, decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
-    assert (result.status, result.reason) == ("skipped", expected)
-    assert not rig.sql("SELECT * FROM trader_orders")
+    result = rig.t.enter_decision(decision(decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
+    assert result.status == expected
+    if expected == "paper":
+        order = rig.order()
+        assert order["price_cents"] == price
+    else:
+        assert result.reason == "price_out_of_band"
+        assert not rig.sql("SELECT * FROM trader_orders")
 
 
-@pytest.mark.parametrize("tier,direction,bid,ask,taker_enabled,outcome,entry,price,cap,band_reason", [
-    (5, "DOWN", "0.34", "0.35", True, "no", "taker", 66, 65, "above_cap"),
-    (3, "UP", "0.65", "0.66", True, "yes", "taker", 66, 65, "above_cap"),
-    (3, "UP", "0.38", "0.39", True, "yes", "taker", 39, 65, "below_min"),
-    (3, "DOWN", "0.61", "0.62", True, "no", "taker", 39, 65, "below_min"),
-    (2, "UP", "0.61", "0.62", True, "yes", "maker", 61, 60, "above_cap"),
-    (1, "DOWN", "0.38", "0.39", True, "no", "maker", 61, 60, "above_cap"),
-    (None, "UP", "0.39", "0.40", True, "yes", "maker", 39, 60, "below_min"),
-    (None, "DOWN", "0.60", "0.61", True, "no", "maker", 39, 60, "below_min"),
-    (3, "UP", "0.66", "0.67", False, "yes", "maker", 66, 65, "above_cap"),
-    (5, "DOWN", "0.349", "0.351", True, "no", "taker", 66, 65, "above_cap"),
+@pytest.mark.parametrize("direction,bid,ask,outcome,price,band_reason", [
+    ("DOWN", "0.39", "0.40", "no", 61, "above_cap"),
+    ("UP", "0.60", "0.61", "yes", 61, "above_cap"),
+    ("UP", "0.38", "0.39", "yes", 39, "below_min"),
+    ("DOWN", "0.61", "0.62", "no", 39, "below_min"),
+    ("UP", "0.58", "0.59", "yes", 59, "in_band"),
+    ("DOWN", "0.41", "0.42", "no", 59, "in_band"),
+    ("UP", "0.58", "0.60", "yes", 60, "in_band"),
+    ("DOWN", "0.40", "0.42", "no", 60, "in_band"),
 ])
 def test_price_band_skip_logs_the_checked_price_and_quotes(
-        tmp_path, caplog, tier, direction, bid, ask, taker_enabled, outcome, entry, price, cap, band_reason):
+        tmp_path, caplog, direction, bid, ask, outcome, price, band_reason):
     caplog.set_level(logging.INFO)
-    rig = Rig(tmp_path, live=False, client=False, STRONG_TAKER=int(taker_enabled))
-    result = rig.t.enter_decision(decision(tier=tier, decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
-    assert (result.status, result.reason) == ("skipped", "price_out_of_band")
-    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade skip |")]
-    assert line == (f"trade skip | ticker={TICKER} | reason=price_out_of_band | mode=paper | outcome={outcome}"
-                    f" | entry={entry} | price_cents={price} | yes_bid_cents={int(D(bid) * 100)}"
-                    f" | yes_ask_cents={int((D(ask) * 100).to_integral_value(rounding='ROUND_CEILING'))}"
-                    f" | min_cents=40 | cap_cents={cap} | band_reason={band_reason}")
-    assert not rig.sql("SELECT * FROM trader_orders")
+    rig = Rig(tmp_path, live=False, client=False)
+    result = rig.t.enter_decision(decision(decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
+    expected_status = "skipped" if band_reason in ("below_min", "above_cap") else "paper"
+    assert result.status == expected_status
+    if expected_status == "paper":
+        assert not any(r.getMessage().startswith("trade skip |") for r in caplog.records)
+    else:
+        [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade skip |")]
+        assert line == (f"trade skip | ticker={TICKER} | reason=price_out_of_band | mode=paper | outcome={outcome}"
+                        f" | entry=taker | price_cents={price} | yes_bid_cents={int(D(bid) * 100)}"
+                        f" | yes_ask_cents={int((D(ask) * 100).to_integral_value(rounding='ROUND_CEILING'))}"
+                        f" | min_cents=40 | cap_cents=60 | band_reason={band_reason}")
+        assert not rig.sql("SELECT * FROM trader_orders")
 
 
 def test_repeated_out_of_band_skips_log_each_checked_price(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     rig = Rig(tmp_path, live=False, client=False)
     for bid, ask in (("0.34", "0.35"), ("0.33", "0.34")):
-        result = rig.t.enter_decision(decision(tier=5, decision="DOWN", yes_bid=D(bid), yes_ask=D(ask)))
+        result = rig.t.enter_decision(decision(decision="DOWN", yes_bid=D(bid), yes_ask=D(ask)))
         assert result.reason == "price_out_of_band"
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade skip |")]
     assert len(lines) == 2 and "price_cents=66" in lines[0] and "price_cents=67" in lines[1]
 
 
-def test_strong_taker_off_uses_post_only_but_keeps_strong_cap(tmp_path):
-    rig = Rig(tmp_path, STRONG_TAKER=0)
-    rig.ex.set_book(TICKER, [("0.63", "20")], [("0.36", "20")])
-    result = rig.t.enter_decision(decision(tier=3, yes_bid=D("0.63"), yes_ask=D("0.64")))
-    assert result.status == "placed" and (result.entry, result.cap) == ("maker", 65)
+def test_legacy_strong_settings_are_ignored_and_every_order_is_taker(tmp_path):
+    rig = Rig(tmp_path, STRONG_TAKER="invalid", MAX_ENTRY_CENTS_STRONG="invalid")
+    rig.ex.set_book(TICKER, [("0.57", "20")], [("0.41", "20")])
+    result = rig.t.enter_decision(decision(yes_bid=D("0.57"), yes_ask=D("0.59")))
+    assert result.status == "placed" and (result.entry, result.cap) == ("taker", 60)
     [create] = rig.ex.creates()
-    assert create.body["post_only"] is True and create.body["price"] == "0.6300"
-    assert rig.order()["status"] == "resting"
+    assert create.body["post_only"] is False and create.body["price"] == "0.5900"
+    assert rig.order()["status"] == "filled"
 
 
 @pytest.mark.parametrize("balance,expected", [
-    ("0.63", 0), ("0.64", 0), ("0.65", 1), ("1.29", 1), ("1.30", 2),
+    ("0.59", 0), ("0.60", 1), ("1.19", 1), ("1.20", 2), ("1.80", 3),
 ])
 def test_taker_affordability_reserves_fee_before_sizing(tmp_path, balance, expected):
     rig = Rig(tmp_path, CONTRACTS_PER_MARKET=3)
     rig.ex.balances = {0: D(0), 2: D(balance)}
-    rig.ex.set_book(TICKER, [("0.61", "20")], [("0.37", "20")])
-    result = rig.t.enter_decision(decision(tier=3, contracts=3, yes_bid=D("0.61"), yes_ask=D("0.63")))
+    rig.ex.set_book(TICKER, [("0.56", "20")], [("0.42", "20")])
+    result = rig.t.enter_decision(decision(contracts=3, yes_bid=D("0.56"), yes_ask=D("0.58")))
     if expected:
         assert result.status == "placed" and rig.order()["contracts"] == expected
     else:
@@ -1501,8 +1507,8 @@ def test_taker_affordability_reserves_fee_before_sizing(tmp_path, balance, expec
 
 def test_partial_taker_fill_cancels_remainder_then_reconciles_actual_fill(tmp_path):
     rig = Rig(tmp_path, CONTRACTS_PER_MARKET=3)
-    rig.ex.set_book(TICKER, [("0.61", "20")], [("0.37", "1")])
-    out = rig.t.enter_decision(decision(tier=3, contracts=3, yes_bid=D("0.61"), yes_ask=D("0.63")))
+    rig.ex.set_book(TICKER, [("0.56", "20")], [("0.42", "1")])
+    out = rig.t.enter_decision(decision(contracts=3, yes_bid=D("0.56"), yes_ask=D("0.58")))
     assert out.status == "placed" and rig.order()["filled"] == 1
     assert rig.ex.orders[out.order_id]["remaining_count_fp"] == "2.00"
     rig.ex.sleep(46)
@@ -1511,7 +1517,7 @@ def test_partial_taker_fill_cancels_remainder_then_reconciles_actual_fill(tmp_pa
     rig.ex.settle(TICKER, "yes")
     assert rig.t.manage()["reconciled"] == 1
     row = rig.order()
-    assert (row["filled"], D(str(row["fees"])), D(str(row["pnl"]))) == (1, D("0.02"), D("0.35"))
+    assert (row["filled"], D(str(row["fees"])), D(str(row["pnl"]))) == (1, D("0.02"), D("0.40"))
     assert rig.t.blocked() is None
 
 
@@ -1522,29 +1528,29 @@ def test_partial_taker_fill_cancels_remainder_then_reconciles_actual_fill(tmp_pa
     (dict(close_time=dt(T0 + 150)), "too_close_to_close"),
     (dict(yes_bid=None), "no_quote"),
 ])
-def test_strong_taker_preserves_entry_guards(tmp_path, over, reason):
+def test_taker_entries_preserve_entry_guards(tmp_path, over, reason):
     rig = Rig(tmp_path, live=False, client=False)
-    out = rig.t.enter_decision(decision(tier=3, **over))
-    assert (out.status, out.reason, out.entry, out.cap) == ("skipped", reason, "taker", 65)
+    out = rig.t.enter_decision(decision(**over))
+    assert (out.status, out.reason, out.entry, out.cap) == ("skipped", reason, "taker", 60)
     assert not rig.sql("SELECT * FROM trader_orders")
 
 
-def test_an_up_decision_joins_the_best_yes_bid_and_a_down_decision_the_best_no_bid(tmp_path):
+def test_up_and_down_decisions_buy_at_the_selected_side_ask(tmp_path):
     rig = Rig(tmp_path, live=False, client=False)
     up = rig.t.enter_decision(decision())
     assert (up.status, up.mode, up.client_order_id) == ("paper", "paper", "b15:%s:yes" % TICKER)
     row = rig.order()
     assert (row["direction"], row["outcome"], row["book_side"], row["price_cents"], row["yes_price_cents"],
-            row["close_time"]) == ("UP", "yes", "bid", 47, 47, at(T0 + 900))
+            row["close_time"]) == ("UP", "yes", "bid", 49, 49, at(T0 + 900))
     down = rig.t.enter_decision(decision(ticker=NEXT_TICKER, decision=" down "))
     assert (down.status, down.client_order_id) == ("paper", "b15:%s:no" % NEXT_TICKER)
     row = rig.order(NEXT_TICKER)
     assert (row["direction"], row["outcome"], row["book_side"], row["price_cents"], row["yes_price_cents"]) == (
-        "DOWN", "no", "ask", 51, 49), "NO is bought at 100 minus the YES ask"
+        "DOWN", "no", "ask", 53, 47), "NO is bought at 100 minus the YES bid"
 
 
 @pytest.mark.parametrize("direction,outcome,side,price,no_price,balance", [
-    ("UP", "yes", "bid", "0.4700", "0.5300", "19.53"), ("DOWN", "no", "ask", "0.4900", "0.5100", "19.49")])
+    ("UP", "yes", "bid", "0.4900", "0.5100", "19.49"), ("DOWN", "no", "ask", "0.4700", "0.5300", "19.45")])
 def test_a_live_decision_reaches_the_exchange_as_the_right_side_and_price(tmp_path, direction, outcome, side,
                                                                           price, no_price, balance):
     rig = Rig(tmp_path)
@@ -1587,22 +1593,22 @@ def test_a_decision_with_a_missing_or_unusable_field_is_skipped_and_nothing_is_r
 
 def test_sub_cent_prices_are_rounded_so_the_order_is_never_more_aggressive_than_the_book(tmp_path):
     rig = Rig(tmp_path, live=False, client=False)
-    # a bid of 47.99 cents floors to 47 and an ask of 48.01 cents rises to 49
+    # The YES ask rounds up to a whole cent and is the UP taker price.
     assert rig.t.enter_decision(decision(yes_bid=D("0.4799"), yes_ask=D("0.4801"))).status == "paper"
-    assert rig.order()["price_cents"] == 47
+    assert rig.order()["price_cents"] == 49
     assert rig.t.enter_decision(decision(ticker=NEXT_TICKER, decision="DOWN", yes_bid=D("0.4799"),
                                          yes_ask=D("0.4801"))).status == "paper"
-    assert rig.order(NEXT_TICKER)["price_cents"] == 51
+    assert rig.order(NEXT_TICKER)["price_cents"] == 53
     # 0.57 is not exact as a float; it must still mean 57 cents, not 56
     assert rig.t.enter_decision(decision(ticker="KXBTC15M-OTHER", yes_bid=0.57, yes_ask=0.59)).status == "paper"
-    assert rig.order("KXBTC15M-OTHER")["price_cents"] == 57
+    assert rig.order("KXBTC15M-OTHER")["price_cents"] == 59
 
 
 def test_other_number_and_time_types_are_accepted(tmp_path):
     rig = Rig(tmp_path, live=False, client=False)
     res = rig.t.enter_decision(decision(spot_age_s=D("2.000"), book_at=at(T0 + 99), decided_at=T0 + 100,
                                         close_time=at(T0 + 900), yes_bid="0.47", yes_ask="0.49"))
-    assert res.status == "paper" and rig.order()["price_cents"] == 47
+    assert res.status == "paper" and rig.order()["price_cents"] == 49
 
 
 def test_enter_decision_never_raises(tmp_path, monkeypatch):

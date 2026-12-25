@@ -74,29 +74,21 @@ def test_inverted_entry_band_is_rejected():
         risk.Settings.from_env({"MIN_ENTRY_CENTS": "70"})
 
 
-@pytest.mark.parametrize("env", [
-    {"STRONG_TAKER": "true"}, {"STRONG_TAKER": "2"}, {"MAX_ENTRY_CENTS_STRONG": "100"},
-    {"MIN_ENTRY_CENTS": "66", "MAX_ENTRY_CENTS": "70"},
+def test_retired_strong_entry_variables_are_ignored():
+    settings = risk.Settings.from_env({"STRONG_TAKER": "not-a-boolean", "MAX_ENTRY_CENTS_STRONG": "not-a-number"})
+    assert settings.max_entry_cents == 60
+    assert "strong_taker" not in settings.describe()
+    assert "max_entry_cents_strong" not in settings.describe()
+
+
+@pytest.mark.parametrize("direction,price,bid,ask,expected", [
+    ("UP", 60, 58, 60, None),
+    ("UP", 61, 59, 61, "price_out_of_band"),
+    ("DOWN", 60, 40, 42, None),
+    ("DOWN", 61, 39, 41, "price_out_of_band"),
 ])
-def test_invalid_strong_entry_settings_fail_closed(env):
-    with pytest.raises(ValueError, match="STRONG_TAKER|MAX_ENTRY_CENTS_STRONG"):
-        risk.Settings.from_env(env)
-
-
-def test_strong_taker_flag_and_custom_cap():
-    settings = risk.Settings.from_env({"STRONG_TAKER": "0", "MAX_ENTRY_CENTS_STRONG": "68"})
-    assert not settings.strong_taker and settings.max_entry_cents_strong == 68
-    settings = risk.Settings.from_env({})
-    assert settings.strong_taker and settings.max_entry_cents_strong == 65
-
-
-def test_only_strong_taker_can_cross_with_higher_cap():
-    args = dict(direction="UP", limit_price_cents=63, spot_age_s=1, quote_age_s=1, best_bid=62, best_ask=63)
-    assert risk.check_entry(S, **args) == "price_out_of_band"
-    assert risk.check_entry(S, **args, strong=True) == "would_cross"
-    assert risk.check_entry(S, **args, strong=True, taker=True) is None
-    assert risk.check_entry(S, **dict(args, limit_price_cents=66, best_bid=65, best_ask=66),
-                            strong=True, taker=True) == "price_out_of_band"
+def test_standard_entry_band_applies_to_every_direction(direction, price, bid, ask, expected):
+    assert risk.check_entry(S, direction, price, 1, 1, bid, ask) == expected
 
 
 def test_loss_limits_are_off_unless_set():
@@ -149,7 +141,6 @@ def test_a_clean_entry_passes():
     (dict(best_bid=47, best_ask=50), "spread_too_wide"),
     (dict(limit_price_cents=39, best_bid=39, best_ask=40), "price_out_of_band"),
     (dict(limit_price_cents=61, best_bid=61, best_ask=62), "price_out_of_band"),
-    (dict(limit_price_cents=49, best_bid=48, best_ask=49), "would_cross"),
     (dict(spot_age_s=None), "spot_age_unknown"),
     (dict(spot_age_s=-1), "spot_age_unknown"),
     (dict(spot_age_s=float("nan")), "spot_age_unknown"),
@@ -173,10 +164,9 @@ def test_limits_are_inclusive(over):
 
 
 def test_down_prices_the_no_side():
-    # NO bid is 100 - ask = 48; joining it rests (bid 48, ask 52 -> YES spread 4 is too wide, so use 50/52)
+    # NO ask is 100 - the YES bid, so the taker price is 50 cents.
     assert entry(direction="DOWN", limit_price_cents=48, best_bid=50, best_ask=52) is None
-    # a NO price of 50 would trade against the YES bid at 50
-    assert entry(direction="DOWN", limit_price_cents=50, best_bid=50, best_ask=52) == "would_cross"
+    assert entry(direction="DOWN", limit_price_cents=50, best_bid=50, best_ask=52) is None
     assert entry(direction="DOWN", limit_price_cents=62, best_bid=37, best_ask=38) == "price_out_of_band"
 
 
