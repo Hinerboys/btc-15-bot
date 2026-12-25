@@ -2,14 +2,29 @@
 
 This directory is isolated from the real-money bot. No production imports, trading
 requests, credentials, root dependency changes, or deployment configuration.
-Python 3.12 standard library only. Run from the repository root.
+Python 3.12 standard library for offline work; Railway uses the already-existing
+root `psycopg2-binary` dependency for durable Postgres storage. Run from the repo root.
 
 ```sh
 python -m research.backfill
-python -m research.features --offset 0
-python -m research.evaluate
+python -m research.run --offline
 python -m unittest discover -s research -p 'test_*.py'
 ```
+
+On Railway the single start command is `python -m research.run` (or the
+`research.run_all` alias): public backfill -> features -> nested walk-forward ->
+report/charts -> Postgres artifacts -> exit 0. It evaluates offsets 0 and 70
+seconds separately. See [RAILWAY.md](RAILWAY.md) for setup and export.
+For an offline smoke test, never reusing a real database:
+
+```sh
+python -m research.run --demo --data research/data/demo \
+  --train-days 7 --trials 16 --min-trades 10
+```
+
+Demo reports and charts are prominently marked synthetic. The demo refuses
+to overwrite real history or write to Postgres. Real historical findings require
+public endpoint access and cannot be inferred from these fixtures.
 
 `research/data/` is gitignored: SQLite history, URL-keyed raw public response
 cache, feature CSV, and evaluation JSON. Rerunning resumes completed pages and
@@ -18,7 +33,10 @@ to collect new settlements; `--retry-missing-quotes` retries previously absent
 opening candles. Market history includes both rolling and archive APIs. HTTP
 404/410 archive/quote omissions are logged explicitly; other failures stop
 the collector. The collector does not claim completeness beyond what APIs serve.
-Request pacing defaults to one second, with bounded backoff on rate limits.
+Request pacing defaults to two seconds, with bounded backoff on rate limits.
+Both APIs pause from 30 seconds before each quarter-hour until 210 seconds after,
+protecting the live bot's entry/capture window. Environment variables in
+RAILWAY.md configure the same safety gate on both backfill entry points.
 If the provided read host fails, `--kalshi-base
 https://api.elections.kalshi.com/trade-api/v2` uses the official public alternative.
 

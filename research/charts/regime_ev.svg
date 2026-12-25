@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="220" role="img" aria-label="Regime EV: no real observations">
+<rect width="100%" height="100%" fill="white"/>
+<text x="30" y="50" font-size="24">Expected value by market regime</text>
+<text x="30" y="110" font-size="20" fill="#9a3412">NO REAL DATA - awaiting Railway backfill and unseen-period evaluation</text>
+<text x="30" y="155" font-size="16">Trend/chop, volatility and recent high/low rules remain hypotheses.</text>
+</svg>

@@ -3,9 +3,11 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -49,21 +51,44 @@ def connect(path):
 
 
 class PublicClient:
-    def __init__(self, cache, delay=1.0, retries=5):
+    def __init__(self, cache, delay=2.0, retries=5, before=30, after=210, store=None):
         self.cache = Path(cache)
         self.cache.mkdir(parents=True, exist_ok=True)
         self.delay = delay
         self.retries = retries
         self.last_request = 0.0
+        if delay < .5 or before < 0 or after < 0 or before + after >= 900:
+            raise ValueError("Unsafe throttle or invalid market-open blackout")
+        self.before = before
+        self.after = after
+        self.store = store
+
+    def wait_for_safe_request(self):
+        time.sleep(max(0, self.delay - (time.monotonic() - self.last_request)))
+        while True:
+            phase = time.time() % 900
+            if phase < self.after:
+                wait = self.after - phase
+            elif self.before and phase >= 900 - self.before:
+                wait = 900 - phase + self.after
+            else:
+                break
+            logging.info("Pausing public requests around market open for %.1fs", wait)
+            time.sleep(wait)
+        self.last_request = time.monotonic()
 
     def get(self, base, path, params=None, refresh=False):
         url = base + path + ("?" + urlencode(sorted(params.items())) if params else "")
-        file = self.cache / (hashlib.sha256(url.encode()).hexdigest() + ".json")
+        key = hashlib.sha256(url.encode()).hexdigest()
+        file = self.cache / (key + ".json")
         if file.exists() and not refresh:
             return json.loads(file.read_text())["payload"]
+        if self.store and not refresh:
+            cached = self.store.get_response(key)
+            if cached is not None:
+                return cached
         for attempt in range(self.retries):
-            time.sleep(max(0, self.delay - (time.monotonic() - self.last_request)))
-            self.last_request = time.monotonic()
+            self.wait_for_safe_request()
             try:
                 with urlopen(Request(url, headers={"User-Agent": "btc15-public-research/1"}),
                              timeout=40) as response:
@@ -72,13 +97,19 @@ class PublicClient:
                 temporary.write_text(json.dumps({"url": url, "fetched_at": iso(time.time()),
                                                  "payload": payload}))
                 temporary.replace(file)
+                if self.store:
+                    self.store.put_response(key, url, payload)
                 return payload
             except HTTPError as exc:
                 if exc.code not in (429, 500, 502, 503, 504):
                     raise
                 logging.warning("HTTP %s: %s (attempt %s)", exc.code, url, attempt + 1)
                 retry_after = exc.headers.get("Retry-After", "")
-                pause = float(retry_after) if retry_after.isdigit() else 2 ** attempt
+                pause = 2 ** attempt
+                if retry_after.isdigit():
+                    pause = max(pause, float(retry_after))
+                elif retry_after:
+                    pause = max(pause, parsedate_to_datetime(retry_after).timestamp()-time.time())
             except (URLError, TimeoutError) as exc:
                 logging.warning("Network error: %s (%s; attempt %s)", exc, url, attempt + 1)
                 pause = 2 ** attempt
@@ -101,7 +132,7 @@ def market_history(db, client, base, archive=False, refresh=False):
     path = "/historical/markets" if archive else "/markets"
     key = "markets:" + path
     cursor = state(db, key)
-    if refresh:
+    if refresh and cursor == "DONE":
         cursor = None
     elif cursor == "DONE":
         return
@@ -150,6 +181,12 @@ def coinbase_history(db, client):
                           {"granularity": 60, "start": iso(left), "end": iso(right)})
         if not isinstance(rows, list) or not rows:
             raise ValueError(f"Empty/invalid Coinbase candles for {iso(left)}; retry later")
+        in_range = [row for row in rows if len(row) == 6 and left <= row[0] < right]
+        if not in_range:
+            raise ValueError(f"No Coinbase candles inside requested interval {iso(left)}")
+        if len(in_range) != (right-left)//60:
+            logging.warning("Coinbase gap in %s: %s/%s minutes", iso(left),
+                            len(in_range), (right-left)//60)
         with db:
             for row in rows:
                 if len(row) != 6:
@@ -158,13 +195,6 @@ def coinbase_history(db, client):
                     db.execute("INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?)", row)
             set_state(db, key, "DONE")
         logging.info("Coinbase through %s", iso(right))
-
-
-def quote_price(value):
-    if value is None:
-        return None
-    price = float(value)
-    return price / 100 if price > 1 else price
 
 
 def quotes_history(db, client, base, retry_missing=False):
@@ -201,12 +231,30 @@ def quotes_history(db, client, base, retry_missing=False):
             set_state(db, key, "DONE" if candles else "UNAVAILABLE")
 
 
+def collect(db, client, base=KALSHI, refresh=False, skip_quotes=False, retry_missing=False):
+    market_history(db, client, base, refresh=refresh)
+    # Archive API is separate from the rolling live API. Missing archive is explicit, not success.
+    try:
+        market_history(db, client, base, archive=True, refresh=refresh)
+    except HTTPError as exc:
+        if exc.code not in (404, 410):
+            raise
+        logging.warning("Historical markets API unavailable (HTTP %s); live history only", exc.code)
+        with db:
+            set_state(db, "archive_availability", f"HTTP {exc.code}")
+    coinbase_history(db, client)
+    if not skip_quotes:
+        quotes_history(db, client, base, retry_missing)
+    return {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("markets", "candles", "quotes")}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("research/data"))
     parser.add_argument("--kalshi-base", choices=[KALSHI, "https://api.elections.kalshi.com/trade-api/v2"],
                         default=KALSHI)
-    parser.add_argument("--delay", type=float, default=1.0)
+    parser.add_argument("--delay", type=float, default=float(os.getenv("RESEARCH_MIN_REQUEST_SECONDS", "2")))
     parser.add_argument("--refresh-markets", action="store_true")
     parser.add_argument("--skip-quotes", action="store_true")
     parser.add_argument("--retry-missing-quotes", action="store_true")
@@ -215,22 +263,11 @@ def main():
         parser.error("Use a request delay of at least 0.5 seconds")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     db = connect(args.data / "history.sqlite")
-    client = PublicClient(args.data / "cache", args.delay)
-    market_history(db, client, args.kalshi_base, refresh=args.refresh_markets)
-    # Archive API is separate from the rolling live API. Missing archive is explicit, not success.
-    try:
-        market_history(db, client, args.kalshi_base, archive=True, refresh=args.refresh_markets)
-    except HTTPError as exc:
-        if exc.code not in (404, 410):
-            raise
-        logging.warning("Historical markets API unavailable (HTTP %s); live history only", exc.code)
-        with db:
-            set_state(db, "archive_availability", f"HTTP {exc.code}")
-    coinbase_history(db, client)
-    if not args.skip_quotes:
-        quotes_history(db, client, args.kalshi_base, args.retry_missing_quotes)
-    counts = {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-              for table in ("markets", "candles", "quotes")}
+    client = PublicClient(args.data / "cache", args.delay,
+                          before=int(os.getenv("RESEARCH_PAUSE_BEFORE_SECONDS", "30")),
+                          after=int(os.getenv("RESEARCH_PAUSE_AFTER_SECONDS", "210")))
+    counts = collect(db, client, args.kalshi_base, args.refresh_markets,
+                     args.skip_quotes, args.retry_missing_quotes)
     logging.info("Stored %s", counts)
     db.close()
 

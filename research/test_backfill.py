@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from research.backfill import PublicClient, connect, market_history, coinbase_history, state
+from research.backfill import PublicClient, connect, market_history, coinbase_history, state, timestamp
 
 
 class BackfillTests(unittest.TestCase):
@@ -41,7 +41,8 @@ class BackfillTests(unittest.TestCase):
                 calls = 0
                 def get(self, base, path, params):
                     self.calls += 1
-                    return [[0, 99, 101, 100, 100, 1]]
+                    left, right = timestamp(params["start"]), timestamp(params["end"])
+                    return [[ts, 99, 101, 100, 100, 1] for ts in range(left, right, 60)]
             client = Client()
             coinbase_history(db, client)
             calls = client.calls
@@ -51,7 +52,7 @@ class BackfillTests(unittest.TestCase):
 
     def test_public_cache_and_failed_requests(self):
         with tempfile.TemporaryDirectory() as tmp:
-            client = PublicClient(tmp, delay=0, retries=1)
+            client = PublicClient(tmp, delay=.5, retries=1, before=0, after=0)
             from io import BytesIO
             with patch("research.backfill.urlopen", return_value=BytesIO(b'{"markets":[]}')):
                 self.assertEqual(client.get("https://example.org", "/markets"), {"markets": []})
@@ -69,7 +70,42 @@ class BackfillTests(unittest.TestCase):
             with patch("research.backfill.urlopen",
                        side_effect=HTTPError("url", 401, "unauthorized", {}, None)):
                 with self.assertRaises(HTTPError):
-                    PublicClient(tmp, delay=0).get("https://example.org", "/x")
+                    PublicClient(tmp, delay=.5, before=0, after=0).get("https://example.org", "/x")
+
+    def test_blackout_and_throttle_share_a_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = PublicClient(tmp, delay=2)
+            for phase, expected_wait in ((0, 210), (209, 1), (870, 240), (899, 211)):
+                with self.subTest(phase=phase):
+                    clock = [float(phase)]
+                    sleeps = []
+                    def sleep(seconds):
+                        sleeps.append(seconds)
+                        clock[0] += seconds
+                    client.last_request = phase - 10
+                    with patch("research.backfill.time.time", side_effect=lambda: clock[0]), \
+                         patch("research.backfill.time.monotonic", side_effect=lambda: clock[0]), \
+                         patch("research.backfill.time.sleep", side_effect=sleep):
+                        client.wait_for_safe_request()
+                    self.assertAlmostEqual(sum(sleeps), expected_wait)
+                    self.assertEqual(clock[0] % 900, 210)
+            clock = [400.0]
+            client.last_request = 399
+            with patch("research.backfill.time.time", side_effect=lambda: clock[0]), \
+                 patch("research.backfill.time.monotonic", side_effect=lambda: clock[0]), \
+                 patch("research.backfill.time.sleep", side_effect=lambda s: clock.__setitem__(0, clock[0]+s)):
+                client.wait_for_safe_request()
+            self.assertEqual(clock[0], 401)
+
+    def test_retry_after_and_rate_limit_are_honored(self):
+        from io import BytesIO
+        with tempfile.TemporaryDirectory() as tmp:
+            client = PublicClient(tmp, delay=.5, before=0, after=0)
+            with patch("research.backfill.urlopen", side_effect=[
+                HTTPError("url", 429, "limited", {"Retry-After": "7"}, None), BytesIO(b"{}")
+            ]), patch("research.backfill.time.sleep") as sleep:
+                client.get("https://example.org", "/retry")
+            self.assertIn(unittest.mock.call(7.0), sleep.call_args_list)
 
 
 if __name__ == "__main__":

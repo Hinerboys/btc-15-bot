@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="220" role="img" aria-label="Accuracy versus coverage: no real observations">
+<rect width="100%" height="100%" fill="white"/>
+<text x="30" y="50" font-size="24">Accuracy versus coverage</text>
+<text x="30" y="110" font-size="20" fill="#9a3412">NO REAL DATA - awaiting Railway backfill and unseen-period evaluation</text>
+<text x="30" y="155" font-size="16">75% accuracy is unproven. No synthetic results are shown.</text>
+</svg>

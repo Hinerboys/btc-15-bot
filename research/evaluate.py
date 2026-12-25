@@ -154,7 +154,7 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
         raise ValueError(f"Need more than {train_days} days for out-of-sample evaluation")
     names = ["always_yes", "spot_vs_strike", "mastermind", "low_bullish_high_bearish",
              "weighted", "regime_weighted", "trend_chop_rule"]
-    names += [f"spot_threshold_{threshold}" for threshold in (1, 2, 3)]
+    names += [f"spot_threshold_{threshold}" for threshold in (1, 2, 2.5)]
     records = {name: [] for name in names}
     fold_records = []
     folds = []
@@ -190,7 +190,7 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
                            "regime_weighted": predict(regime_models.get(row["regime"], model), row),
                            "trend_chop_rule": direction(row["momentum_60"], .25)
                            if row["regime"].startswith("trend") else reversal}
-            for threshold in (1, 2, 3):
+            for threshold in (1, 2, 2.5):
                 predictions[f"spot_threshold_{threshold}"] = direction(row["spot_strike"], threshold)
             for name, d in predictions.items():
                 local[name].append((row, d))
