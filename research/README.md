@@ -13,8 +13,8 @@ python -m unittest discover -s research -p 'test_*.py'
 
 On Railway the single start command is `python -m research.run` (or the
 `research.run_all` alias): public backfill -> features -> nested walk-forward ->
-report/charts -> Postgres artifacts -> exit 0. It evaluates offsets 0 and 70
-seconds separately. See [RAILWAY.md](RAILWAY.md) for setup and export.
+report/charts -> Postgres artifacts -> exit 0. It evaluates decision offsets 0, 45, 70,
+120, 180 and 300 seconds after open separately (`research.partial` does the same). See [RAILWAY.md](RAILWAY.md) for setup and export.
 For an offline smoke test, never reusing a real database:
 
 ```sh
@@ -52,9 +52,16 @@ negative values NO, and equality at a threshold is STAY. The paper
 
 With the default 2-second publication latency, the offset-0 feature uses the
 last completed Coinbase candle ending 60 seconds before market open; offset 70
-uses the candle ending 60 seconds after open. Both use the same market's strike
+uses the candle ending 60 seconds after open; +45s still uses the candle ending at
+open, +120s the one ending at +60s, +180s the one ending at +120s and +300s the one
+ending at +240s. All offsets use the same market's strike
 and the same positive-YES / negative-NO sign. Thus the offset comparison changes
 the information available, rather than shifting the market or flipping sides.
+Each offset takes only a Kalshi quote candle that ended before the decision and at
+most 90 seconds earlier. Cached quote candles cover the first 180 seconds after open,
+so +300s reports zero quote-covered trades rather than borrowing a stale or later
+price; filling that gap would need about one extra public candlestick request per
+market (~35,500 requests, roughly 27 hours at the 2-second pacing plus blackouts).
 
 Quote EV is conditional on quote-covered trades. Reports expose quoted win
 rate, mean price, gross EV, fee, and min/max price to make that calculation

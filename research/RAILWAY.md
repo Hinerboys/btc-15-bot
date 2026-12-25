@@ -180,8 +180,8 @@ reduces competition; it cannot guarantee that shared-platform rate limits disapp
    remain cached in Postgres and are replayed on restart.
 8. Check the source branch and start command again, then **Deploy** this new service.
    Open **Deployments** -> the active deployment -> **Logs**.
-9. Wait for two **RESEARCH COMPLETE** messages: one at the opening decision
-   (`offset=0s`) and one at `+70s`. Each includes history span, market count,
+9. Wait for six **RESEARCH COMPLETE** messages, one per decision offset:
+   `offset=0s`, `45s`, `70s`, `120s`, `180s` and `300s`. Each includes history span, market count,
    result headline and a run ID, followed by each strategy's coverage, accuracy
    and fee-adjusted EV. The one-shot process then exits successfully; this is expected.
 

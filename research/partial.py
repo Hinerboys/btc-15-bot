@@ -139,7 +139,7 @@ def run_partial(store, args):
                             args.train_days)
             return bool(captured)
         # Refuse to publish a report when no feature-complete OOS market exists.
-        from research.features import build_rows
+        from research.features import DECISION_OFFSETS, build_rows
         history_db = connect(path / "history.sqlite")
         try:
             eligible = build_rows(history_db, offset=0)
@@ -151,7 +151,7 @@ def run_partial(store, args):
             logging.warning("Walk-forward test waiting: %s complete OOS markets; need %s. "
                             "Candles require a full prior 24h.", len(oos), args.min_holdout)
             return bool(captured)
-        options = argparse.Namespace(data=path, demo=False, offline=True, offset=[0, 70],
+        options = argparse.Namespace(data=path, demo=False, offline=True, offset=list(DECISION_OFFSETS),
                                      train_days=args.train_days, test_days=args.test_days,
                                      trials=args.trials, min_trades=args.min_trades,
                                      seed=15, contracts=1, charts=args.charts)

@@ -85,7 +85,8 @@ def write_report(result, rows, destination, charts=True, synthetic=False):
              "Positive sample EV alone is not proof of an executable edge.", "",
              "At offset 0s, the newest causal Coinbase one-minute candle is still the candle "
              "ending 60 seconds before market open (the builder reserves a 2-second publication "
-             "latency). At +70s, it can use the candle ending 60 seconds after open. This is a "
+             "latency). Later offsets use the newest candle that ended at least 2 seconds before the "
+             "decision (e.g. +70s uses the candle ending 60 seconds after open). This is a "
              "different information time, not a shifted strike or reversed signal.", "",
              "Historical spot thresholds use score=(spot-strike)/$25: threshold 1 means a strict "
              "$25 gap, threshold 2 a strict $50 gap, and threshold 2.5 a strict $62.50 gap. "
@@ -136,8 +137,9 @@ def write_report(result, rows, destination, charts=True, synthetic=False):
               "alone cannot establish the exact instant at which that strike was observable.", "",
               "Maker EV is conditional on getting a fill without adverse selection. "
               "Quote candles contain historical snapshots rather than queue position, depth, "
-              "slippage or promised fills. At offset zero there generally are no usable quote candles; "
-              "a +70-second run can use the first completed minute, but is no longer an opening bid.", "",
+              "slippage or promised fills. Each offset uses only a quote candle that ended before the "
+              "decision and at most 90 seconds earlier; no later price is borrowed. Cached quotes "
+              "cover the first 180 seconds, so +300s runs have no quote-covered trades.", "",
               "## Reproduce", "", "Configuration and input SHA-256 are stored with the evaluation JSON.", "",
               "```json", json.dumps(result["configuration"], indent=2), "```", ""]
     files = []

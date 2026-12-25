@@ -4,7 +4,7 @@ from pathlib import Path
 
 from research.backfill import connect
 from research.evaluate import direction
-from research.features import SPOT_STRIKE_DOLLARS_PER_SCORE, build_rows
+from research.features import DECISION_OFFSETS, SPOT_STRIKE_DOLLARS_PER_SCORE, build_rows
 
 
 def fixture(db):
@@ -72,6 +72,22 @@ class FeatureTests(unittest.TestCase):
         self.assertAlmostEqual(at70["no_ask"], .55)
         self.assertEqual(at70["previous_result"], -1)
         self.assertEqual(at70["history_count"], 1)
+
+    def test_each_default_offset_uses_causal_spot_and_quote_without_borrowing(self):
+        self.assertEqual(DECISION_OFFSETS, (0, 45, 70, 120, 180, 300))
+        for end, ask in ((0, .40), (60, .45), (120, .50), (180, .60)):
+            self.db.execute("INSERT INTO quotes VALUES ('KXBTC15M-A',?,?,?,'{}')",
+                            (self.opening+end, ask-.02, ask))
+        expected = {0: (-60, None), 45: (0, .40), 70: (60, .45), 120: (60, .45),
+                    180: (120, .50), 300: (240, None)}
+        for offset, (spot_end, ask) in expected.items():
+            row = next(r for r in build_rows(self.db, offset=offset) if r["ticker"] == "KXBTC15M-A")
+            self.assertEqual(row["eligible"], 1, offset)
+            self.assertEqual(row["spot_ts"], self.opening+spot_end, offset)
+            self.assertLessEqual(row["spot_ts"], row["decision_ts"]-2, offset)
+            self.assertEqual(row["yes_ask"], ask, offset)
+            if row["quote_ts"] is not None:
+                self.assertLessEqual(row["quote_ts"], row["decision_ts"]-2, offset)
 
     def test_gap_is_explicit_and_never_filled(self):
         self.db.execute("DELETE FROM candles WHERE ts=?", (self.opening-600,))

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from research.backfill import KALSHI, PublicClient, collect, connect, iso
 from research.evaluate import evaluate
-from research.features import write_features
+from research.features import DECISION_OFFSETS, write_features
 from research.postgres import ResearchStore
 from research.report import write_report
 
@@ -133,7 +133,7 @@ def main():
                         default=os.getenv("RESEARCH_KALSHI_BASE", KALSHI))
     parser.add_argument("--offline", action="store_true", help="Use existing local cached history")
     parser.add_argument("--demo", action="store_true", help="Synthetic tests only; refuses real databases")
-    parser.add_argument("--offset", type=int, action="append", help="Repeatable; default evaluates 0 and 70s")
+    parser.add_argument("--offset", type=int, action="append", help="Repeatable; default evaluates %s seconds" % (DECISION_OFFSETS,))
     parser.add_argument("--train-days", type=int, default=int(os.getenv("RESEARCH_TRAIN_DAYS", "30")))
     parser.add_argument("--test-days", type=int, default=int(os.getenv("RESEARCH_TEST_DAYS", "7")))
     parser.add_argument("--trials", type=int, default=int(os.getenv("RESEARCH_TRIALS", "512")))
@@ -150,7 +150,7 @@ def main():
     parser.add_argument("--daily", action="store_true", default=env_bool("RESEARCH_REFRESH_DAILY"))
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
-    args.offset = args.offset or [0, 70]
+    args.offset = args.offset or list(DECISION_OFFSETS)
     if args.demo and (args.daily or os.getenv("DATABASE_URL")):
         parser.error("Synthetic demo must not write to Railway Postgres or run daily")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

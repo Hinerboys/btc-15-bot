@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from research.backfill import connect, market_history, state
+from research.features import DECISION_OFFSETS
 from research.partial import captured_test, run_partial
 from research.run import synthetic_history
 
@@ -106,7 +107,10 @@ class PartialTests(unittest.TestCase):
                                       trials=1, min_trades=10, charts=False)
             with patch("research.backfill.urlopen", side_effect=AssertionError("no HTTP allowed")):
                 self.assertTrue(run_partial(store, args))
-            self.assertEqual(len(store.results), 3)
+            # One captured-snapshot result plus one walk-forward result per decision offset.
+            self.assertEqual(len(store.results), 1+len(DECISION_OFFSETS))
+            self.assertEqual([r[1]["feature_summary"]["offset_seconds"] for r in store.results[1:]],
+                             list(DECISION_OFFSETS))
             self.assertEqual(store.results[0][1]["source"], "public live open snapshots, read-only")
             self.assertIn(b"Exploratory only", store.results[0][2][0])
             self.assertEqual(list(scratch.iterdir()), [])

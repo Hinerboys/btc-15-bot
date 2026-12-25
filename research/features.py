@@ -49,9 +49,13 @@ def reversal_points(results):
     return -points if results[0] == "yes" else points
 
 
+# Seconds after open at which history runs decide; each offset gets its own report.
+DECISION_OFFSETS = (0, 45, 70, 120, 180, 300)
+
+
 def build_rows(db, offset=0, latency=2):
-    if not 0 <= offset <= 180 or latency < 0:
-        raise ValueError("Decision offset must be 0..180 seconds; latency must be nonnegative")
+    if not 0 <= offset < 900 or latency < 0:
+        raise ValueError("Decision offset must be 0..899 seconds; latency must be nonnegative")
     markets = db.execute("SELECT * FROM markets ORDER BY open_ts,ticker").fetchall()
     if not markets:
         raise ValueError("No markets in history.sqlite; run research.backfill first")
@@ -180,8 +184,10 @@ def build_rows(db, offset=0, latency=2):
         row["regime"] = ("trend" if efficiency >= .3 else "chop") + ":" + (
             "highvol" if range_pct >= .3 else "lowvol") + ":" + extreme
         rows.append(row)
-    logging.info("FEATURES COMPLETE: offset=%ss eligible=%s/%s elapsed=%.1fs",
-                 offset, sum(r["eligible"] for r in rows), len(rows), time.monotonic()-started)
+    logging.info("FEATURES COMPLETE: offset=%ss eligible=%s/%s quote_covered=%s elapsed=%.1fs",
+                 offset, sum(r["eligible"] for r in rows), len(rows),
+                 sum(1 for r in rows if r["eligible"] and r["quote_ts"] is not None),
+                 time.monotonic()-started)
     return rows
 
 
