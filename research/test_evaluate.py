@@ -17,7 +17,7 @@ def rows_fixture(days=12):
         row.update(ticker=f"KXBTC15M-{i}", open_ts=i*900, decision_ts=i*900,
                    close_ts=i*900+900, settlement_ts=i*900+960,
                    eligible=1, result="yes" if row["spot_strike"] > 0 else "no",
-                   regime="chop:lowvol:middle", mastermind=0, yes_ask=None, no_ask=None)
+                   regime="chop:lowvol:middle", yes_ask=None, no_ask=None)
         rows.append(row)
     return rows
 
@@ -56,8 +56,10 @@ class EvaluationTests(unittest.TestCase):
     def test_spot_thresholds_map_to_dollar_gaps(self):
         result = walk_forward(rows_fixture(8), train_days=7, test_days=1, trials=0, min_trades=10)
         self.assertEqual(result["configuration"]["spot_threshold_gap_dollars"],
-                         {"spot_threshold_1": 25, "spot_threshold_2": 50,
-                          "spot_threshold_2.5": 62.5})
+                         {"spot_threshold_1": 25, "spot_threshold_1.4": 35,
+                          "spot_threshold_2": 50, "spot_threshold_2.5": 62.5,
+                          "spot_threshold_2.6": 65})
+        self.assertNotIn("mastermind", result["strategies"])
 
     def test_report_shows_quote_ev_diagnostics(self):
         rows = rows_fixture(8)

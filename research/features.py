@@ -27,15 +27,6 @@ def clamp(value, limit=3):
     return max(-limit, min(limit, value))
 
 
-def move_points(change, scale=1):
-    # Same dollar buckets as scoring.py, kept offline with no production import.
-    size = abs(change)
-    if size < 10 * scale:
-        return 0
-    return (1 if size < 25 * scale else 2 if size < 100 * scale else -3) * (
-        1 if change > 0 else -1)
-
-
 def share_points(results, n):
     window = results[:n]
     if len(window) < n:
@@ -56,18 +47,6 @@ def reversal_points(results):
         run += 1
     points = 7 if run >= 4 else 4 if run == 3 else 0
     return -points if results[0] == "yes" else points
-
-
-def mastermind(changes, range_pct, results):
-    parts = [move_points(changes[5], .25) * -2, move_points(changes[15]) * -.5,
-             move_points(changes[30]) * 2, move_points(changes[60])]
-    adjusted_range = range_pct / .5
-    vol = 3 if adjusted_range >= .5 else 2 if adjusted_range >= .3 else (
-        1 if adjusted_range >= .15 else 0)
-    parts.append(-vol * (1 if changes[5] > 0 else -1 if changes[5] < 0 else 0))
-    parts.extend(share_points(results, n) for n in (10, 20, 50, 100))
-    parts.append(reversal_points(results))
-    return sum(clamp(part) for part in parts)
 
 
 def build_rows(db, offset=0, latency=2):
@@ -140,7 +119,7 @@ def build_rows(db, offset=0, latency=2):
                "strike": m["strike"], "expiration_value": m["expiration_value"],
                "yes_ask": None, "no_ask": None, "quote_ts": None,
                "spot": None, "spot_ts": last_ts + 60, "regime": "missing",
-               "history_count": 0, "mastermind": None}
+               "history_count": 0}
         row.update({name: None for name in FEATURES})
         if decision >= m["close_ts"]:
             row["missing"] = "decision_after_close"
@@ -172,7 +151,7 @@ def build_rows(db, offset=0, latency=2):
                    volatility_60=clamp(range_pct/.3), trend_efficiency=efficiency,
                    previous_result=(1 if results[0] == "yes" else -1) if results else 0,
                    reversal=clamp(reversal_points(results)), history_count=len(results),
-                   mastermind=mastermind(changes, range_pct, results), quote_edge=0)
+                   quote_edge=0)
         for w in WINDOWS:
             row[f"momentum_{w}"] = clamp(changes[w]/50)
         for w in (30, 60, 240, 1440):

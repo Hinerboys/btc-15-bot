@@ -28,9 +28,6 @@ class PaperPostgresTests(unittest.TestCase):
                             (ticker text, kind text, captured_at timestamptz, spot numeric,
                              spot_time timestamptz, strike numeric, yes_bid numeric, yes_ask numeric,
                              yes_bid_size numeric, yes_ask_size numeric)""")
-                        cur.execute("""CREATE TABLE public.predictions
-                            (ticker text, decision text, score_total numeric, model_version text,
-                             decided_at timestamptz, seconds_since_open numeric)""")
                     start = initialize(conn)
                     self.assertEqual(initialize(conn), start)
                     opened = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -48,17 +45,11 @@ class PaperPostgresTests(unittest.TestCase):
                                     ("KXBTC15M-TEST", opened + timedelta(seconds=59),
                                      opened + timedelta(seconds=59), "KXBTC15M-TEST",
                                      opened + timedelta(seconds=70)))
-                        cur.execute("""INSERT INTO public.predictions VALUES
-                            (%s,'DOWN',8,'too-early',%s,50),
-                            (%s,'UP',8,'mastermind-test',%s,60)""",
-                                    ("KXBTC15M-TEST", opened + timedelta(seconds=50),
-                                     "KXBTC15M-TEST", opened + timedelta(seconds=60)))
                     self.assertEqual(collect(conn), 1)
                     self.assertEqual(collect(conn), 0)
                     initial = report(conn)
                     self.assertEqual(initial["strategies"]["gap_50"]["settled"], 0)
-                    self.assertEqual(initial["strategies"]["gap_50_mastermind"]["signals"], 1)
-                    self.assertEqual(initial["strategies"]["gap_50_mastermind"]["wins"], 0)
+                    self.assertEqual(initial["strategies"]["gap_50"]["signals"], 1)
                     self.assertEqual(initial["observed_markets"], 1)
                     with conn, conn.cursor() as cur:
                         cur.execute("SELECT COUNT(*) FROM research.paper_experiments")

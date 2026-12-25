@@ -24,8 +24,8 @@ settlements and observable early quotes. Current result and expiration value are
 targets only. Missing 24-hour windows are excluded; missing previous outcomes
 are neutral with an explicit history count.
 
-The harness compares simple baselines, the original Mastermind dollar buckets,
-low-to-bullish/high-to-bearish reversal, randomized weighted sums, and separate
+The harness compares simple baselines, spot/strike gaps at $15, $25, $35, $50,
+$62.50 and $65, low-to-bullish/high-to-bearish reversal, randomized weighted sums, and separate
 weights for trend/chop, volatility and high/low/middle regimes. The first 30 days
 precede weekly unseen folds. Each fit selects weights/thresholds using earlier
 training and a later **internal** validation slice; current/future fold outcomes

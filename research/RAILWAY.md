@@ -3,7 +3,7 @@
 ## Prospective overnight paper comparison
 
 This is a **separate, research-only worker**. It reads the live bot's existing
-`public.markets`, `public.snapshots`, and `public.predictions` and writes only
+`public.markets` and `public.snapshots` and writes only
 `research.paper_experiments` and `research.paper_observations`. It submits no
 orders, makes no market API requests, and does not change the live bot's
 settings or tables. It needs the live bot's snapshot capture to stay enabled.
@@ -20,10 +20,10 @@ stop this worker if there is contention.
    keep one replica, and deploy the paper service only. Set a restart-on-failure
    policy so a transient database failure is visible and the worker can restart.
    Do not redeploy or reconfigure the live bot or existing research services.
-4. The `PAPER START` log shows the persisted UTC experiment start. Version 2
-   uses experiment ID `delayed_gap_v2`; it starts a fresh prospective sample
-   when first deployed, while the earlier `delayed_gap_v1` results remain stored.
-   Only markets opening **after the v2 start** are included, even on restart;
+4. The `PAPER START` log shows the persisted UTC experiment start. Version 3
+   uses experiment ID `delayed_gap_v3`; it starts a fresh prospective sample
+   when first deployed, while earlier v1/v2 results remain stored.
+   Only markets opening **after the v3 start** are included, even on restart;
    existing history is never retrospectively included. After each market has
    been open three minutes the worker records one immutable observation per market and prints
    `PAPER OBSERVATION`. Every two minutes it logs a cumulative JSON report,
@@ -36,13 +36,8 @@ stop this worker if there is contention.
    create a fresh holdout.
 
 The frozen rules compare absolute spot/strike gaps strictly greater than $15,
-$25, $35, $50 and $62.50. Positive gaps select YES, negative gaps NO.
-`mastermind` independently follows the existing live bot's UP/DOWN decision
-(STAY or missing prediction means no signal); `gap_50_mastermind` takes the
-$50 gap direction only when that live decision agrees. This is the current
-production Mastermind weighted scorer, **not** the offline random-weight
-strategy search and not a new model deployed to the bot. The worker records
-its score, model version and decision time alongside the observation.
+$25, $35, $50, $62.50 and $65. Positive gaps select YES, negative gaps NO.
+Mastermind is no longer evaluated.
 
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
@@ -59,8 +54,8 @@ at that price; no actual or guaranteed fill is claimed. Net results use the
 one-contract taker fee, and exclude slippage. `signal_accuracy` includes all
 settled signals, even without quotes; `accuracy` and P&L include settled
 simulated entries only. Coverage is the share of observed markets with signals.
-The quote snapshot must occur after the signal timestamp; a late Mastermind vote
-cannot be paired with an earlier quote and is recorded as `quote_precedes_signal`.
+The quote snapshot must occur after the signal timestamp; otherwise the trade
+is recorded as `quote_precedes_signal`.
 `skip_reasons` and the observed market count expose
 missing inputs; `accuracy_wilson95` assumes independent markets and can
 overstate confidence. Daily figures may be very small. No regime classification

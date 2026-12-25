@@ -4,7 +4,7 @@ from pathlib import Path
 
 from research.backfill import connect
 from research.evaluate import direction
-from research.features import SPOT_STRIKE_DOLLARS_PER_SCORE, build_rows, mastermind
+from research.features import SPOT_STRIKE_DOLLARS_PER_SCORE, build_rows
 
 
 def fixture(db):
@@ -78,9 +78,6 @@ class FeatureTests(unittest.TestCase):
         row = build_rows(self.db)[1]
         self.assertEqual(row["eligible"], 0)
         self.assertEqual(row["missing"], "incomplete_24h_candles")
-
-    def test_original_mastermind_buckets(self):
-        self.assertEqual(mastermind({5: 4, 10: 12, 15: 50, 30: 120, 60: -30}, .1, []), -9)
 
     def test_rolling_windows_match_direct_causal_calculation(self):
         row = build_rows(self.db, offset=70)[1]

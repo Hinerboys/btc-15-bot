@@ -7,13 +7,10 @@ from research.paper import observation, summarize
 OPEN = datetime(2026, 12, 25, tzinfo=timezone.utc)
 
 
-def row(spot=50060, strike=50000, bid=.48, ask=.52, bid_size=5, ask_size=4,
-        model_decision="UP", model_score=8, model_offset=60):
+def row(spot=50060, strike=50000, bid=.48, ask=.52, bid_size=5, ask_size=4, quote_offset=70):
     return ("KXBTC15M-TEST", OPEN, OPEN + timedelta(minutes=15),
             OPEN + timedelta(seconds=59), spot, OPEN + timedelta(seconds=59),
-            OPEN + timedelta(seconds=70), strike, bid, ask, bid_size, ask_size,
-            model_decision, model_score, "mastermind-test",
-            OPEN + timedelta(seconds=model_offset), model_offset)
+            OPEN + timedelta(seconds=quote_offset), strike, bid, ask, bid_size, ask_size)
 
 
 class PaperTests(unittest.TestCase):
@@ -33,23 +30,15 @@ class PaperTests(unittest.TestCase):
         self.assertEqual(down["strategies"]["gap_62_50"]["direction"], "no")
         self.assertAlmostEqual(down["strategies"]["gap_62_50"]["simulated_entry"], .6)
 
-    def test_mastermind_vote_and_gap_confirmation(self):
-        yes = observation(row(spot=50060, model_decision="UP"))
-        self.assertEqual(yes["strategies"]["mastermind"]["direction"], "yes")
-        self.assertEqual(yes["strategies"]["gap_50_mastermind"]["direction"], "yes")
-        disagree = observation(row(spot=50060, model_decision="DOWN"))
-        self.assertEqual(disagree["strategies"]["gap_50_mastermind"]["skip_reason"],
-                         "mastermind_disagrees")
-        stay = observation(row(spot=50060, model_decision="STAY"))
-        self.assertEqual(stay["strategies"]["gap_50_mastermind"]["skip_reason"], "mastermind_stay")
-        missing = observation(row(spot=50060, model_decision=None, model_score=None))
-        self.assertEqual(missing["strategies"]["gap_50_mastermind"]["skip_reason"],
-                         "missing_mastermind")
-        late = observation(row(spot=50060, model_decision="UP", model_offset=80))
-        self.assertEqual(late["strategies"]["gap_50_mastermind"]["direction"], "yes")
-        self.assertEqual(late["strategies"]["gap_50_mastermind"]["skip_reason"],
-                         "quote_precedes_signal")
-        self.assertIsNone(late["strategies"]["gap_50_mastermind"]["simulated_entry"])
+    def test_sixty_five_dollar_arm_and_quote_must_follow_signal(self):
+        data = observation(row(spot=50066))
+        self.assertEqual(data["strategies"]["gap_65"]["direction"], "yes")
+        self.assertEqual(observation(row(spot=50065))["strategies"]["gap_65"]["skip_reason"],
+                         "below_threshold")
+        early = observation(row(quote_offset=50))["strategies"]["gap_50"]
+        self.assertEqual(early["skip_reason"], "quote_precedes_signal")
+        self.assertIsNone(early["simulated_entry"])
+        self.assertNotIn("mastermind", data["strategies"])
 
     def test_no_invented_signal_or_fill(self):
         self.assertEqual(observation(row(spot=None))["strategies"]["gap_50"]["skip_reason"],

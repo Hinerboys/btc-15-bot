@@ -12,14 +12,15 @@ from pathlib import Path
 
 from research.features import FEATURES, SPOT_STRIKE_DOLLARS_PER_SCORE
 
-SPOT_THRESHOLD_SCORES = (1, 2, 2.5)
+# Strict dollar gaps $25, $35, $50, $62.50 and $65 (score = gap / $25).
+SPOT_THRESHOLD_SCORES = (1, 1.4, 2, 2.5, 2.6)
 
 
 def read_rows(file):
     with Path(file).open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     numeric = FEATURES + ["open_ts", "close_ts", "decision_ts", "settlement_ts", "eligible",
-                          "yes_ask", "no_ask", "mastermind", "spot", "strike"]
+                          "yes_ask", "no_ask", "spot", "strike"]
     for row in rows:
         for key in numeric:
             row[key] = float(row[key]) if row.get(key) not in ("", None) else None
@@ -173,7 +174,7 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
     first_test = start + train_days*86400
     if first_test >= end:
         raise ValueError(f"Need more than {train_days} days for out-of-sample evaluation")
-    names = ["always_yes", "spot_vs_strike", "mastermind", "low_bullish_high_bearish",
+    names = ["always_yes", "spot_vs_strike", "low_bullish_high_bearish",
              "weighted", "regime_weighted", "trend_chop_rule"]
     names += [f"spot_threshold_{threshold}" for threshold in SPOT_THRESHOLD_SCORES]
     records = {name: [] for name in names}
@@ -211,7 +212,6 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
             pos = row["range_position_60"]
             reversal = -1 if pos >= .6 else 1 if pos <= -.6 else 0
             predictions = {"always_yes": 1, "spot_vs_strike": direction(row["spot_strike"], .6),
-                           "mastermind": direction(row["mastermind"], 6),
                            "low_bullish_high_bearish": reversal,
                            "weighted": predict(model, row),
                            "regime_weighted": predict(regime_models.get(row["regime"], model), row),
