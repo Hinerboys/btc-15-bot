@@ -55,20 +55,92 @@ class ResearchStore:
                   ON CONFLICT(key) DO UPDATE SET url=excluded.url,payload=excluded.payload,fetched_at=now()
                 """, (key, url, json.dumps(payload, allow_nan=False)))
 
-    def save_history(self, db):
+    def save_history_rows(self, table, rows):
+        definitions = {
+            "markets": ("market_history", ("ticker",)),
+            "candles": ("candle_history", ("ts",)),
+            "quotes": ("opening_quotes", ("ticker", "end_ts")),
+        }
+        if table not in definitions:
+            raise ValueError(f"Unknown history table: {table}")
+        if not rows:
+            return
+        target, keys = definitions[table]
+        columns = ",".join(keys)
+        placeholders = ",".join(["%s"] * len(keys))
         with self.connection:
             with self.connection.cursor() as cursor:
-                for table, target, key in (("markets", "market_history", "ticker"),
-                                            ("candles", "candle_history", "ts")):
-                    cursor.executemany(
-                        f"INSERT INTO research.{target}({key},payload) VALUES (%s,%s::jsonb)"
-                        f" ON CONFLICT({key}) DO UPDATE SET payload=excluded.payload",
-                        [(row[key], json.dumps(dict(row))) for row in db.execute(f"SELECT * FROM {table}")])
-                cursor.executemany("""
-                  INSERT INTO research.opening_quotes(ticker,end_ts,payload) VALUES (%s,%s,%s::jsonb)
-                  ON CONFLICT(ticker,end_ts) DO UPDATE SET payload=excluded.payload
-                """, [(r["ticker"], r["end_ts"], json.dumps(dict(r)))
-                      for r in db.execute("SELECT * FROM quotes")])
+                cursor.executemany(
+                    f"INSERT INTO research.{target}({columns},payload) "
+                    f"VALUES ({placeholders},%s::jsonb) "
+                    f"ON CONFLICT({columns}) DO UPDATE SET payload=excluded.payload",
+                    [tuple(row[key] for key in keys) + (json.dumps(dict(row)),) for row in rows])
+
+    def save_history(self, db):
+        for table in ("markets", "candles", "quotes"):
+            cursor = db.execute(f"SELECT * FROM {table}")
+            while batch := cursor.fetchmany(1000):
+                self.save_history_rows(table, batch)
+
+    def snapshot(self, db):
+        """Copy one consistent committed database snapshot into fresh local SQLite."""
+        for table in ("markets", "candles", "quotes"):
+            if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                raise ValueError("Snapshot destination must be empty")
+        specs = (
+            ("market_history", "markets",
+             ("ticker", "open_ts", "close_ts", "strike", "expiration_value", "result",
+              "settlement_ts", "source", "raw")),
+            ("candle_history", "candles", ("ts", "low", "high", "open", "close", "volume")),
+            ("opening_quotes", "quotes", ("ticker", "end_ts", "yes_bid", "yes_ask", "raw")),
+        )
+        counts = {}
+        with self.connection:
+            with self.connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                with db:
+                    for source, target, columns in specs:
+                        cursor.execute(f"SELECT payload FROM research.{source}")
+                        count = 0
+                        while batch := cursor.fetchmany(1000):
+                            db.executemany(
+                                f"INSERT INTO {target}({','.join(columns)}) "
+                                f"VALUES ({','.join('?' for _ in columns)})",
+                                [tuple(row[0][column] for column in columns) for row in batch])
+                            count += len(batch)
+                        counts[target] = count
+        return counts
+
+    def captured_markets(self):
+        """Read already-captured live observations only; never explicitly lock or modify live tables."""
+        with self.connection:
+            with self.connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                cursor.execute("SELECT to_regclass('public.markets'), to_regclass('public.snapshots')")
+                available = cursor.fetchone()
+                if not all(available):
+                    return None
+                cursor.execute("""
+                    SELECT m.ticker, m.open_time, m.close_time, m.result,
+                           s.captured_at, s.spot, s.strike, s.yes_bid, s.yes_ask,
+                           s.spot_time, s.spot_age_s
+                    FROM public.markets m
+                    LEFT JOIN LATERAL (
+                        SELECT captured_at, spot, strike, yes_bid, yes_ask, spot_time, spot_age_s
+                        FROM public.snapshots
+                        WHERE ticker=m.ticker AND kind='open'
+                          AND captured_at>=m.open_time AND captured_at<m.close_time
+                          AND captured_at<=m.open_time + interval '180 seconds'
+                          AND strike_known AND strike IS NOT NULL AND spot IS NOT NULL
+                          AND spot_time IS NOT NULL AND spot_time<=captured_at
+                          AND spot_age_s>=0 AND spot_age_s<=10
+                        ORDER BY captured_at
+                        LIMIT 1
+                    ) s ON true
+                    WHERE m.result IN ('yes','no') AND m.ticker LIKE 'KXBTC15M-%%'
+                    ORDER BY m.open_time, m.ticker
+                """)
+                return cursor.fetchall()
 
     def save_results(self, run_id, rows, result, files):
         with self.connection:

@@ -28,6 +28,11 @@ class Cursor:
     def fetchall(self):
         return self.connection.all
 
+    def fetchmany(self, size):
+        rows = self.connection.all[:size]
+        self.connection.all = self.connection.all[size:]
+        return rows
+
 
 class Connection:
     def __init__(self):
@@ -81,6 +86,34 @@ class PostgresTests(unittest.TestCase):
             connection.all = [("../escape", b"unsafe")]
             with self.assertRaises(ValueError):
                 store.export(tmp)
+
+    def test_snapshot_is_read_only_repeatable_and_does_not_read_production(self):
+        from research.backfill import connect
+        with tempfile.TemporaryDirectory() as tmp:
+            connection = Connection()
+            store = ResearchStore(connection)
+            db = connect(Path(tmp)/"history.sqlite")
+            result = store.snapshot(db)
+            self.assertEqual(result, {"markets": 0, "candles": 0, "quotes": 0})
+            query = "\n".join(q for q, _ in connection.queries[1:])
+            self.assertIn("REPEATABLE READ READ ONLY", query)
+            self.assertNotIn("public.", query)
+            db.execute("INSERT INTO candles VALUES (1,1,1,1,1,1)")
+            with self.assertRaises(ValueError):
+                store.snapshot(db)
+            db.close()
+
+    def test_production_capture_query_is_read_only(self):
+        connection = Connection()
+        store = ResearchStore(connection)
+        connection.one = ("markets", "snapshots")
+        store.captured_markets()
+        query = "\n".join(q for q, _ in connection.queries[1:])
+        self.assertIn("REPEATABLE READ READ ONLY", query)
+        self.assertIn("FROM public.markets", query)
+        self.assertIn("FROM public.snapshots", query)
+        self.assertNotIn("UPDATE", query)
+        self.assertNotIn("INSERT", query)
 
 
 if __name__ == "__main__":

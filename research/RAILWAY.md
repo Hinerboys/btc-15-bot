@@ -1,5 +1,72 @@
 # Run research on Railway without leaving a laptop on
 
+## Add a third service for partial research
+
+The **partial researcher** is separate from both the live trading worker and the
+backfill worker. It reads settled markets and existing open snapshots from
+`public.markets`/`public.snapshots` in a read-only transaction, and copies
+committed rows from the `research` schema into a repeatable-read local snapshot.
+It writes only research results/artifacts, makes **no market API requests**,
+and cannot place trades. It can begin using existing captures while the backfill
+worker continues; it does not wait for the full archive.
+The read-only `SELECT` queries take normal PostgreSQL access-share table locks,
+but no row locks or explicit table locks; they do not modify production tables.
+
+1. In the same Railway project, add an **empty service**, name it **BTC Partial
+   Research**, and set its custom start command to `python -m research.partial`.
+   Set the command **before** connecting its GitHub source so it cannot launch
+   the repository's live-bot Procfile command. If Railway won't let you set the
+   command before the first deployment, do not connect/deploy this service until
+   Railway permits staging its configuration safely.
+2. Set `DATABASE_URL` using the reference picker to the existing shared
+   Postgres service, as for the backfill service. Do **not** copy trading keys
+   or credentials to this new service.
+3. Configure the variables below and keep one replica. Connect
+   `Hinerboys/btc-15-bot` with branch **hinerboys-ideal-succotash** and deploy.
+   Never select `main` for this research service. Open the new service's deployment logs.
+4. The logs show `CAPTURED PAPER TEST COMPLETE` with a run ID when the newest
+   30% of existing settled markets has at least 10 markets and valid snapshots.
+   If there are insufficient captured rows, they show a `waiting` warning
+   instead of presenting a false result. The researcher checks again hourly.
+5. To see the latest saved report, use the existing export steps below. Run
+   `python -m research.export --run-id RUN_ID --print-report` in the
+   **BTC Partial Research** shell to select the captured run ID from its logs.
+   The Postgres `research.runs` and `research.strategy_results` tables also
+   contain the results.
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `DATABASE_URL` | required | Reference to existing shared Postgres |
+| `PARTIAL_INTERVAL_SECONDS` | `3600` | Recheck every hour; minimum 300 |
+| `PARTIAL_TRAIN_DAYS` | `3` | Earlier training days before backfill walk-forward |
+| `PARTIAL_TEST_DAYS` | `1` | Later unseen test days per fold |
+| `PARTIAL_MIN_TRADES` | `10` | Minimum trades in both internal training and validation |
+| `PARTIAL_MIN_HOLDOUT` | `10` | Minimum captured holdout / complete backfill OOS markets |
+| `PARTIAL_TRIALS` | `64` | Random weight sets per fold |
+| `PARTIAL_ONCE` | `0` | Set to `1` to run a single check and exit |
+
+These permissive partial defaults enable an early **exploratory paper test**;
+they are not evidence of profitable trading or 75% accuracy. The captured
+test compares fixed spot/strike thresholds on the newest 30% of settled
+markets, with missing/stale snapshots counted as STAY. The snapshot can be
+up to 180 seconds after open, and quote prices do not guarantee fills. The
+3-day walk-forward test separately requires full prior 24-hour Coinbase candle
+windows plus at least 10 usable unseen markets. With less data it waits;
+repeatedly examining the same growing holdout creates selection bias.
+
+**Important:** The backfill service must also run the updated research branch
+for results to appear incrementally. Earlier versions publish normalized history
+only after a full backfill. Redeploy **only the separate backfill research
+service** on the updated branch after its current request/checkpoint if needed;
+it resumes from local state or its durable HTTP cache. Do not modify or redeploy
+the live trading service. Database snapshot reads and hourly analysis use some
+shared Postgres/CPU resources; monitor live performance and stop the partial
+service if contention occurs. As the backfill grows, new results may replace
+previously reported preliminary findings.
+
+To stop only this analyzer, stop the **BTC Partial Research** deployment.
+The backfill continues independently and stored results remain in Postgres.
+
 ## Keep the live worker safe
 
 Create a **separate service**. Do not edit the existing live service, its branch,
@@ -90,8 +157,10 @@ The service writes these separate tables:
 
 These are idempotent upserts: identical features and configuration yield the
 same run ID. A daily refresh yields new IDs when the data changes. Each HTTP
-response is persisted immediately; normalized history is mirrored when backfill
-finishes; results/artifacts are committed together per completed analysis.
+response is persisted immediately; normalized market pages, Coinbase chunks,
+and quote batches are published incrementally; results/artifacts are committed
+together per completed analysis. A partial analyzer reads a repeatable snapshot,
+so concurrently committed chunks appear in its next run rather than mid-test.
 
 Open **Postgres** -> **Data**, select schema **research**, then `runs` or
 `strategy_results` to inspect values. To read the most recent Markdown without

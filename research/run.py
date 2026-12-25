@@ -69,13 +69,16 @@ def run_once(args, store=None, refresh=False):
         synthetic_history(data)
     db = connect(data / "history.sqlite")
     try:
+        if store and not args.offline and not args.demo:
+            # Migrate progress from SQLite databases created by older collector versions.
+            store.save_history(db)
         if not args.offline and not args.demo:
             client = PublicClient(data / "cache", args.delay, before=args.before, after=args.after,
                                   store=store)
             counts = collect(db, client, args.kalshi_base, refresh,
                              args.skip_quotes, args.retry_missing_quotes)
             logging.info("History counts: %s", counts)
-        if store:
+        if store and not args.offline:
             store.save_history(db)
         span = db.execute("SELECT MIN(open_ts),MAX(close_ts),COUNT(*) FROM markets").fetchone()
         if not span[2]:

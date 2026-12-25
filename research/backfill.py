@@ -128,6 +128,12 @@ def set_state(db, key, value):
     db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, value))
 
 
+def publish_rows(client, table, rows):
+    store = getattr(client, "store", None)
+    if store and rows:
+        store.save_history_rows(table, rows)
+
+
 def market_history(db, client, base, archive=False, refresh=False):
     path = "/historical/markets" if archive else "/markets"
     key = "markets:" + path
@@ -145,6 +151,7 @@ def market_history(db, client, base, archive=False, refresh=False):
         payload = client.get(base, path, params, refresh=refresh)
         markets = payload["markets"]
         with db:
+            tickers = []
             for m in markets:
                 if m.get("result") not in ("yes", "no"):
                     continue
@@ -155,6 +162,10 @@ def market_history(db, client, base, archive=False, refresh=False):
                             m.get("floor_strike"), m.get("expiration_value"), m["result"],
                             timestamp(m.get("settlement_ts") or m.get("settlement_time")),
                             path, json.dumps(m)))
+                tickers.append(m["ticker"])
+            publish_rows(client, "markets", [
+                dict(db.execute("SELECT * FROM markets WHERE ticker=?", (ticker,)).fetchone())
+                for ticker in tickers])
             next_cursor = payload.get("cursor")
             if next_cursor and next_cursor == cursor:
                 raise ValueError("Market pagination cursor did not advance")
@@ -193,6 +204,9 @@ def coinbase_history(db, client):
                     raise ValueError("Unexpected Coinbase candle shape")
                 if left <= row[0] < right:
                     db.execute("INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?)", row)
+            publish_rows(client, "candles", [
+                dict(row) for row in db.execute("SELECT * FROM candles WHERE ts>=? AND ts<?",
+                                                (left, right))])
             set_state(db, key, "DONE")
         logging.info("Coinbase through %s", iso(right))
 
@@ -228,6 +242,8 @@ def quotes_history(db, client, base, retry_missing=False):
                 db.execute("INSERT OR REPLACE INTO quotes VALUES (?,?,?,?,?)",
                            (m["ticker"], c["end_period_ts"], side("yes_bid"),
                             side("yes_ask"), json.dumps(c)))
+            publish_rows(client, "quotes", [dict(row) for row in db.execute(
+                "SELECT * FROM quotes WHERE ticker=?", (m["ticker"],))])
             set_state(db, key, "DONE" if candles else "UNAVAILABLE")
 
 

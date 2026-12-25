@@ -26,6 +26,12 @@ Demo reports and charts are prominently marked synthetic. The demo refuses
 to overwrite real history or write to Postgres. Real historical findings require
 public endpoint access and cannot be inferred from these fixtures.
 
+An independent Railway service can use `python -m research.partial` to test
+already-captured live snapshots immediately and analyze consistent snapshots of
+incrementally backfilled history while collection continues. It makes no market
+requests and places no orders. See the partial-research section of
+[RAILWAY.md](RAILWAY.md) for deployment, minimum data and caveats.
+
 `research/data/` is gitignored: SQLite history, URL-keyed raw public response
 cache, feature CSV, and evaluation JSON. Rerunning resumes completed pages and
 Coinbase chunks; failed network calls are not cached. Use `--refresh-markets`

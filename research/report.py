@@ -66,7 +66,8 @@ def write_report(result, rows, destination, charts=True, synthetic=False):
     headline = ("SYNTHETIC TEST ONLY: no conclusion about real BTC markets is possible."
                 if synthetic else (
                     "75% was observed in exploratory subsets; this is not a proven live win rate."
-                    if qualified else "No tested strategy demonstrated 75% on at least 100 OOS trades."))
+                    if qualified else "No tested strategy reached 75% on at least 100 OOS trades; "
+                    "small or missing samples cannot establish whether it is achievable."))
     lines = ["# BTC 15-minute strategy research", "", headline, "",
              f"History: {iso(rows[0]['open_ts'])} to {iso(rows[-1]['close_ts'])}; "
              f"{len(rows):,} markets, {len(eligible):,} eligible. "

@@ -87,6 +87,12 @@ Logs provide the real history span, market count, run IDs and plain-English
 headline. `python -m research.export --print-report` retrieves the latest durable
 report; select a specific run ID for the opening or +70-second experiment.
 
+For preliminary results before backfill finishes, a separate `python -m
+research.partial` service can test already-captured live market snapshots and
+use committed backfill chunks without fetching market data itself. Small,
+repeated holdout tests are exploratory, not proof of an edge. Full deployment
+and data availability still need to be verified on Railway.
+
 ## Offline validation, not live validation
 
 The offline suite exercises interrupted pagination, response caching,
