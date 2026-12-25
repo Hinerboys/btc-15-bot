@@ -33,10 +33,12 @@ requests and places no orders. See the partial-research section of
 [RAILWAY.md](RAILWAY.md) for deployment, minimum data and caveats.
 
 For a prospective overnight comparison, a separate service can run
-`python -m research.paper`. It records frozen $15, $50 and $62.50 gap rules
-using the live worker's existing snapshots, without orders or extra API requests.
-It starts counting only markets opened after its first start and retains results
-in the research schema. See the paper-worker section of
+`python -m research.paper`. The current version records frozen $15, $25, $35,
+$50 and $62.50 gap rules, plus the live Mastermind decision and a $50-gap rule
+that trades only when Mastermind agrees. It uses existing live snapshots and
+prediction records, without orders or extra API requests. Each version starts
+counting only markets opened after that experiment begins and retains earlier
+results in the research schema. See the paper-worker section of
 [RAILWAY.md](RAILWAY.md) for setup, reporting, and important fill and signal
 limitations.
 
@@ -44,8 +46,11 @@ In historical reports, `spot_threshold_1`, `_2`, and `_2.5` mean strict spot
 gaps greater than $25, $50, and $62.50, respectively: `spot_strike` is
 `(Coinbase spot - current market strike) / 25`. Positive values select YES,
 negative values NO, and equality at a threshold is STAY. The paper
-`gap_15` rule is the separate $15 baseline; `gap_50` maps to `spot_threshold_2`
+`gap_15` rule is the separate $15 baseline; `gap_25` maps to `spot_threshold_1`,
+`gap_50` maps to `spot_threshold_2`
 and `gap_62_50` maps to `spot_threshold_2.5`.
+The $35 rule is a new prospective arm; it was not a separate historical
+threshold in the earlier report.
 
 With the default 2-second publication latency, the offset-0 feature uses the
 last completed Coinbase candle ending 60 seconds before market open; offset 70
