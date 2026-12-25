@@ -339,7 +339,7 @@ def test_a_lost_insert_race_sends_nothing(tmp_path):
 
 
 def test_the_database_refuses_a_second_open_live_order(tmp_path):
-    rig = Rig(tmp_path)
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
     rig.seed(ticker="KXBTC15M-OPEN", status="resting", filled=0)
     real, seen = rig.t._q, []
 
@@ -350,7 +350,7 @@ def test_the_database_refuses_a_second_open_live_order(tmp_path):
         return real(sql, params)
 
     rig.t._q = hide_the_open_row_once
-    res = enter(rig.t)
+    res = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
     assert (res.status, res.reason) == ("skipped", "other_market_open")
     assert rig.ex.creates() == [] and rig.sql("SELECT 1 AS one FROM trader_orders WHERE ticker = ?", (TICKER,)) == []
 
@@ -433,6 +433,48 @@ def test_contracts_per_market_is_configurable(tmp_path):
     assert rig.ex.creates()[0].body["count"] == "3.00"
     assert rig.ex.balances[2] == D("18.56")
     assert rig.order()["contracts"] == 3
+
+
+def test_a_requested_size_is_used_and_capped_by_contracts_per_market(tmp_path):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    assert rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=4).status == "placed"
+    assert rig.ex.creates()[0].body["count"] == "4.00"
+    assert rig.order()["contracts"] == 4
+    (tmp_path / "capped").mkdir()
+    capped = Rig(tmp_path / "capped", live=False, client=False, CONTRACTS_PER_MARKET=2)
+    assert capped.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5).status == "paper"
+    assert capped.order()["contracts"] == 2
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True, "3"])
+def test_an_invalid_requested_size_is_skipped(tmp_path, bad):
+    rig = Rig(tmp_path, live=False, client=False, CONTRACTS_PER_MARKET=5)
+    res = rig.t.enter_decision(decision(contracts=bad))
+    assert (res.status, res.reason) == ("skipped", "bad_contracts")
+    assert rig.sql("SELECT * FROM trader_orders") == []
+
+
+def test_a_tiered_size_the_balance_cannot_cover_is_reduced_not_halted(tmp_path):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    rig.ex.balances = {0: D(0), 2: D("1.00")}
+    res = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
+    assert res.status == "placed" and rig.halt_text() in (None, "")
+    assert rig.ex.creates()[0].body["count"] == "2.00"
+    assert rig.order()["contracts"] == 2
+
+
+@pytest.mark.parametrize("balance,expected", [("0.47", 0), ("0.48", 1), ("0.95", 1), ("0.96", 2),
+                                                ("2.39", 4), ("2.40", 5)])
+def test_sized_live_orders_obey_affordability_boundaries(tmp_path, balance, expected):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    rig.ex.balances = {0: D(0), 2: D(balance)}
+    result = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
+    if expected == 0:
+        assert (result.status, result.reason) == ("halted", "insufficient_funds")
+        assert not rig.ex.creates()
+    else:
+        assert result.status == "placed" and rig.order()["contracts"] == expected
+        assert rig.ex.creates()[0].body["count"] == "%.2f" % expected
 
 
 @pytest.mark.parametrize("balances", [{0: D(20), 2: D(0)}, {0: D(0), 2: D("0.30")}], ids=["money_on_other_shard",
@@ -1000,7 +1042,7 @@ def test_a_filled_order_is_settled_and_reconciled_against_the_balance(tmp_path, 
     assert "pnl=%s$%.2f" % ("+" if D(pnl) >= 0 else "-", abs(D(pnl))) in trade_result
     assert "fees=$%.2f" % D(fee) in trade_result
     [totals] = messages(caplog, "totals")
-    assert "live trades 1 | wins %d | losses %d | win rate %s" % (
+    assert "live trades 1 | filled contracts 1 | wins %d | losses %d | win rate %s" % (
         payout, 1 - payout, "100.0%" if payout else "0.0%") in totals
     assert caplog.records.index(next(r for r in caplog.records if r.getMessage() == totals)) == (
         caplog.records.index(next(r for r in caplog.records if r.getMessage() == trade_result)) + 1)
@@ -1026,7 +1068,8 @@ def test_totals_exclude_unfilled_paper_and_unreconciled_and_disclose_incomplete(
     rig.sql("UPDATE trader_orders SET result = ?, fees = ? WHERE client_order_id = ?", ("no", "0.01", "seed-2"))
     rig.t.log_totals()
     assert messages(caplog, "totals") == [
-        "trade totals | live trades 2 | wins 1 | losses 1 | win rate 50.0% | pnl +$0.02 | fees $0.03 | incomplete 1"]
+        "trade totals | live trades 2 | filled contracts 2 | wins 1 | losses 1 | win rate 50.0% | "
+        "pnl +$0.02 | fees $0.03 | incomplete 1"]
 
 
 def test_totals_read_failure_does_not_change_reconciliation(tmp_path, monkeypatch, caplog):
@@ -1079,6 +1122,50 @@ def test_a_partial_fill_that_is_then_cancelled_settles_only_what_filled(tmp_path
     row = rig.order()
     assert (D(str(row["cost"])), D(str(row["payout"])), D(str(row["pnl"]))) == (D("0.48"), D(1), D("0.52"))
     assert rig.t.blocked() is None
+
+
+@pytest.mark.parametrize("fill_count,result,expected_pnl,expected_outcome", [
+    (2, "yes", "1.02", "WIN"), (5, "no", "-2.42", "LOSS"),
+])
+def test_sized_live_order_result_and_totals_use_actual_fills(tmp_path, caplog, fill_count, result,
+                                                              expected_pnl, expected_outcome):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    placed = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
+    assert placed.status == "placed" and rig.order()["contracts"] == 5
+    rig.ex.fill(placed.order_id, fill_count, fee="0.02")
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, result)
+    assert rig.t.manage()["reconciled"] == 1
+    row = rig.order()
+    assert D(str(row["filled"])) == fill_count and D(str(row["pnl"])) == D(expected_pnl)
+    [line] = messages(caplog, "result")
+    assert "price=48c" in line and "filled=%s" % fill_count in line
+    assert "outcome=%s" % expected_outcome in line
+    assert "pnl=%s$%.2f" % ("+" if D(expected_pnl) >= 0 else "-", abs(D(expected_pnl))) in line
+    [totals] = messages(caplog, "totals")
+    assert "live trades 1 | filled contracts %d" % fill_count in totals
+    assert "fees $0.02" in totals
+    assert rig.t.blocked() is None
+
+
+@pytest.mark.parametrize("difference,halted", [("0.10", False), ("0.11", True)])
+def test_five_contract_reconciliation_uses_order_size_for_balance_tolerance(tmp_path, difference, halted):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    placed = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
+    rig.ex.fill(placed.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    rig.ex.balances[2] += D(difference)
+    first = rig.t.manage()
+    if halted:
+        assert first["reconciled"] == 0
+        rig.ex.sleep(121)
+        assert rig.t.manage()["reconciled"] == 1
+        assert rig.t.blocked() == "halted" and rig.order()["error"] == "balance_mismatch"
+    else:
+        assert first["reconciled"] == 1
+        assert rig.t.blocked() is None and rig.order()["error"] is None
 
 
 def test_a_balance_that_does_not_match_halts_after_the_grace_period(tmp_path):

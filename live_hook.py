@@ -4,7 +4,9 @@ TRADE_SIGNAL chooses the direction handed to the trader:
     off             the default: no new order is ever requested, the bot stays a paper predictor
     scorer          the bot's own UP, DOWN or STAY decision, unchanged
     spot_vs_strike  BTC against the market's strike: UP when spot is above it, DOWN when below, STAY when the strike
-                    is unknown or spot is within SPOT_STRIKE_MIN_DISTANCE dollars (default 15) of it
+                    is unknown or spot is within SPOT_STRIKE_MIN_DISTANCE dollars (default 15) of it. The size grows
+                    with the gap (see SIZE_TIERS): 1 contract from the minimum distance, 2 from $25, 3 from $35, 4
+                    from $50 and 5 from $65, never more than the trader's CONTRACTS_PER_MARKET cap
 Any other value is treated as off and logged as an error that names the variable. STAY never reaches the trader.
 MAX_SECONDS_SINCE_OPEN (default 180): a decision made later than this after the market opened is skipped, so a
 restart or an outage cannot trade a market that opened long ago.
@@ -22,6 +24,8 @@ LOG = logging.getLogger("btc15.live_hook")
 SIGNALS = ("off", "scorer", "spot_vs_strike")
 DEFAULT_MIN_DISTANCE = Decimal(15)
 DEFAULT_MAX_SECONDS = Decimal(180)
+# (smallest |spot - strike| in dollars, contracts) for spot_vs_strike, largest first. Below every tier: 1 contract.
+SIZE_TIERS = ((Decimal(65), 5), (Decimal(50), 4), (Decimal(35), 3), (Decimal(25), 2))
 IMPORT_LOG_EVERY_S = 900.0     # a trader that cannot be imported is reported at once, then this often
 _monotonic = time.monotonic
 _import_logged = None
@@ -91,6 +95,12 @@ def choose(signal, decision, min_distance):
     return ("UP" if distance > 0 else "DOWN"), None
 
 
+def contracts_for(distance):
+    """Contracts to request for a spot_vs_strike trade with this spot - strike gap (the trader caps it)."""
+    gap = abs(distance)
+    return next((n for threshold, n in SIZE_TIERS if gap >= threshold), 1)
+
+
 def _import_trader():
     import trader
     return trader
@@ -153,10 +163,13 @@ def _on_decision(decision, ticker, environ):
         _skip("trader_unavailable", ticker, signal, direction=direction,
               strike_distance=decision.get("strike_distance"), **context)
         return None
-    result = trader.enter_decision(dict(decision, decision=direction))  # a copy: the caller's dict is never changed
-    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | spot=%s | strike=%s | "
+    order = dict(decision, decision=direction)  # a copy: the caller's dict is never changed
+    if signal == "spot_vs_strike":
+        order["contracts"] = contracts_for(_decimal(decision.get("strike_distance")))
+    result = trader.enter_decision(order)
+    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | contracts_requested=%s | spot=%s | strike=%s | "
              "strike_distance=%s | result=%s%s",
-             _clean(ticker), signal, _clean(direction),
+             _clean(ticker), signal, _clean(direction), order.get("contracts", "default"),
              _clean(decision.get("spot")), _clean(decision.get("strike")),
              _clean(decision.get("strike_distance")), getattr(result, "status", None),
              "" if not getattr(result, "reason", "") else " (%s)" % _clean(result.reason))
@@ -183,6 +196,7 @@ def startup():
             fields.append("MAX_SECONDS_SINCE_OPEN=%s" % max_seconds)
         if signal == "spot_vs_strike":
             fields.append("SPOT_STRIKE_MIN_DISTANCE=%s" % min_distance)
+            fields.append("size_tiers=%s" % ",".join("$%s:%d" % tier for tier in reversed(SIZE_TIERS)))
         rules = None
         trader = _load_trader()
         if trader is None:

@@ -312,7 +312,7 @@ def count(connection, table):
 
 
 def test_cycle_stores_the_decision_with_what_is_needed_to_measure_edge(ready, net, trader, caplog):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     net.settled = [settled_previous()]
     run_cycle(ready, net)
 
@@ -346,13 +346,21 @@ def test_cycle_stores_the_decision_with_what_is_needed_to_measure_edge(ready, ne
     assert (handed["ticker"], handed["decision"], handed["yes_ask"], handed["strike_distance"]) == (
         TICKER, pred["decision"], Decimal("0.50"), Decimal("80"))
     assert "predictions made 1 | skipped 0 | newly graded 0" in caplog.text
-    assert not [r for r in caplog.records if r.getMessage().startswith("prediction |")]
-    assert " | record " not in caplog.text and " | stays " not in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO and
+                (r.getMessage().startswith("prediction |") or " | record " in r.getMessage())]
     assert count(ready, "skip_log") == 0
 
 
+def test_mastermind_predictions_stay_out_of_the_info_log(ready, net, trader, caplog):
+    caplog.set_level(logging.DEBUG)
+    run_cycle(ready, net)
+    quiet = [r for r in caplog.records if r.getMessage().startswith("prediction |") or " | record " in r.getMessage()]
+    assert quiet and all(r.levelno == logging.DEBUG for r in quiet)
+    assert count(ready, "predictions") == 1
+
+
 def test_a_market_is_predicted_once(ready, net, trader, caplog):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     run_cycle(ready, net)
     caplog.clear()
     run_cycle(ready, net, 20)
@@ -364,7 +372,7 @@ def test_a_market_is_predicted_once(ready, net, trader, caplog):
 def test_made_counts_only_real_inserts(ready, net, trader, caplog, monkeypatch):
     # Another instance (or an overlapping cycle) saved the prediction between the check and the insert: the original
     # code counted ON CONFLICT DO NOTHING as a prediction made.
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     run_cycle(ready, net)
     monkeypatch.setattr(store, "predicted_tickers", lambda connection, tickers: set())
     caplog.clear()
@@ -374,7 +382,7 @@ def test_made_counts_only_real_inserts(ready, net, trader, caplog, monkeypatch):
 
 
 def test_a_stale_spot_skips_the_market_and_says_why(ready, net, trader, caplog):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     net.spot_age = 40.0
     run_cycle(ready, net)
     run_cycle(ready, net, 20)
@@ -430,7 +438,7 @@ def test_a_strike_that_is_not_known_yet_leaves_the_distance_empty(ready, net, tr
 
 
 def test_results_grade_earlier_predictions_and_bound_the_next_settled_fetch(ready, net, trader, caplog):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     store.upsert_markets(ready, [feeds.normalize(settled_previous(status="active", result=""))], T0 - timedelta(minutes=14))
     store.save_prediction(ready, PREVIOUS, "UP", "made by an earlier run", T0 - timedelta(minutes=13))
     net.settled = [settled_previous()]
@@ -546,7 +554,7 @@ def test_the_scorers_stay_is_not_traded(ready, net, monkeypatch):
 
 
 def test_a_cycle_turns_the_spot_against_the_strike_into_a_paper_order(ready, net, monkeypatch, caplog):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     monkeypatch.setattr(tr, "manage", REAL_MANAGE)
     monkeypatch.setattr(tr, "_default", paper_trader(net))
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")   # spot 50080 against the strike 50000 gives UP
@@ -556,8 +564,8 @@ def test_a_cycle_turns_the_spot_against_the_strike_into_a_paper_order(ready, net
             order["book_side"], order["price_cents"], order["contracts"]) == (
         TICKER, "paper", "paper", "UP", "yes", "bid", 49, 1)
     assert order["exchange_order_id"] is None
-    assert "trade signal | ticker=%s | signal=spot_vs_strike | direction=UP" % TICKER in caplog.text
     assert " | scorer=" not in caplog.text
+    assert "trade signal | ticker=%s | signal=spot_vs_strike | direction=UP | contracts_requested=5" % TICKER in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     run_cycle(ready, net, 20)
     assert count(ready, "trader_orders") == 1 and count(ready, "predictions") == 1

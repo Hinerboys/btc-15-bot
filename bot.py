@@ -114,6 +114,9 @@ def save(conn, market, out, spot, book, book_error, at):
                  open_interest=market["open_interest"])
     if not store.save_prediction(conn, market["ticker"], decision, reason, at, extra):
         return False
+    LOG.debug("prediction | ticker=%s | decision=%s | score_total=%s | reason=%s | seconds_since_open=%s",
+             market["ticker"], decision, features["score_total"],
+             str(reason).replace("\n", " ").replace("|", "/"), extra["seconds_since_open"])
     try:
         snapshot = capture.snapshot_row(market["ticker"], "decision", market["open_time"],
                                         at if book is None else book.captured_at, book, spot, strike, book_error)
@@ -190,6 +193,8 @@ def predict_and_grade(conn, now=None):
     wins, graded_total, stays = store.record(conn)
     conn.commit()  # leave no transaction open while sleeping: an idle one would hold locks and block schema changes
     LOG.info("cycle | predictions made %d | skipped %d | newly graded %d", made, skipped, graded)
+    LOG.debug("cycle | predictions made %d | skipped %d | newly graded %d | record %d/%d | stays %d",
+             made, skipped, graded, wins, graded_total, stays)
 
 
 def _recover(conn):
