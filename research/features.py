@@ -2,7 +2,12 @@
 import argparse
 import csv
 import json
+import logging
 import math
+import time
+from array import array
+from bisect import insort
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -70,20 +75,61 @@ def build_rows(db, offset=0, latency=2):
     markets = db.execute("SELECT * FROM markets ORDER BY open_ts,ticker").fetchall()
     if not markets:
         raise ValueError("No markets in history.sqlite; run research.backfill first")
-    candles = {c["ts"]: c for c in db.execute("SELECT * FROM candles")}
+    started = time.monotonic()
+    logging.info("FEATURES START: offset=%ss markets=%s; preparing candle windows", offset, len(markets))
+    candles = {c["ts"]: c for c in db.execute("SELECT * FROM candles ORDER BY ts")}
+    times = list(candles)
+    indexes = {ts: index for index, ts in enumerate(times)}
+    invalid = array("L", [0])
+    path_total = array("d", [0.0])
+    extrema = {w: (array("d"), array("d")) for w in (30, 60, 240, 1440)}
+    highs = {w: deque() for w in (30, 60, 240, 1440)}
+    lows = {w: deque() for w in highs}
+    for i, ts in enumerate(times):
+        c = candles[ts]
+        valid = all(c[k] is not None and math.isfinite(c[k]) for k in ("close", "high", "low"))
+        valid = valid and c["close"] > 0 and c["low"] > 0 and c["high"] >= c["low"]
+        invalid.append(invalid[-1] + int(not valid))
+        previous = candles[times[i-1]]["close"] if i else None
+        move = abs(c["close"]-previous) if previous is not None and c["close"] is not None else 0
+        path_total.append(path_total[-1] + (move if math.isfinite(move) else 0))
+        for w in highs:
+            high, low = highs[w], lows[w]
+            while high and high[0][0] <= i-w:
+                high.popleft()
+            while low and low[0][0] <= i-w:
+                low.popleft()
+            if valid:
+                while high and high[-1][1] <= c["high"]:
+                    high.pop()
+                while low and low[-1][1] >= c["low"]:
+                    low.pop()
+                high.append((i, c["high"]))
+                low.append((i, c["low"]))
+            extrema[w][0].append(low[0][1] if low else 0)
+            extrema[w][1].append(high[0][1] if high else 0)
+    logging.info("FEATURES WINDOWS READY: offset=%ss candles=%s elapsed=%.1fs",
+                 offset, len(candles), time.monotonic()-started)
     quotes = {}
     for q in db.execute("SELECT * FROM quotes ORDER BY end_ts"):
         quotes.setdefault(q["ticker"], []).append(q)
     settled = sorted((m for m in markets if m["settlement_ts"] is not None),
-                     key=lambda m: (m["settlement_ts"], m["close_ts"], m["ticker"]))
+                     key=lambda m: (max(m["settlement_ts"], m["close_ts"]), m["ticker"]))
     available = []
     pointer = 0
     rows = []
-    for m in markets:
+    for market_index, m in enumerate(markets):
+        if market_index % 1000 == 0:
+            logging.info("FEATURES PROGRESS: offset=%ss markets=%s/%s elapsed=%.1fs",
+                         offset, market_index, len(markets), time.monotonic()-started)
         decision = m["open_ts"] + offset
         cutoff = decision - latency
-        while pointer < len(settled) and settled[pointer]["settlement_ts"] <= cutoff:
-            available.append(settled[pointer])
+        while pointer < len(settled) and max(
+                settled[pointer]["settlement_ts"], settled[pointer]["close_ts"]) <= cutoff:
+            p = settled[pointer]
+            insort(available, (p["close_ts"], p["ticker"], p["result"]))
+            if len(available) > 101:
+                available.pop(0)
             pointer += 1
         # Candle timestamp labels its START; high/low/close become usable only after its END.
         last_ts = (cutoff - 60) // 60 * 60
@@ -103,27 +149,23 @@ def build_rows(db, offset=0, latency=2):
             row["missing"] = "missing_strike"
             rows.append(row)
             continue
-        history = [candles.get(ts) for ts in range(last_ts - 1440 * 60, last_ts + 1, 60)]
-        if any(c is None for c in history):
+        first_index = indexes.get(last_ts - 1440*60)
+        last_index = indexes.get(last_ts)
+        if first_index is None or last_index is None or last_index-first_index != 1440:
             row["missing"] = "incomplete_24h_candles"
             rows.append(row)
             continue
-        if any(not all(c[k] is not None and math.isfinite(c[k]) for k in ("close", "high", "low"))
-               or c["close"] <= 0 or c["low"] <= 0 or c["high"] < c["low"] for c in history):
+        if invalid[last_index+1] != invalid[first_index]:
             row["missing"] = "invalid_candles"
             rows.append(row)
             continue
-        spot = history[-1]["close"]
-        changes = {w: spot - history[-1-w]["close"] for w in WINDOWS}
-        last60 = history[-60:]
-        range_pct = (max(c["high"] for c in last60) - min(c["low"] for c in last60)) / spot * 100
-        path = sum(abs(history[i]["close"] - history[i-1]["close"])
-                   for i in range(len(history)-60, len(history)))
+        spot = candles[last_ts]["close"]
+        changes = {w: spot - candles[last_ts-w*60]["close"] for w in WINDOWS}
+        low60, high60 = extrema[60][0][last_index], extrema[60][1][last_index]
+        range_pct = (high60-low60) / spot * 100
+        path = path_total[last_index+1]-path_total[last_index-59]
         efficiency = abs(changes[60]) / path if path else 0
-        previous = sorted((p for p in available if p["close_ts"] <= cutoff
-                           and p["ticker"] != m["ticker"]),
-                          key=lambda p: (p["close_ts"], p["ticker"]), reverse=True)[:100]
-        results = [p["result"] for p in previous]
+        results = [p[2] for p in reversed(available) if p[1] != m["ticker"]][:100]
         row.update(eligible=1, spot=spot, bias=1, spot_strike=clamp((spot-m["strike"])/25),
                    volatility_60=clamp(range_pct/.3), trend_efficiency=efficiency,
                    previous_result=(1 if results[0] == "yes" else -1) if results else 0,
@@ -132,8 +174,7 @@ def build_rows(db, offset=0, latency=2):
         for w in WINDOWS:
             row[f"momentum_{w}"] = clamp(changes[w]/50)
         for w in (30, 60, 240, 1440):
-            window = history[-w:]
-            low, high = min(c["low"] for c in window), max(c["high"] for c in window)
+            low, high = extrema[w][0][last_index], extrema[w][1][last_index]
             row[f"range_position_{w}"] = 2 * (spot-low)/(high-low) - 1 if high > low else 0
         for n in (10, 20, 50, 100):
             # Fixed buckets encode the owner's reversal idea, not an assumed predictor.
@@ -158,16 +199,19 @@ def build_rows(db, offset=0, latency=2):
         row["regime"] = ("trend" if efficiency >= .3 else "chop") + ":" + (
             "highvol" if range_pct >= .3 else "lowvol") + ":" + extreme
         rows.append(row)
+    logging.info("FEATURES COMPLETE: offset=%ss eligible=%s/%s elapsed=%.1fs",
+                 offset, sum(r["eligible"] for r in rows), len(rows), time.monotonic()-started)
     return rows
 
 
-def write_features(data, offset=0, latency=2):
+def write_features(data, offset=0, latency=2, rows=None):
     data = Path(data)
-    db = connect(data / "history.sqlite")
-    try:
-        rows = build_rows(db, offset, latency)
-    finally:
-        db.close()
+    if rows is None:
+        db = connect(data / "history.sqlite")
+        try:
+            rows = build_rows(db, offset, latency)
+        finally:
+            db.close()
     with (data / "features.csv").open("w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()

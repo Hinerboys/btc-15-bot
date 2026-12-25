@@ -112,6 +112,24 @@ class PartialTests(unittest.TestCase):
             self.assertEqual(list(scratch.iterdir()), [])
             db.close()
 
+    def test_preflight_features_are_reused_for_opening_analysis(self):
+        from research.run import run_once
+        class Store:
+            def save_results(self, *args):
+                pass
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            synthetic_history(path, days=5)
+            from research.features import build_rows
+            db = connect(path/"history.sqlite")
+            rows = build_rows(db)
+            db.close()
+            options = argparse.Namespace(data=path, demo=False, offline=True, offset=[0],
+                                         train_days=3, test_days=1, trials=0, min_trades=10,
+                                         seed=15, contracts=1, charts=False)
+            with patch("research.features.build_rows", side_effect=AssertionError("duplicate build")):
+                self.assertEqual(len(run_once(options, Store(), feature_rows={0: rows})), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ def synthetic_history(data, days=14):
     db.close()
 
 
-def run_once(args, store=None, refresh=False):
+def run_once(args, store=None, refresh=False, feature_rows=None):
     data = args.data
     if args.demo:
         synthetic_history(data)
@@ -87,7 +87,10 @@ def run_once(args, store=None, refresh=False):
         db.close()
     completed = []
     for offset in args.offset:
-        rows, summary = write_features(data, offset=offset)
+        rows, summary = write_features(data, offset=offset,
+                                       rows=(feature_rows or {}).get(offset))
+        logging.info("WALK-FORWARD START: offset=%ss eligible=%s trials=%s",
+                     offset, summary["eligible"], args.trials)
         result = evaluate(data, train_days=args.train_days, test_days=args.test_days,
                           trials=args.trials, min_trades=args.min_trades,
                           seed=args.seed, contracts=args.contracts)

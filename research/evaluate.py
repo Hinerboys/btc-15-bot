@@ -3,8 +3,10 @@ import argparse
 import csv
 import hashlib
 import json
+import logging
 import math
 import random
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -79,7 +81,13 @@ def fit(train, trials, seed, min_trades, contracts):
     x_train, x_valid = [vector(r) for r in earlier], [vector(r) for r in validation]
     y_train = [1 if r["result"] == "yes" else -1 for r in earlier]
     y_valid = [1 if r["result"] == "yes" else -1 for r in validation]
-    for weights in weight_sets(trials, seed):
+    started = time.monotonic()
+    last_progress = started
+    for candidate, weights in enumerate(weight_sets(trials, seed)):
+        if time.monotonic()-last_progress >= 15:
+            logging.info("WEIGHT SEARCH PROGRESS: candidates=%s/%s training=%s elapsed=%.1fs",
+                         candidate, trials+3, len(train), time.monotonic()-started)
+            last_progress = time.monotonic()
         train_scores = [dot(weights, values) for values in x_train]
         valid_scores = [dot(weights, values) for values in x_valid]
         for threshold in thresholds:
@@ -121,12 +129,12 @@ def metrics(records, denominator, contracts=1):
         if price is not None:
             actual.append((int(won)-price-fee(price, contracts), int(won)-price, price))
     bootstrap = []
-    days = list(day_profit.values())
+    days = [(sum(values), len(values)) for values in day_profit.values()]
     if len(days) >= 5:
         rng = random.Random(917)
         for _ in range(500):
             sample = [rng.choice(days) for _ in days]
-            bootstrap.append(sum(sum(day) for day in sample)/sum(len(day) for day in sample))
+            bootstrap.append(sum(day[0] for day in sample)/sum(day[1] for day in sample))
         bootstrap.sort()
     n = len(traded)
     accuracy = wins/n if n else None
@@ -160,6 +168,8 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
     folds = []
     total_test = 0
     eligible_test = 0
+    started = time.monotonic()
+    fold_count = len(range(int(first_test), int(end), test_days*86400))
     for fold, left in enumerate(range(int(first_test), int(end), test_days*86400)):
         right = left + test_days*86400
         # Expanding train: no current or future fold labels enter fit().
@@ -169,13 +179,17 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
         test = [r for r in test_all if r["eligible"]]
         total_test += len(test_all)
         eligible_test += len(test)
-        model = fit(train, trials, seed+fold, min_trades, contracts)
+        logging.info("WALK-FORWARD FOLD: %s/%s training=%s test=%s eligible_test=%s elapsed=%.1fs",
+                     fold+1, fold_count, len(train), len(test_all), len(test), time.monotonic()-started)
+        model = fit(train, trials, seed+fold, min_trades, contracts) if test else None
         regime_models = {}
-        for regime in sorted({r["regime"] for r in train}):
+        for regime in sorted({r["regime"] for r in train} if test else set()):
             subset = [r for r in train if r["regime"] == regime]
             fitted = fit(subset, trials, seed+fold, min_trades, contracts)
             if fitted:
                 regime_models[regime] = fitted
+            logging.info("WALK-FORWARD REGIME: fold=%s/%s regime=%s training=%s fitted=%s",
+                         fold+1, fold_count, regime, len(subset), fitted is not None)
         folds.append({"start_ts": left, "end_ts": right, "training_markets": len(train),
                       "test_markets": len(test_all), "eligible_test": len(test),
                       "weighted": model, "regime_models": regime_models})

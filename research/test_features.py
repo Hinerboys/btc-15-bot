@@ -64,6 +64,34 @@ class FeatureTests(unittest.TestCase):
     def test_original_mastermind_buckets(self):
         self.assertEqual(mastermind({5: 4, 10: 12, 15: 50, 30: 120, 60: -30}, .1, []), -9)
 
+    def test_rolling_windows_match_direct_causal_calculation(self):
+        row = build_rows(self.db, offset=70)[1]
+        cutoff = row["decision_ts"]-2
+        last = (cutoff-60)//60*60
+        candles = self.db.execute("SELECT * FROM candles WHERE ts>=? AND ts<=? ORDER BY ts",
+                                  (last-1440*60, last)).fetchall()
+        spot = candles[-1]["close"]
+        for window in (30, 60, 240, 1440):
+            high = max(c["high"] for c in candles[-window:])
+            low = min(c["low"] for c in candles[-window:])
+            self.assertAlmostEqual(row[f"range_position_{window}"], 2*(spot-low)/(high-low)-1)
+        path = sum(abs(candles[i]["close"]-candles[i-1]["close"])
+                   for i in range(len(candles)-60, len(candles)))
+        self.assertAlmostEqual(row["trend_efficiency"],
+                               abs(spot-candles[-61]["close"])/path)
+
+    def test_invalid_candle_is_not_hidden_by_window_preprocessing(self):
+        self.db.execute("UPDATE candles SET high=NULL WHERE ts=?", (self.opening-600,))
+        self.assertEqual(build_rows(self.db)[1]["missing"], "invalid_candles")
+
+    def test_late_result_is_ordered_by_close_not_settlement(self):
+        self.db.execute("INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?)",
+                       ("KXBTC15M-OLDER", self.opening-1800, self.opening-900, 9990,
+                        10000, "yes", self.opening+60, "/markets", "{}"))
+        row = next(r for r in build_rows(self.db, offset=70) if r["ticker"] == "KXBTC15M-A")
+        self.assertEqual(row["history_count"], 2)
+        self.assertEqual(row["previous_result"], -1)
+
 
 if __name__ == "__main__":
     unittest.main()

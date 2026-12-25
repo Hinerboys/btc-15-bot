@@ -155,7 +155,7 @@ def run_partial(store, args):
                                      train_days=args.train_days, test_days=args.test_days,
                                      trials=args.trials, min_trades=args.min_trades,
                                      seed=15, contracts=1, charts=args.charts)
-        run_once(options, store)
+        run_once(options, store, feature_rows={0: eligible})
         return True
 
 
@@ -185,7 +185,8 @@ def main():
             run_partial(store, args)
             if args.once:
                 break
-            logging.info("Partial analysis sleeps %s seconds while backfill can continue", args.interval)
+            logging.info("Partial analysis sleeps %s seconds while backfill can continue; next check=%s",
+                         args.interval, iso(time.time()+args.interval))
             time.sleep(args.interval)
     finally:
         store.close()

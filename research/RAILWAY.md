@@ -54,6 +54,17 @@ up to 180 seconds after open, and quote prices do not guarantee fills. The
 windows plus at least 10 usable unseen markets. With less data it waits;
 repeatedly examining the same growing holdout creates selection bias.
 
+After the captured test, watch `FEATURES START`, `FEATURES WINDOWS READY`,
+`FEATURES PROGRESS` (every 1,000 markets) and `FEATURES COMPLETE`.
+The longer search logs `WALK-FORWARD START`, each fold/regime, and weight-search
+progress roughly every 15 seconds when a fit takes that long. Empty test folds
+skip weight searching but still count missing markets in coverage. There is no
+reliable total-runtime countdown; elapsed times show which phase is working.
+After the full check finishes, the sleep log includes the next check's UTC time.
+The interval is **one hour after completion**, not a fixed wall-clock hourly schedule.
+If the service reboots before those logs, inspect Railway memory/exit details;
+these progress messages alone cannot diagnose a platform restart.
+
 **Important:** The backfill service must also run the updated research branch
 for results to appear incrementally. Earlier versions publish normalized history
 only after a full backfill. Redeploy **only the separate backfill research
