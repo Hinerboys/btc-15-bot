@@ -1069,7 +1069,21 @@ def test_totals_exclude_unfilled_paper_and_unreconciled_and_disclose_incomplete(
     rig.t.log_totals()
     assert messages(caplog, "totals") == [
         "trade totals | live trades 2 | filled contracts 2 | wins 1 | losses 1 | win rate 50.0% | "
-        "pnl +$0.02 | fees $0.03 | incomplete 1"]
+        "pnl +$0.02 | fees $0.03 | incomplete 1 | sizes 1x:3 2x:0 3x:0 4x:0 5x:0 other:0"]
+
+
+def test_size_counts_include_partial_and_incomplete_reconciled_live_fills_only(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path)
+    for filled in (1, 2, 3, 4, 5, 5, "1.5", 6):
+        rig.seed(filled=filled, reconciled=T0)
+    rig.seed(filled=0, status="canceled", reconciled=T0)
+    rig.seed(filled=5, mode="paper", reconciled=T0)
+    rig.seed(filled=5, reconciled=None)
+    rig.t.log_totals()
+    [line] = messages(caplog, "totals")
+    assert "incomplete 8" in line
+    assert "sizes 1x:1 2x:1 3x:1 4x:1 5x:2 other:2" in line
 
 
 def test_totals_read_failure_does_not_change_reconciliation(tmp_path, monkeypatch, caplog):
@@ -1145,6 +1159,7 @@ def test_sized_live_order_result_and_totals_use_actual_fills(tmp_path, caplog, f
     assert "pnl=%s$%.2f" % ("+" if D(expected_pnl) >= 0 else "-", abs(D(expected_pnl))) in line
     [totals] = messages(caplog, "totals")
     assert "live trades 1 | filled contracts %d" % fill_count in totals
+    assert ("2x:1" if fill_count == 2 else "5x:1") in totals
     assert "fees $0.02" in totals
     assert rig.t.blocked() is None
 

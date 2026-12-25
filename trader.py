@@ -1087,22 +1087,28 @@ class Trader:
                     COALESCE(SUM(CASE WHEN complete = 1 AND result = outcome THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN complete = 1 THEN pnl ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN complete = 1 THEN fees ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN filled ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN complete = 1 THEN filled ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN filled = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN filled = 2 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN filled = 3 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN filled = 4 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN filled = 5 THEN 1 ELSE 0 END), 0)
                     FROM (SELECT result, outcome, pnl, fees, filled,
                                  CASE WHEN result IN ('yes', 'no') AND outcome IN ('yes', 'no')
                                            AND pnl IS NOT NULL AND fees IS NOT NULL
                                       THEN 1 ELSE 0 END AS complete
                           FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NOT NULL AND filled > 0) settled""")
-                total, count, wins, pnl, fees, filled = cur.fetchone()
+                total, count, wins, pnl, fees, filled, *sizes = cur.fetchone()
             finally:
                 cur.close()
             pnl, fees = Decimal(str(pnl)), Decimal(str(fees))
             rate = "N/A" if not count else "%.1f%%" % (100 * wins / count)
             LOG.info("trade totals | live trades %d | filled contracts %s | wins %d | losses %d | win rate %s | "
-                     "pnl %s$%.2f | fees $%.2f%s",
+                     "pnl %s$%.2f | fees $%.2f%s | sizes 1x:%d 2x:%d 3x:%d 4x:%d 5x:%d other:%d",
                      count, format(Decimal(str(filled)).normalize(), "f"), wins, count - wins, rate,
                      "+" if pnl >= 0 else "-", abs(pnl), fees,
-                     " | incomplete %d" % (total - count) if total != count else "")
+                     " | incomplete %d" % (total - count) if total != count else "",
+                     *sizes, total - sum(sizes))
         except Exception as exc:
             LOG.error("trade totals | unavailable | %s", type(exc).__name__)
         finally:

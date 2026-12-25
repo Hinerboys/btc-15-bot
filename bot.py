@@ -192,7 +192,12 @@ def predict_and_grade(conn, now=None):
     made, skipped = decide(conn, pending, results, clock) if pending else (0, 0)
     wins, graded_total, stays = store.record(conn)
     conn.commit()  # leave no transaction open while sleeping: an idle one would hold locks and block schema changes
-    LOG.info("cycle | predictions made %d | skipped %d | newly graded %d", made, skipped, graded)
+    window = timedelta(seconds=15)
+    in_window = any(m["status"] in ("active", "open") and m["open_time"] <= now < m["close_time"] and
+                    m["open_time"] + DECIDE_AFTER_OPEN - window <= now <= m["open_time"] + DECIDE_AFTER_OPEN + window
+                    for m in markets)
+    LOG.log(logging.INFO if in_window or made or skipped or graded else logging.DEBUG,
+            "cycle | predictions made %d | skipped %d | newly graded %d", made, skipped, graded)
     LOG.debug("cycle | predictions made %d | skipped %d | newly graded %d | record %d/%d | stays %d",
              made, skipped, graded, wins, graded_total, stays)
 

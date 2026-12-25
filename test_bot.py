@@ -359,6 +359,31 @@ def test_mastermind_predictions_stay_out_of_the_info_log(ready, net, trader, cap
     assert count(ready, "predictions") == 1
 
 
+@pytest.mark.parametrize("seconds,expected_level", [
+    (44.999, logging.DEBUG), (45, logging.INFO), (60, logging.INFO), (75, logging.INFO),
+    (75.001, logging.DEBUG), (100, logging.DEBUG), (900, logging.DEBUG),
+])
+def test_quiet_cycle_log_is_info_only_near_decision_time(ready, net, trader, caplog, monkeypatch,
+                                                         seconds, expected_level):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(bot, "decide", lambda *args: (0, 0))
+    bot.cycle(ready, T0 + timedelta(seconds=seconds))
+    [line] = [r for r in caplog.records
+              if r.getMessage() == "cycle | predictions made 0 | skipped 0 | newly graded 0"]
+    assert line.levelno == expected_level
+
+
+@pytest.mark.parametrize("made,skipped,graded", [(1, 0, 0), (0, 1, 0), (0, 0, 1)])
+def test_nonempty_cycle_is_info_outside_the_window(ready, net, trader, caplog, monkeypatch,
+                                                   made, skipped, graded):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(bot, "decide", lambda *args: (made, skipped))
+    monkeypatch.setattr(store, "grade", lambda conn: graded)
+    bot.cycle(ready, T0 + timedelta(seconds=100))
+    message = "cycle | predictions made %d | skipped %d | newly graded %d" % (made, skipped, graded)
+    assert any(r.getMessage() == message and r.levelno == logging.INFO for r in caplog.records)
+
+
 def test_a_market_is_predicted_once(ready, net, trader, caplog):
     caplog.set_level(logging.DEBUG)
     run_cycle(ready, net)
