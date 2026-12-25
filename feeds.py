@@ -111,14 +111,16 @@ class HostRotation:
             available = [b for b in self.bases if self._rate_until.get(b, 0) <= now]
             good = [b for b in available if self._bad_until.get(b, 0) <= now]
             bad = [b for b in available if b not in good]
-        return good + bad
+            throttled = sorted((b for b in self.bases if b not in available),
+                               key=lambda b: self._rate_until[b])
+        return good + bad + throttled
 
     def fail(self, base):
         with self._lock:
             self._bad_until[base] = self._clock() + self.cooloff
 
     def rate_limit(self, base, retry_after=None):
-        """Do not probe a throttled host, even when the fallback fails. Never sleep in a read caller."""
+        """Try throttled hosts last without sleeping; cap backoff and Retry-After at 300 seconds."""
         delay = None
         if retry_after:
             try:
@@ -129,13 +131,14 @@ class HostRotation:
                 except (ValueError, TypeError, OverflowError):
                     pass
         with self._lock:
-            backoff = min(900, max(self.cooloff, 1) * 2 ** min(self._rate_delay.get(base, 0), 4))
+            backoff = min(120, max(self.cooloff, 1) * 2 ** min(self._rate_delay.get(base, 0), 1))
             self._rate_delay[base] = self._rate_delay.get(base, 0) + 1
-            self._rate_until[base] = self._clock() + max(backoff, delay or 0)
+            self._rate_until[base] = self._clock() + min(300, max(backoff, delay or 0))
 
     def success(self, base):
         with self._lock:
             self._rate_delay.pop(base, None)
+            self._rate_until.pop(base, None)
 
 
 HOSTS = HostRotation(cfg.KALSHI_READ_BASES, cfg.HOST_COOLOFF_S)
