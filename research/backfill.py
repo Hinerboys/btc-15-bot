@@ -16,6 +16,8 @@ from urllib.request import Request, urlopen
 KALSHI = "https://external-api-read.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com"
 SERIES = "KXBTC15M"
+# Kalshi quote candles are saved for the first five minutes after each open.
+QUOTE_WINDOW_SECONDS = 300
 
 
 def timestamp(value):
@@ -212,9 +214,17 @@ def coinbase_history(db, client):
 
 
 def quotes_history(db, client, base, retry_missing=False):
-    for m in db.execute("SELECT * FROM markets ORDER BY open_ts").fetchall():
-        key = "quote:" + m["ticker"]
+    markets = db.execute("SELECT * FROM markets ORDER BY open_ts").fetchall()
+    logging.info("QUOTES START: markets=%s window=+%ss (cached responses are not re-requested)",
+                 len(markets), QUOTE_WINDOW_SECONDS)
+    for index, m in enumerate(markets):
+        if index % 500 == 0:
+            logging.info("QUOTES PROGRESS: %s/%s markets", index, len(markets))
+        # Versioned key: markets finished with the old 180-second window are fetched again.
+        key = f"quote{QUOTE_WINDOW_SECONDS}:" + m["ticker"]
         previous = state(db, key)
+        if previous is None and state(db, "quote:" + m["ticker"]) == "UNAVAILABLE":
+            previous = "UNAVAILABLE"
         if previous == "DONE" or (previous == "UNAVAILABLE" and not retry_missing):
             continue
         path = (f"/historical/markets/{m['ticker']}/candlesticks"
@@ -222,7 +232,8 @@ def quotes_history(db, client, base, retry_missing=False):
                 else f"/series/{SERIES}/markets/{m['ticker']}/candlesticks")
         try:
             payload = client.get(base, path, {"start_ts": m["open_ts"],
-                                            "end_ts": m["open_ts"] + 180, "period_interval": 1})
+                                            "end_ts": m["open_ts"] + QUOTE_WINDOW_SECONDS,
+                                            "period_interval": 1})
         except HTTPError as exc:
             if exc.code not in (404, 410):
                 raise
@@ -245,6 +256,7 @@ def quotes_history(db, client, base, retry_missing=False):
             publish_rows(client, "quotes", [dict(row) for row in db.execute(
                 "SELECT * FROM quotes WHERE ticker=?", (m["ticker"],))])
             set_state(db, key, "DONE" if candles else "UNAVAILABLE")
+    logging.info("QUOTES COMPLETE: %s markets", len(markets))
 
 
 def collect(db, client, base=KALSHI, refresh=False, skip_quotes=False, retry_missing=False):

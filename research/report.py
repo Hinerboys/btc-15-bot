@@ -138,8 +138,9 @@ def write_report(result, rows, destination, charts=True, synthetic=False):
               "Maker EV is conditional on getting a fill without adverse selection. "
               "Quote candles contain historical snapshots rather than queue position, depth, "
               "slippage or promised fills. Each offset uses only a quote candle that ended before the "
-              "decision and at most 90 seconds earlier; no later price is borrowed. Cached quotes "
-              "cover the first 180 seconds, so +300s runs have no quote-covered trades.", "",
+              "decision and at most 90 seconds earlier; no later price is borrowed. Quote candles "
+              "are collected for the first 300 seconds; markets not yet re-collected have no "
+              "+300s quote and count as uncovered.", "",
               "## Reproduce", "", "Configuration and input SHA-256 are stored with the evaluation JSON.", "",
               "```json", json.dumps(result["configuration"], indent=2), "```", ""]
     files = []

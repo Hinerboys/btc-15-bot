@@ -90,7 +90,7 @@ but no row locks or explicit table locks; they do not modify production tables.
 4. The logs show `CAPTURED PAPER TEST COMPLETE` with a run ID when the newest
    30% of existing settled markets has at least 10 markets and valid snapshots.
    If there are insufficient captured rows, they show a `waiting` warning
-   instead of presenting a false result. The researcher checks again hourly.
+   instead of presenting a false result. The researcher checks again every 6 hours.
 5. To see the latest saved report, use the existing export steps below. Run
    `python -m research.export --run-id RUN_ID --print-report` in the
    **BTC Partial Research** shell to select the captured run ID from its logs.
@@ -100,7 +100,7 @@ but no row locks or explicit table locks; they do not modify production tables.
 | Variable | Default | Meaning |
 |---|---:|---|
 | `DATABASE_URL` | required | Reference to existing shared Postgres |
-| `PARTIAL_INTERVAL_SECONDS` | `3600` | Recheck every hour; minimum 300 |
+| `PARTIAL_INTERVAL_SECONDS` | `21600` | Recheck every 6 hours; minimum 300 |
 | `PARTIAL_TRAIN_DAYS` | `3` | Earlier training days before backfill walk-forward |
 | `PARTIAL_TEST_DAYS` | `1` | Later unseen test days per fold |
 | `PARTIAL_MIN_TRADES` | `10` | Minimum trades in both internal training and validation |
@@ -124,7 +124,7 @@ progress roughly every 15 seconds when a fit takes that long. Empty test folds
 skip weight searching but still count missing markets in coverage. There is no
 reliable total-runtime countdown; elapsed times show which phase is working.
 After the full check finishes, the sleep log includes the next check's UTC time.
-The interval is **one hour after completion**, not a fixed wall-clock hourly schedule.
+The interval is **six hours after completion**, not a fixed wall-clock schedule.
 If the service reboots before those logs, inspect Railway memory/exit details;
 these progress messages alone cannot diagnose a platform restart.
 
@@ -133,7 +133,7 @@ for results to appear incrementally. Earlier versions publish normalized history
 only after a full backfill. Redeploy **only the separate backfill research
 service** on the updated branch after its current request/checkpoint if needed;
 it resumes from local state or its durable HTTP cache. Do not modify or redeploy
-the live trading service. Database snapshot reads and hourly analysis use some
+the live trading service. Database snapshot reads and periodic analysis use some
 shared Postgres/CPU resources; monitor live performance and stop the partial
 service if contention occurs. As the backfill grows, new results may replace
 previously reported preliminary findings.

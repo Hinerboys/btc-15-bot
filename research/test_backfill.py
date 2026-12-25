@@ -6,7 +6,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from research.backfill import (
-    PublicClient, connect, market_history, coinbase_history, quotes_history, state, timestamp,
+    PublicClient, connect, market_history, coinbase_history, quotes_history, set_state, state, timestamp,
 )
 
 
@@ -34,7 +34,33 @@ class BackfillTests(unittest.TestCase):
             self.assertEqual([(r["yes_bid"], r["yes_ask"]) for r in rows],
                              [(0.48, 0.52), (0.49, 0.51)])
             self.assertEqual(json.loads(rows[0]["raw"])["yes_ask"]["close_dollars"], "0.5200")
-            self.assertEqual(state(db, "quote:KXBTC15M-TEST"), "DONE")
+            self.assertEqual(state(db, "quote300:KXBTC15M-TEST"), "DONE")
+            db.close()
+
+    def test_old_180s_quotes_are_refetched_once_with_300s_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = connect(Path(tmp) / "history.sqlite")
+            opened = 1_800_000_000
+            for ticker, old in (("KXBTC15M-OLD", "DONE"), ("KXBTC15M-GONE", "UNAVAILABLE")):
+                db.execute("INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?)",
+                           (ticker, opened, opened+900, 100, 101, "yes", opened+960,
+                            "/markets", "{}"))
+                set_state(db, "quote:" + ticker, old)
+            calls = []
+
+            class Client:
+                def get(self, base, path, params):
+                    calls.append((path, params))
+                    return {"candlesticks": [{"end_period_ts": opened+240,
+                                              "yes_bid": {"close_dollars": "0.40"},
+                                              "yes_ask": {"close_dollars": "0.42"}}]}
+
+            quotes_history(db, Client(), "unused")
+            quotes_history(db, Client(), "unused")
+            self.assertEqual(len(calls), 1)
+            self.assertIn("KXBTC15M-OLD", calls[0][0])
+            self.assertEqual(calls[0][1]["end_ts"], opened+300)
+            self.assertEqual(db.execute("SELECT end_ts FROM quotes").fetchone()[0], opened+240)
             db.close()
 
     def test_pagination_resume_keeps_committed_page(self):

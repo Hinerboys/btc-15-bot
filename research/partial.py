@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--min-trades", type=int, default=int(os.getenv("PARTIAL_MIN_TRADES", "10")))
     parser.add_argument("--min-holdout", type=int, default=int(os.getenv("PARTIAL_MIN_HOLDOUT", "10")))
     parser.add_argument("--trials", type=int, default=int(os.getenv("PARTIAL_TRIALS", "64")))
-    parser.add_argument("--interval", type=int, default=int(os.getenv("PARTIAL_INTERVAL_SECONDS", "3600")))
+    parser.add_argument("--interval", type=int, default=int(os.getenv("PARTIAL_INTERVAL_SECONDS", "21600")))
     parser.add_argument("--once", action="store_true", default=env_bool("PARTIAL_ONCE"))
     parser.add_argument("--no-charts", dest="charts", action="store_false")
     args = parser.parse_args()

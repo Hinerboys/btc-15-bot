@@ -58,10 +58,12 @@ ending at +240s. All offsets use the same market's strike
 and the same positive-YES / negative-NO sign. Thus the offset comparison changes
 the information available, rather than shifting the market or flipping sides.
 Each offset takes only a Kalshi quote candle that ended before the decision and at
-most 90 seconds earlier. Cached quote candles cover the first 180 seconds after open,
-so +300s reports zero quote-covered trades rather than borrowing a stale or later
-price; filling that gap would need about one extra public candlestick request per
-market (~35,500 requests, roughly 27 hours at the 2-second pacing plus blackouts).
+most 90 seconds earlier. The collector requests quote candles for the first 300
+seconds after open. Markets saved by older versions only covered 180 seconds, so the
+collector re-requests each market once with the wider window (~35,500 public requests,
+roughly 27-30 hours at the 2-second pacing plus market-open blackouts; resumable via
+the Postgres HTTP cache). Until a market is re-collected, +300s counts it as having
+no quote rather than borrowing a stale or later price.
 
 Quote EV is conditional on quote-covered trades. Reports expose quoted win
 rate, mean price, gross EV, fee, and min/max price to make that calculation
