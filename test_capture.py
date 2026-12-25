@@ -46,6 +46,7 @@ class FakeConn:
 class FakeDb:
     def __init__(self):
         self.rows, self.skips, self.backfills, self.writes = [], [], [], 0
+        self.path_rows = []
         self.connects = 0
         self.down = False
         self.conns = []
@@ -63,6 +64,11 @@ class FakeDb:
         self.writes += 1
         self.rows.extend(rows)
 
+    def save_path_snapshots(self, conn, rows):
+        if self.down:
+            raise RuntimeError("database down")
+        self.path_rows.extend(rows)
+
     def log_skip(self, conn, ticker, reason, detail, at):
         self.skips.append((ticker, reason, detail))
 
@@ -73,7 +79,7 @@ class FakeDb:
 class World:
     """Fake exchanges behind a Capture. Each request advances the clock by a little latency."""
 
-    def __init__(self, start, latency=0.02):
+    def __init__(self, start, latency=0.02, path=False):
         self.clock = FakeClock(start)
         self.db = FakeDb()
         self.latency = latency
@@ -83,7 +89,7 @@ class World:
         self.resolves = lambda n: {"ticker": TICKER, "floor_strike": None}
         self.capture = capture.Capture(clock=self.clock, sleep=self.clock.sleep, resolve=self.resolve,
                                        fetch_book=self.fetch_book, fetch_spot=self.fetch_spot,
-                                       fetch_market=self.fetch_market, db=self.db)
+                                       fetch_market=self.fetch_market, db=self.db, path=path)
 
     def resolve(self, when):
         self.calls["resolve"] += 1
@@ -290,3 +296,21 @@ def test_stop_ends_a_long_wait():
     w.capture.stop()
     w.capture.run_window(OPEN)
     assert not w.db.rows and not w.db.skips
+
+
+def test_path_phase_polls_slowly_from_the_end_of_the_open_window_to_just_before_the_close():
+    w = World(OPEN - 60, path=True)
+    w.capture.run_window(OPEN)
+    seconds = [r["seconds_from_open"] for r in w.db.path_rows]
+    assert 119 < seconds[0] < 136 and seconds[-1] < 885
+    assert 50 <= len(seconds) <= 52  # one row every 15 s
+    assert all(r["kind"] == "path" for r in w.db.path_rows)
+    assert max(r["seconds_from_open"] for r in w.db.rows) < 120  # the open table is unchanged
+    assert not w.capture._buffer and not w.capture._path_buffer
+    assert len(w.db.conns) == 1 and w.db.conns[0].closed
+
+
+def test_path_phase_is_off_by_default():
+    w = World(OPEN - 60)
+    w.capture.run_window(OPEN)
+    assert w.db.path_rows == []

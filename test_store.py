@@ -268,3 +268,15 @@ def test_statement_timeout_is_applied(db_url):
                 cur.execute("SELECT pg_sleep(2)")
     finally:
         c.close()
+
+
+def test_path_snapshots_are_idempotent(conn):
+    store.init(conn)
+    store.init(conn)  # the upgrade can run again
+    rows = [snapshot(at(300), kind="path", yes_bid=Decimal("0.55"), spot=Decimal("50000")), snapshot(at(315), kind="path")]
+    store.save_path_snapshots(conn, rows)
+    store.save_path_snapshots(conn, rows)
+    store.save_path_snapshots(conn, [])
+    assert one(conn, "SELECT count(*) FROM path_snapshots") == (2,)
+    assert one(conn, "SELECT yes_bid, spot FROM path_snapshots WHERE captured_at = %s", at(300)) == (
+        Decimal("0.5500"), Decimal("50000.0000"))

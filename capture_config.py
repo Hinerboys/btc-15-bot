@@ -50,6 +50,11 @@ CAPTURE_INTERVAL_S = 1.0
 CAPTURE_BURST_INTERVAL_S = 0.25  # faster polling right around the open, where the price moves most
 CAPTURE_BURST_START_S = -1.0
 CAPTURE_BURST_END_S = 3.0
+# Path snapshots: after the open window, a slower poll until just before the close (table path_snapshots), so entry
+# times later than the first two minutes can be judged on real data. 0 or off turns it off (CAPTURE_PATH_ENABLED).
+CAPTURE_PATH_ENABLED = _flag("CAPTURE_PATH_ENABLED")
+CAPTURE_PATH_END_S = 885.0
+CAPTURE_PATH_INTERVAL_S = 15.0
 CAPTURE_RESOLVE_LEAD_S = 30.0  # verify the next market exists this long before its window starts
 CAPTURE_SPOT_EVERY_S = 1.0
 CAPTURE_STRIKE_START_S = 0.5  # start polling the market object for the strike this long after the open
