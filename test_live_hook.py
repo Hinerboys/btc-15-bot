@@ -222,7 +222,8 @@ def test_the_hooks_dict_is_never_changed_and_the_trader_gets_a_copy(monkeypatch,
     assert entered["decision"] == "DOWN" and entered is not sent
     assert sent == before and sent["decision"] == "UP"
     assert entered["contracts"] == 5
-    assert {k: v for k, v in entered.items() if k not in ("decision", "contracts")} == \
+    assert entered["tier"] == 5
+    assert {k: v for k, v in entered.items() if k not in ("decision", "contracts", "tier")} == \
         {k: v for k, v in sent.items() if k != "decision"}
 
 
@@ -234,7 +235,20 @@ def test_spot_vs_strike_sizes_by_the_gap(monkeypatch, fake, distance, contracts)
     live_hook.on_decision(hook(strike_distance=distance))
     [entered] = fake.entered
     assert entered["contracts"] == contracts
+    assert entered["tier"] == contracts
     assert entered["decision"] == ("UP" if distance > 0 else "DOWN")
+
+
+@pytest.mark.parametrize("distance", [D("35"), D("-35")])
+def test_tier_three_is_based_on_gap_not_contract_cap(tmp_path, monkeypatch, distance):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=1)
+    monkeypatch.setattr(tr, "_default", rig.t)
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    result = bot.hand_to_trader(hook(strike_distance=distance))
+    assert result.status == "placed" and result.entry == "taker" and result.cap == 65
+    [create] = rig.ex.creates()
+    assert create.body["count"] == "1.00" and create.body["post_only"] is False
+    assert rig.order()["direction"] == ("UP" if distance > 0 else "DOWN")
 
 
 def test_scorer_signal_keeps_the_configured_size(monkeypatch, fake):
@@ -247,9 +261,10 @@ def test_scorer_signal_keeps_the_configured_size(monkeypatch, fake):
 def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
-    fake.result = tr.EntryResult("skipped", "quote_stale", TICKER)
+    fake.result = tr.EntryResult("skipped", "quote_stale", TICKER, entry="taker", cap=65)
     live_hook.on_decision(hook(decision="STAY", strike_distance=D("-80")))
     assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | contracts_requested=5 | "
+            "tier=5 | entry=taker | cap=65 | "
             "spot=87012.34 | strike=87000.50 | strike_distance=-80 "
             "| result=skipped (quote_stale)" % TICKER) in [r.getMessage() for r in caplog.records]
 
@@ -325,7 +340,8 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog):
     monkeypatch.setenv("KALSHI_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----\nsecretsecret\n-----END PRIVATE KEY-----")
     live_hook.startup()
     assert ("trade hook | TRADE_SIGNAL=spot_vs_strike | MAX_SECONDS_SINCE_OPEN=180 | SPOT_STRIKE_MIN_DISTANCE=15 "
-            "| size_tiers=$25:2,$35:3,$50:4,$65:5 | mode=paper | kalshi_key=set") in caplog.text
+            "| size_tiers=$25:2,$35:3,$50:4,$65:5 | mode=paper | "
+            "MAX_ENTRY_CENTS_STRONG=65 | STRONG_TAKER=1 | kalshi_key=set") in caplog.text
     assert "trade rules | live=False | kill_switch=False" in caplog.text
     assert "key-id-9f3a7c" not in caplog.text and "secretsecret" not in caplog.text
 
@@ -333,7 +349,8 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog):
 def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(caplog):
     caplog.set_level(logging.INFO)
     live_hook.startup()
-    assert "trade hook | TRADE_SIGNAL=off | mode=paper | kalshi_key=missing" in caplog.text
+    assert ("trade hook | TRADE_SIGNAL=off | mode=paper | MAX_ENTRY_CENTS_STRONG=65 | STRONG_TAKER=1 | "
+            "kalshi_key=missing") in caplog.text
 
 
 def test_startup_says_so_when_the_trading_settings_are_invalid(monkeypatch, caplog):
@@ -388,7 +405,7 @@ def test_spot_vs_strike_can_trade_against_the_scorer(tmp_path, monkeypatch):
     assert bot.hand_to_trader(hook(decision="UP", strike_distance=D("-40"))).status == "paper"
     row = rig.order()
     assert (row["direction"], row["outcome"], row["book_side"], row["price_cents"], row["yes_price_cents"]) == (
-        "DOWN", "no", "ask", 51, 49)
+        "DOWN", "no", "ask", 53, 47)
     assert bot.hand_to_trader(hook(ticker=NEXT_TICKER, decision="STAY", strike_distance=D("40"))).status == "paper"
     assert rig.order(NEXT_TICKER)["direction"] == "UP"
 
@@ -416,8 +433,8 @@ def test_with_no_variables_set_nothing_is_traded_even_when_every_guard_would_pas
 @pytest.mark.parametrize("signal,over,side,price", [
     ("scorer", dict(decision="UP"), "bid", "0.4700"),
     ("scorer", dict(decision="DOWN"), "ask", "0.4900"),
-    ("spot_vs_strike", dict(decision="STAY", strike_distance=D("80")), "bid", "0.4700"),
-    ("spot_vs_strike", dict(decision="UP", strike_distance=D("-80")), "ask", "0.4900")])
+    ("spot_vs_strike", dict(decision="STAY", strike_distance=D("25")), "bid", "0.4700"),
+    ("spot_vs_strike", dict(decision="UP", strike_distance=D("-25")), "ask", "0.4900")])
 def test_live_one_order_is_placed_then_cancelled_by_the_housekeeping(tmp_path, monkeypatch, signal, over, side,
                                                                       price):
     rig = Rig(tmp_path)

@@ -13,7 +13,7 @@ import functools
 import json
 import re
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from email.utils import formatdate
 from http import HTTPStatus
 from typing import Any, NamedTuple
@@ -565,10 +565,22 @@ class FakeExchange:
             crosses = True
         else:
             crosses = False
-        if crosses:
-            assert body.get("post_only"), "the fake does not model taker fills; send post_only"
+        if crosses and body.get("post_only"):
             return self._error(400, "invalid_order", "invalid order", "post only cross")
 
+        crossed = D(0)
+        fee = D(0)
+        if crosses:
+            opposite = "no_dollars" if bid else "yes_dollars"
+            best_price = best_no if bid else best_yes
+            available = sum((D(size) for price, size in self.books[body["ticker"]][opposite]
+                             if D(price) == best_price), D(0))
+            crossed = min(count, available)
+            side_price = yes_price if bid else 1 - yes_price
+            fee = (D("0.07") * crossed * side_price * (1 - side_price)).quantize(D("0.01"),
+                                                                                rounding=ROUND_CEILING)
+            if funds[shard] < cost + fee:
+                return self._error(400, "insufficient_balance", "not enough balance for cost and fee")
         self._seq += 1
         order_id = "order-%d" % self._seq
         funds[shard] -= cost
@@ -582,8 +594,11 @@ class FakeExchange:
             "last_update_time": zulu(self.now), "exchange_index": shard,
             "_sub": sub, "_exp": expiry, "_lag": self.new_order_404_reads, "_stale": 0, "_stale_remaining": "0.00",
         }
-        return self._resp(201, {"order_id": order_id, "client_order_id": cid, "fill_count": "0.00",
-                                "remaining_count": money(count, 2), "ts_ms": int(self.now * 1000)})
+        if crossed:
+            self.fill(order_id, crossed, taker=True, fee=fee)
+        order = self.orders[order_id]
+        return self._resp(201, {"order_id": order_id, "client_order_id": cid, "fill_count": order["fill_count_fp"],
+                                "remaining_count": order["remaining_count_fp"], "ts_ms": int(self.now * 1000)})
 
     def _cancel_route(self, order_id, params):
         sub, denied = self._subaccount(params, 0)

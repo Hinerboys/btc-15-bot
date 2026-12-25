@@ -74,6 +74,31 @@ def test_inverted_entry_band_is_rejected():
         risk.Settings.from_env({"MIN_ENTRY_CENTS": "70"})
 
 
+@pytest.mark.parametrize("env", [
+    {"STRONG_TAKER": "true"}, {"STRONG_TAKER": "2"}, {"MAX_ENTRY_CENTS_STRONG": "100"},
+    {"MIN_ENTRY_CENTS": "66", "MAX_ENTRY_CENTS": "70"},
+])
+def test_invalid_strong_entry_settings_fail_closed(env):
+    with pytest.raises(ValueError, match="STRONG_TAKER|MAX_ENTRY_CENTS_STRONG"):
+        risk.Settings.from_env(env)
+
+
+def test_strong_taker_flag_and_custom_cap():
+    settings = risk.Settings.from_env({"STRONG_TAKER": "0", "MAX_ENTRY_CENTS_STRONG": "68"})
+    assert not settings.strong_taker and settings.max_entry_cents_strong == 68
+    settings = risk.Settings.from_env({})
+    assert settings.strong_taker and settings.max_entry_cents_strong == 65
+
+
+def test_only_strong_taker_can_cross_with_higher_cap():
+    args = dict(direction="UP", limit_price_cents=63, spot_age_s=1, quote_age_s=1, best_bid=62, best_ask=63)
+    assert risk.check_entry(S, **args) == "price_out_of_band"
+    assert risk.check_entry(S, **args, strong=True) == "would_cross"
+    assert risk.check_entry(S, **args, strong=True, taker=True) is None
+    assert risk.check_entry(S, **dict(args, limit_price_cents=66, best_bid=65, best_ask=66),
+                            strong=True, taker=True) == "price_out_of_band"
+
+
 def test_loss_limits_are_off_unless_set():
     off = risk.Settings.from_env({"DAILY_LOSS_LIMIT": "off", "MAX_CONSECUTIVE_LOSSES": "0"})
     assert off.daily_loss_limit is None and off.max_consecutive_losses is None

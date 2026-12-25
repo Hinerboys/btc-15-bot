@@ -587,7 +587,7 @@ def test_a_cycle_turns_the_spot_against_the_strike_into_a_paper_order(ready, net
     [order] = fetch(ready, "SELECT * FROM trader_orders")
     assert (order["ticker"], order["mode"], order["status"], order["direction"], order["outcome"],
             order["book_side"], order["price_cents"], order["contracts"]) == (
-        TICKER, "paper", "paper", "UP", "yes", "bid", 49, 1)
+        TICKER, "paper", "paper", "UP", "yes", "bid", 50, 1)
     assert order["exchange_order_id"] is None
     assert " | scorer=" not in caplog.text
     assert "trade signal | ticker=%s | signal=spot_vs_strike | direction=UP | contracts_requested=5" % TICKER in caplog.text

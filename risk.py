@@ -31,6 +31,8 @@ class Settings:
     contracts: int = 1
     min_entry_cents: int = 40
     max_entry_cents: int = 60
+    max_entry_cents_strong: int = 65
+    strong_taker: bool = True
     max_spread_cents: int = 2
     max_spot_age_s: float = 15.0
     max_quote_age_s: float = 5.0
@@ -75,6 +77,9 @@ class Settings:
         if live_text not in _TRUE | _FALSE:
             raise ValueError("LIVE must be exactly 1 (real orders) or 0/empty (paper), got %r" % live_text)
         kill_text = (raw("KILL_SWITCH") or "").lower()
+        strong_text = raw("STRONG_TAKER")
+        if strong_text not in (None, "", "0", "1"):
+            raise ValueError("STRONG_TAKER must be 0 or 1, got %r" % strong_text)
         kalshi_env = (raw("KALSHI_ENV") or d.env).lower()
         if kalshi_env not in kc.HOSTS:
             raise ValueError("KALSHI_ENV must be prod or demo, got %r" % kalshi_env)
@@ -102,6 +107,8 @@ class Settings:
             contracts=number("CONTRACTS_PER_MARKET", d.contracts, int, 1, 50),
             min_entry_cents=number("MIN_ENTRY_CENTS", d.min_entry_cents, int, 1, 99),
             max_entry_cents=number("MAX_ENTRY_CENTS", d.max_entry_cents, int, 1, 99),
+            max_entry_cents_strong=number("MAX_ENTRY_CENTS_STRONG", d.max_entry_cents_strong, int, 1, 99),
+            strong_taker=strong_text != "0",
             max_spread_cents=number("MAX_SPREAD_CENTS", d.max_spread_cents, int, 0, 98),
             max_spot_age_s=number("MAX_SPOT_AGE_S", d.max_spot_age_s, float, 0.0, 3600.0),
             max_quote_age_s=number("MAX_QUOTE_AGE_S", d.max_quote_age_s, float, 0.0, 3600.0),
@@ -117,6 +124,9 @@ class Settings:
         if settings.min_entry_cents > settings.max_entry_cents:
             raise ValueError("MIN_ENTRY_CENTS (%d) is above MAX_ENTRY_CENTS (%d)"
                              % (settings.min_entry_cents, settings.max_entry_cents))
+        if settings.min_entry_cents > settings.max_entry_cents_strong:
+            raise ValueError("MIN_ENTRY_CENTS (%d) is above MAX_ENTRY_CENTS_STRONG (%d)"
+                             % (settings.min_entry_cents, settings.max_entry_cents_strong))
         return settings
 
     def describe(self):
@@ -149,10 +159,10 @@ def _age_problem(age, limit, unknown, stale):
 
 
 def check_entry(s, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
-                seconds_to_close=None):
+                seconds_to_close=None, *, strong=False, taker=False):
     """None when the entry passes every pure guard, otherwise a short reason code (first failure wins).
 
-    Never takes liquidity: an order that would cross the book is refused rather than chased.
+    Weak entries and strong maker entries must not cross the book.
     """
     side = direction.upper() if isinstance(direction, str) else None
     if side not in ("UP", "DOWN"):
@@ -168,9 +178,10 @@ def check_entry(s, direction, limit_price_cents, spot_age_s, quote_age_s, best_b
         return "crossed_book"
     if ask - bid > s.max_spread_cents:
         return "spread_too_wide"
-    if not s.min_entry_cents <= limit <= s.max_entry_cents:
+    cap = s.max_entry_cents_strong if strong else s.max_entry_cents
+    if not s.min_entry_cents <= limit <= cap:
         return "price_out_of_band"
-    if (limit >= ask) if side == "UP" else (100 - limit <= bid):
+    if not (strong and taker) and ((limit >= ask) if side == "UP" else (100 - limit <= bid)):
         return "would_cross"
     problem = (_age_problem(spot_age_s, s.max_spot_age_s, "spot_age_unknown", "spot_stale")
                or _age_problem(quote_age_s, s.max_quote_age_s, "quote_age_unknown", "quote_stale"))

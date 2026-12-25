@@ -165,11 +165,15 @@ def _on_decision(decision, ticker, environ):
         return None
     order = dict(decision, decision=direction)  # a copy: the caller's dict is never changed
     if signal == "spot_vs_strike":
-        order["contracts"] = contracts_for(_decimal(decision.get("strike_distance")))
+        order["tier"] = order["contracts"] = contracts_for(_decimal(decision.get("strike_distance")))
+    else:
+        order.pop("tier", None)
     result = trader.enter_decision(order)
-    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | contracts_requested=%s | spot=%s | strike=%s | "
+    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | contracts_requested=%s | tier=%s | "
+             "entry=%s | cap=%s | spot=%s | strike=%s | "
              "strike_distance=%s | result=%s%s",
              _clean(ticker), signal, _clean(direction), order.get("contracts", "default"),
+             order.get("tier", "scorer"), getattr(result, "entry", "unknown"), getattr(result, "cap", "unknown"),
              _clean(decision.get("spot")), _clean(decision.get("strike")),
              _clean(decision.get("strike_distance")), getattr(result, "status", None),
              "" if not getattr(result, "reason", "") else " (%s)" % _clean(result.reason))
@@ -206,6 +210,8 @@ def startup():
                 instance = trader.get_trader()
                 rules = instance.settings
                 fields.append("mode=%s" % ("live" if rules.live else "paper"))
+                fields.append("MAX_ENTRY_CENTS_STRONG=%s" % rules.max_entry_cents_strong)
+                fields.append("STRONG_TAKER=%d" % rules.strong_taker)
             except ValueError as exc:
                 fields.append("mode=invalid_settings")
                 LOG.error("trade hook | %s: no order is placed until it is fixed", _clean(exc))
