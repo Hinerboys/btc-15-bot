@@ -104,7 +104,7 @@ def build_rows(db, offset=0, latency=2):
     rows = []
     for market_index, m in enumerate(markets):
         if market_index % 1000 == 0:
-            logging.info("FEATURES PROGRESS: offset=%ss markets=%s/%s elapsed=%.1fs",
+            logging.debug("FEATURES PROGRESS: offset=%ss markets=%s/%s elapsed=%.1fs",
                          offset, market_index, len(markets), time.monotonic()-started)
         decision = m["open_ts"] + offset
         cutoff = decision - latency

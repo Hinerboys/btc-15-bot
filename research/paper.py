@@ -147,6 +147,31 @@ def strategy_summary(rows):
     return output
 
 
+def report_lines(summary):
+    """Compact log form of summarize(): one header plus one line per strategy."""
+    def pct(value):
+        return "n/a" if value is None else f"{value*100:.1f}%"
+
+    def interval(bounds):
+        return "n/a" if bounds is None else f"{bounds[0]*100:.1f}-{bounds[1]*100:.1f}%"
+
+    def cents(value):
+        return "n/a" if value is None else f"{value*100:+.2f}c"
+
+    lines = [f"PAPER SUMMARY experiment={summary['experiment']} started={summary['started_at']} "
+             f"observed_markets={summary['observed_markets']}"]
+    for name, m in summary["strategies"].items():
+        skips = ",".join(f"{k}={v}" for k, v in sorted(m["skip_reasons"].items())) or "none"
+        lines.append(
+            f"PAPER {name}: signals={m['signals']} coverage={pct(m['signal_coverage'])} "
+            f"signal_acc={m['signal_wins']}/{m['signals_settled']}={pct(m['signal_accuracy'])} "
+            f"wilson95={interval(m['signal_accuracy_wilson95'])} | entries={m['simulated_entries']} "
+            f"acc={m['wins']}/{m['settled']}={pct(m['accuracy'])} "
+            f"wilson95={interval(m['accuracy_wilson95'])} net/contract={cents(m['mean_net_per_contract'])} "
+            f"total={cents(m['total_net'])} skips={skips}")
+    return lines
+
+
 def connect():
     import psycopg2
     url = os.environ.get("DATABASE_URL")
@@ -206,11 +231,21 @@ def main():
         if not args.report:
             start = initialize(conn)
             logging.info("PAPER START experiment=%s prospective_start=%s; no orders", EXPERIMENT, start)
-        while True:
-            if not args.report:
-                collect(conn)
+        if args.report:
             print(json.dumps(report(conn), indent=2), flush=True)
-            if args.once or args.report:
+            return
+        interval = int(os.getenv("PAPER_SUMMARY_SECONDS", "3600"))
+        last, last_logged = None, None
+        while True:
+            collect(conn)
+            lines = report_lines(report(conn))
+            # Changed summaries are logged at most once per interval to fit Railway log exports.
+            if lines != last and (last_logged is None or args.once
+                                  or time.monotonic()-last_logged >= interval):
+                for line in lines:
+                    logging.info("%s", line)
+                last, last_logged = lines, time.monotonic()
+            if args.once:
                 break
             time.sleep(120)
     finally:

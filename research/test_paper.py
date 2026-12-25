@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from research.paper import observation, summarize
+from research.paper import observation, report_lines, summarize
 
 
 OPEN = datetime(2026, 12, 25, tzinfo=timezone.utc)
@@ -63,6 +63,16 @@ class PaperTests(unittest.TestCase):
         stats = summarize([(no_quote, "yes")], OPEN)["strategies"]["gap_50"]
         self.assertEqual((stats["signal_accuracy"], stats["simulated_entries"], stats["accuracy"]),
                          (1, 0, None))
+
+    def test_compact_report_keeps_every_strategy_and_both_wilson_bounds(self):
+        summary = summarize([(observation(row()), "yes"), (observation(row(spot=49930)), "yes")], OPEN)
+        lines = report_lines(summary)
+        self.assertEqual(len(lines), 1 + len(summary["strategies"]))
+        gap50 = next(line for line in lines if line.startswith("PAPER gap_50:"))
+        low, high = summary["strategies"]["gap_50"]["accuracy_wilson95"]
+        self.assertIn(f"wilson95={low*100:.1f}-{high*100:.1f}%", gap50)
+        self.assertIn("acc=1/2=50.0%", gap50)
+        self.assertTrue(all("\n" not in line for line in lines))
 
 
 if __name__ == "__main__":

@@ -172,7 +172,7 @@ def market_history(db, client, base, archive=False, refresh=False):
             if next_cursor and next_cursor == cursor:
                 raise ValueError("Market pagination cursor did not advance")
             set_state(db, key, next_cursor or "DONE")
-        logging.info("%s: %s rows, next=%s", path, len(markets), bool(next_cursor))
+        logging.debug("%s: %s rows, next=%s", path, len(markets), bool(next_cursor))
         if not next_cursor:
             break
         cursor = next_cursor
@@ -210,13 +210,14 @@ def coinbase_history(db, client):
                 dict(row) for row in db.execute("SELECT * FROM candles WHERE ts>=? AND ts<?",
                                                 (left, right))])
             set_state(db, key, "DONE")
-        logging.info("Coinbase through %s", iso(right))
+        logging.debug("Coinbase through %s", iso(right))
 
 
 def quotes_history(db, client, base, retry_missing=False):
     markets = db.execute("SELECT * FROM markets ORDER BY open_ts").fetchall()
     logging.info("QUOTES START: markets=%s window=+%ss (cached responses are not re-requested)",
                  len(markets), QUOTE_WINDOW_SECONDS)
+    unavailable = 0
     for index, m in enumerate(markets):
         if index % 500 == 0:
             logging.info("QUOTES PROGRESS: %s/%s markets", index, len(markets))
@@ -237,7 +238,8 @@ def quotes_history(db, client, base, retry_missing=False):
         except HTTPError as exc:
             if exc.code not in (404, 410):
                 raise
-            logging.warning("Opening candles unavailable for %s: HTTP %s", m["ticker"], exc.code)
+            logging.debug("Opening candles unavailable for %s: HTTP %s", m["ticker"], exc.code)
+            unavailable += 1
             with db:
                 set_state(db, key, "UNAVAILABLE")
             continue
@@ -256,6 +258,9 @@ def quotes_history(db, client, base, retry_missing=False):
             publish_rows(client, "quotes", [dict(row) for row in db.execute(
                 "SELECT * FROM quotes WHERE ticker=?", (m["ticker"],))])
             set_state(db, key, "DONE" if candles else "UNAVAILABLE")
+    if unavailable:
+        logging.warning("Opening candles unavailable (HTTP 404/410) for %s markets this pass",
+                        unavailable)
     logging.info("QUOTES COMPLETE: %s markets", len(markets))
 
 

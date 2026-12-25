@@ -26,8 +26,11 @@ stop this worker if there is contention.
    Only markets opening **after the v3 start** are included, even on restart;
    existing history is never retrospectively included. After each market has
    been open three minutes the worker records one immutable observation per market and prints
-   `PAPER OBSERVATION`. Every two minutes it logs a cumulative JSON report,
-   including per-UTC-day results. A market result remains pending until the live
+   `PAPER OBSERVATION`. When the totals change, at most once an hour
+   (`PAPER_SUMMARY_SECONDS`, default 3600), it logs a compact `PAPER SUMMARY`
+   line plus one `PAPER <strategy>:` line per gap rule (accuracy, both Wilson
+   bounds, net per contract). `--report` prints the full JSON, including
+   per-UTC-day results. A market result remains pending until the live
    bot records the official settlement.
 5. In the paper service shell, run `python -m research.paper --report` for the
    latest report, or stop only this service to end collection. The experiment
@@ -118,9 +121,10 @@ windows plus at least 10 usable unseen markets. With less data it waits;
 repeatedly examining the same growing holdout creates selection bias.
 
 After the captured test, watch `FEATURES START`, `FEATURES WINDOWS READY`,
-`FEATURES PROGRESS` (every 1,000 markets) and `FEATURES COMPLETE`.
-The longer search logs `WALK-FORWARD START`, each fold/regime, and weight-search
-progress roughly every 15 seconds when a fit takes that long. Empty test folds
+and `FEATURES COMPLETE`. The longer search logs `WALK-FORWARD START` and a
+`WALK-FORWARD PROGRESS` line at 25/50/75/100% of folds. Per-fold, per-regime,
+per-1,000-market and weight-search detail is logged at DEBUG only, so a full
+six-offset run stays well under Railway's 5,000-line log export. Empty test folds
 skip weight searching but still count missing markets in coverage. There is no
 reliable total-runtime countdown; elapsed times show which phase is working.
 After the full check finishes, the sleep log includes the next check's UTC time.

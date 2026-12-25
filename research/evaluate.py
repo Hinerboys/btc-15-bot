@@ -88,7 +88,7 @@ def fit(train, trials, seed, min_trades, contracts):
     last_progress = started
     for candidate, weights in enumerate(weight_sets(trials, seed)):
         if time.monotonic()-last_progress >= 15:
-            logging.info("WEIGHT SEARCH PROGRESS: candidates=%s/%s training=%s elapsed=%.1fs",
+            logging.debug("WEIGHT SEARCH PROGRESS: candidates=%s/%s training=%s elapsed=%.1fs",
                          candidate, trials+3, len(train), time.monotonic()-started)
             last_progress = time.monotonic()
         train_scores = [dot(weights, values) for values in x_train]
@@ -163,6 +163,11 @@ def metrics(records, denominator, contracts=1):
             "quoted_yes_trades": quote_sides["yes"], "quoted_no_trades": quote_sides["no"]}
 
 
+def fold_progress(fold, count):
+    """True on the folds that complete each quarter, so INFO logs stay short."""
+    return any(fold+1 == -(-count*q//4) for q in (1, 2, 3, 4))
+
+
 def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
                  min_trades=40, contracts=1):
     if not rows:
@@ -193,8 +198,8 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
         test = [r for r in test_all if r["eligible"]]
         total_test += len(test_all)
         eligible_test += len(test)
-        logging.info("WALK-FORWARD FOLD: %s/%s training=%s test=%s eligible_test=%s elapsed=%.1fs",
-                     fold+1, fold_count, len(train), len(test_all), len(test), time.monotonic()-started)
+        logging.debug("WALK-FORWARD FOLD: %s/%s training=%s test=%s eligible_test=%s elapsed=%.1fs",
+                      fold+1, fold_count, len(train), len(test_all), len(test), time.monotonic()-started)
         model = fit(train, trials, seed+fold, min_trades, contracts) if test else None
         regime_models = {}
         for regime in sorted({r["regime"] for r in train} if test else set()):
@@ -202,8 +207,12 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
             fitted = fit(subset, trials, seed+fold, min_trades, contracts)
             if fitted:
                 regime_models[regime] = fitted
-            logging.info("WALK-FORWARD REGIME: fold=%s/%s regime=%s training=%s fitted=%s",
-                         fold+1, fold_count, regime, len(subset), fitted is not None)
+            logging.debug("WALK-FORWARD REGIME: fold=%s/%s regime=%s training=%s fitted=%s",
+                          fold+1, fold_count, regime, len(subset), fitted is not None)
+        if fold_progress(fold, fold_count):
+            logging.info("WALK-FORWARD PROGRESS: folds=%s/%s (%d%%) training=%s elapsed=%.1fs",
+                         fold+1, fold_count, (fold+1)*100//fold_count, len(train),
+                         time.monotonic()-started)
         folds.append({"start_ts": left, "end_ts": right, "training_markets": len(train),
                       "test_markets": len(test_all), "eligible_test": len(test),
                       "weighted": model, "regime_models": regime_models})

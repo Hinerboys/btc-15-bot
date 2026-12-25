@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from research.evaluate import fee, fit, metrics, walk_forward
+from research.evaluate import fee, fit, fold_progress, metrics, walk_forward
 from research.features import FEATURES
 from research.report import write_report
 
@@ -97,6 +97,10 @@ class EvaluationTests(unittest.TestCase):
         result = walk_forward(rows, train_days=7, test_days=7, trials=0, min_trades=10)
         self.assertEqual(result["oos_markets"], 5*96)
         self.assertEqual(result["strategies"]["always_yes"]["trades"], 5*96-1)
+
+    def test_fold_progress_logs_each_quarter_once(self):
+        self.assertEqual([f+1 for f in range(377) if fold_progress(f, 377)], [95, 189, 283, 377])
+        self.assertEqual([f+1 for f in range(3) if fold_progress(f, 3)], [1, 2, 3])
 
     def test_no_oos_fails_explicitly(self):
         with self.assertRaises(ValueError):
