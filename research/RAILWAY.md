@@ -296,6 +296,16 @@ additional minutes to tens of minutes for 512-trial analysis on a small Railway
 worker. These are estimates, not measurements against real endpoints.
 If Kalshi serves more history, runtime scales with months and quotes.
 
+**Five-minute quote window.** The collector requests Kalshi quote candles for the
+first 300 seconds after open. Markets collected by older versions only stored 180
+seconds, so each is re-requested once with the wider window: about 35,500 public
+requests for a year of markets, roughly **27-30 hours** at the 2-second pacing plus
+blackouts. Logs show `QUOTES START`, `QUOTES PROGRESS` every 500 markets and
+`QUOTES COMPLETE`. Restarts resume from the Postgres HTTP cache; keep
+`RESEARCH_SKIP_QUOTES=0` and `RESEARCH_REFRESH_DAILY=0` so the analysis runs once
+after collection. Redeploy later for a fresh analysis. Until a market is
+re-collected, its +300s decision counts as having no quote.
+
 Allow roughly **0.2-1 GB local scratch and similar DB headroom** initially;
 actual raw JSON sizes and retained daily feature/result versions determine size.
 There is no automatic retention/deletion policy. A Railway volume is optional
