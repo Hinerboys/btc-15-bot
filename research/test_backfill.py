@@ -5,10 +5,38 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from research.backfill import PublicClient, connect, market_history, coinbase_history, state, timestamp
+from research.backfill import (
+    PublicClient, connect, market_history, coinbase_history, quotes_history, state, timestamp,
+)
 
 
 class BackfillTests(unittest.TestCase):
+    def test_quote_candlestick_dollar_and_legacy_cent_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = connect(Path(tmp) / "history.sqlite")
+            opened = 1_800_000_000
+            db.execute("INSERT INTO markets VALUES (?,?,?,?,?,?,?,?,?)",
+                       ("KXBTC15M-TEST", opened, opened+900, 100, 101, "yes", opened+960,
+                        "/markets", "{}"))
+
+            class Client:
+                def get(self, base, path, params):
+                    return {"candlesticks": [
+                        {"end_period_ts": opened+60,
+                         "yes_bid": {"close_dollars": "0.4800", "close": 48},
+                         "yes_ask": {"close_dollars": "0.5200", "close": 52}},
+                        {"end_period_ts": opened+120,
+                         "yes_bid": {"close": 49}, "yes_ask": {"close": 51}},
+                    ]}
+
+            quotes_history(db, Client(), "unused")
+            rows = db.execute("SELECT end_ts,yes_bid,yes_ask,raw FROM quotes ORDER BY end_ts").fetchall()
+            self.assertEqual([(r["yes_bid"], r["yes_ask"]) for r in rows],
+                             [(0.48, 0.52), (0.49, 0.51)])
+            self.assertEqual(json.loads(rows[0]["raw"])["yes_ask"]["close_dollars"], "0.5200")
+            self.assertEqual(state(db, "quote:KXBTC15M-TEST"), "DONE")
+            db.close()
+
     def test_pagination_resume_keeps_committed_page(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = connect(Path(tmp) / "history.sqlite")

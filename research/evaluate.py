@@ -10,7 +10,9 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from research.features import FEATURES
+from research.features import FEATURES, SPOT_STRIKE_DOLLARS_PER_SCORE
+
+SPOT_THRESHOLD_SCORES = (1, 2, 2.5)
 
 
 def read_rows(file):
@@ -121,13 +123,15 @@ def metrics(records, denominator, contracts=1):
     traded = [(r, d) for r, d in records if d]
     wins = sum((r["result"] == "yes") == (d == 1) for r, d in traded)
     actual = []
+    quote_sides = {"yes": 0, "no": 0}
     day_profit = defaultdict(list)
     for row, d in traded:
         won = (row["result"] == "yes") == (d == 1)
         day_profit[int(row["decision_ts"])//86400].append(int(won)-.5-fee(.5, contracts))
         price = row["yes_ask"] if d == 1 else row["no_ask"]
-        if price is not None:
-            actual.append((int(won)-price-fee(price, contracts), int(won)-price, price))
+        if price is not None and math.isfinite(price) and 0 < price < 1:
+            actual.append((int(won)-price-fee(price, contracts), int(won)-price, price, won))
+            quote_sides["yes" if d == 1 else "no"] += 1
     bootstrap = []
     days = [(sum(values), len(values)) for values in day_profit.values()]
     if len(days) >= 5:
@@ -138,6 +142,7 @@ def metrics(records, denominator, contracts=1):
         bootstrap.sort()
     n = len(traded)
     accuracy = wins/n if n else None
+    quoted_wins = sum(a[3] for a in actual)
     return {"markets": denominator, "trades": n, "coverage": n/denominator if denominator else 0,
             "accuracy": accuracy, "accuracy_wilson95": wilson(wins, n),
             "ev_50_taker": accuracy-.5-fee(.5, contracts) if n else None,
@@ -146,7 +151,15 @@ def metrics(records, denominator, contracts=1):
             "quoted_trades": len(actual), "quoted_trade_share": len(actual)/n if n else 0,
             "quoted_ev_taker": sum(a[0] for a in actual)/len(actual) if actual else None,
             "quoted_ev_maker_conditional": sum(a[1] for a in actual)/len(actual) if actual else None,
-            "quoted_mean_price": sum(a[2] for a in actual)/len(actual) if actual else None}
+            "quoted_wins": quoted_wins,
+            "quoted_accuracy": quoted_wins/len(actual) if actual else None,
+            "quoted_accuracy_wilson95": wilson(quoted_wins, len(actual)),
+            "quoted_gross_ev": sum(a[1] for a in actual)/len(actual) if actual else None,
+            "quoted_mean_fee": sum(fee(a[2], contracts) for a in actual)/len(actual) if actual else None,
+            "quoted_mean_price": sum(a[2] for a in actual)/len(actual) if actual else None,
+            "quoted_min_price": min((a[2] for a in actual), default=None),
+            "quoted_max_price": max((a[2] for a in actual), default=None),
+            "quoted_yes_trades": quote_sides["yes"], "quoted_no_trades": quote_sides["no"]}
 
 
 def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
@@ -162,7 +175,7 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
         raise ValueError(f"Need more than {train_days} days for out-of-sample evaluation")
     names = ["always_yes", "spot_vs_strike", "mastermind", "low_bullish_high_bearish",
              "weighted", "regime_weighted", "trend_chop_rule"]
-    names += [f"spot_threshold_{threshold}" for threshold in (1, 2, 2.5)]
+    names += [f"spot_threshold_{threshold}" for threshold in SPOT_THRESHOLD_SCORES]
     records = {name: [] for name in names}
     fold_records = []
     folds = []
@@ -204,7 +217,7 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
                            "regime_weighted": predict(regime_models.get(row["regime"], model), row),
                            "trend_chop_rule": direction(row["momentum_60"], .25)
                            if row["regime"].startswith("trend") else reversal}
-            for threshold in (1, 2, 2.5):
+            for threshold in SPOT_THRESHOLD_SCORES:
                 predictions[f"spot_threshold_{threshold}"] = direction(row["spot_strike"], threshold)
             for name, d in predictions.items():
                 local[name].append((row, d))
@@ -226,6 +239,9 @@ def walk_forward(rows, train_days=30, test_days=7, trials=512, seed=15,
     return {"configuration": {"train_days": train_days, "test_days": test_days, "trials": trials,
                                "seed": seed, "min_trades": min_trades, "contracts": contracts,
                                "thresholds": [0, .25, .5, .75, 1, 1.5, 2, 3],
+                       "spot_threshold_gap_dollars": {
+                           f"spot_threshold_{score}": score*SPOT_STRIKE_DOLLARS_PER_SCORE
+                           for score in SPOT_THRESHOLD_SCORES},
                                "regime_fallback": "global weights; STAY if unavailable"},
             "total_markets": len(rows), "oos_markets": total_test,
             "eligible_oos_markets": eligible_test, "strategies": summaries,

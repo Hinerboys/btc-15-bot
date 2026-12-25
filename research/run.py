@@ -115,8 +115,12 @@ def run_once(args, store=None, refresh=False, feature_rows=None):
                      offset, headline, span[2], iso(span[0]), iso(span[1]), run_id)
         for name, m in result["strategies"].items():
             logging.info("%s: trades=%s coverage=%.1f%% accuracy=%s EV/contract at 50c=%s "
-                         "quote trades=%s quote EV=%s", name, m["trades"], m["coverage"]*100,
-                         m["accuracy"], m["ev_50_taker"], m["quoted_trades"], m["quoted_ev_taker"])
+                         "quote trades=%s quote accuracy=%s mean price=%s price range=%s..%s "
+                         "gross EV=%s mean fee=%s quote EV=%s",
+                         name, m["trades"], m["coverage"]*100, m["accuracy"], m["ev_50_taker"],
+                         m["quoted_trades"], m["quoted_accuracy"], m["quoted_mean_price"],
+                         m["quoted_min_price"], m["quoted_max_price"], m["quoted_gross_ev"],
+                         m["quoted_mean_fee"], m["quoted_ev_taker"])
         completed.append(run_id)
     return completed
 

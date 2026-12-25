@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 from research.backfill import connect
-from research.features import build_rows, mastermind
+from research.evaluate import direction
+from research.features import SPOT_STRIKE_DOLLARS_PER_SCORE, build_rows, mastermind
 
 
 def fixture(db):
@@ -41,6 +42,23 @@ class FeatureTests(unittest.TestCase):
                 self.assertEqual(before[key], after[key], key)
         self.assertEqual(before["history_count"], 0)
         self.assertLessEqual(before["spot_ts"], before["decision_ts"]-2)
+
+    def test_zero_and_seventy_second_offsets_use_causal_candles_and_consistent_sign(self):
+        self.db.execute("UPDATE candles SET close=9970,open=9970,low=9960,high=9980 WHERE ts=?",
+                        (self.opening-120,))
+        self.db.execute("UPDATE candles SET close=10030,open=10030,low=10020,high=10040 WHERE ts=?",
+                        (self.opening,))
+        at_open = next(r for r in build_rows(self.db, offset=0) if r["ticker"] == "KXBTC15M-A")
+        at70 = next(r for r in build_rows(self.db, offset=70) if r["ticker"] == "KXBTC15M-A")
+        self.assertEqual(at_open["spot_ts"], self.opening-60)
+        self.assertEqual(at70["spot_ts"], self.opening+60)
+        self.assertEqual(at_open["strike"], 10000)
+        self.assertEqual(at70["strike"], 10000)
+        self.assertEqual(at_open["spot_strike"], (9970-10000)/SPOT_STRIKE_DOLLARS_PER_SCORE)
+        self.assertEqual(at70["spot_strike"], (10030-10000)/SPOT_STRIKE_DOLLARS_PER_SCORE)
+        self.assertEqual(direction(at_open["spot_strike"], 1), -1)
+        self.assertEqual(direction(at70["spot_strike"], 1), 1)
+        self.assertEqual(direction(at70["spot_strike"], 2), 0)  # $30 gap, below $50 threshold
 
     def test_quote_and_previous_settlement_only_after_available(self):
         self.db.execute("INSERT INTO quotes VALUES ('KXBTC15M-A',?,.45,.55,'{}')",

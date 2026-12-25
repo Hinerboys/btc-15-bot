@@ -83,15 +83,23 @@ def write_report(result, rows, destination, charts=True, synthetic=False):
              f"Positive hypothetical 50c taker EV: {', '.join(profitable) or 'none'}. "
              f"Positive historical quote-covered taker EV: {', '.join(quote_profitable) or 'none'}. "
              "Positive sample EV alone is not proof of an executable edge.", "",
+             "At offset 0s, the newest causal Coinbase one-minute candle is still the candle "
+             "ending 60 seconds before market open (the builder reserves a 2-second publication "
+             "latency). At +70s, it can use the candle ending 60 seconds after open. This is a "
+             "different information time, not a shifted strike or reversed signal.", "",
+             "Historical spot thresholds use score=(spot-strike)/$25: threshold 1 means a strict "
+             "$25 gap, threshold 2 a strict $50 gap, and threshold 2.5 a strict $62.50 gap. "
+             "Positive score selects YES; negative score selects NO.", "",
              "## Unseen-period results", "",
-             "| Strategy | Trades | Coverage | Accuracy (95% Wilson) | EV at 50c, taker | Quote trades | Quote EV, taker |",
-             "|---|---:|---:|---|---:|---:|---:|"]
+             "| Strategy | Trades | Coverage | Accuracy (95% Wilson) | EV at 50c, taker | Quote trades | Quote accuracy | Mean quote price | Quote EV, taker |",
+             "|---|---:|---:|---|---:|---:|---:|---:|---:|"]
     for name, m in metrics.items():
         ci = m["accuracy_wilson95"]
         interval = f"{percent(ci[0])}-{percent(ci[1])}" if ci else "unavailable"
         lines.append(f"| {name} | {m['trades']} | {percent(m['coverage'])} | "
                      f"{percent(m['accuracy'])} ({interval}) | {cents(m['ev_50_taker'])} | "
-                     f"{m['quoted_trades']} | {cents(m['quoted_ev_taker'])} |")
+                     f"{m['quoted_trades']} | {percent(m['quoted_accuracy'])} | "
+                     f"{cents(m['quoted_mean_price'])} | {cents(m['quoted_ev_taker'])} |")
     lines += ["", "Coverage counts all test markets, including missing-feature markets, not only favorable ones. "
               "A quote EV cell uses only trades with a timestamp-valid bid/ask snapshot; "
               "missing prices never become assumed 50c fills.", "",

@@ -40,6 +40,23 @@ in the research schema. See the paper-worker section of
 [RAILWAY.md](RAILWAY.md) for setup, reporting, and important fill and signal
 limitations.
 
+In historical reports, `spot_threshold_1`, `_2`, and `_2.5` mean strict spot
+gaps greater than $25, $50, and $62.50, respectively: `spot_strike` is
+`(Coinbase spot - current market strike) / 25`. Positive values select YES,
+negative values NO, and equality at a threshold is STAY. The paper
+`gap_15` rule is the separate $15 baseline; `gap_50` maps to `spot_threshold_2`
+and `gap_62_50` maps to `spot_threshold_2.5`.
+
+With the default 2-second publication latency, the offset-0 feature uses the
+last completed Coinbase candle ending 60 seconds before market open; offset 70
+uses the candle ending 60 seconds after open. Both use the same market's strike
+and the same positive-YES / negative-NO sign. Thus the offset comparison changes
+the information available, rather than shifting the market or flipping sides.
+
+Quote EV is conditional on quote-covered trades. Reports expose quoted win
+rate, mean price, gross EV, fee, and min/max price to make that calculation
+auditable; do not infer quote profitability from the EV cell alone.
+
 `research/data/` is gitignored: SQLite history, URL-keyed raw public response
 cache, feature CSV, and evaluation JSON. Rerunning resumes completed pages and
 Coinbase chunks; failed network calls are not cached. Use `--refresh-markets`

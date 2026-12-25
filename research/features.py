@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from research.backfill import connect
 
 WINDOWS = (5, 10, 15, 30, 60, 240, 1440)
+SPOT_STRIKE_DOLLARS_PER_SCORE = 25
 FEATURES = (["bias", "spot_strike"] + [f"momentum_{w}" for w in WINDOWS]
             + [f"range_position_{w}" for w in (30, 60, 240, 1440)]
             + ["volatility_60", "trend_efficiency", "previous_result", "share_10",
@@ -166,7 +167,8 @@ def build_rows(db, offset=0, latency=2):
         path = path_total[last_index+1]-path_total[last_index-59]
         efficiency = abs(changes[60]) / path if path else 0
         results = [p[2] for p in reversed(available) if p[1] != m["ticker"]][:100]
-        row.update(eligible=1, spot=spot, bias=1, spot_strike=clamp((spot-m["strike"])/25),
+        row.update(eligible=1, spot=spot, bias=1,
+                   spot_strike=clamp((spot-m["strike"])/SPOT_STRIKE_DOLLARS_PER_SCORE),
                    volatility_60=clamp(range_pct/.3), trend_efficiency=efficiency,
                    previous_result=(1 if results[0] == "yes" else -1) if results else 0,
                    reversal=clamp(reversal_points(results)), history_count=len(results),

@@ -1,9 +1,12 @@
 import random
+import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
 
 from research.evaluate import fee, fit, metrics, walk_forward
 from research.features import FEATURES
+from research.report import write_report
 
 
 def rows_fixture(days=12):
@@ -34,6 +37,37 @@ class EvaluationTests(unittest.TestCase):
         row.update(result="no", yes_ask=.3, no_ask=.8)
         result = metrics([(row, -1)], 1)
         self.assertAlmostEqual(result["quoted_ev_taker"], 1-.8-fee(.8))
+        self.assertEqual(result["quoted_accuracy"], 1)
+        self.assertEqual(result["quoted_yes_trades"], 0)
+        self.assertEqual(result["quoted_no_trades"], 1)
+        self.assertAlmostEqual(result["quoted_gross_ev"], .2)
+        self.assertAlmostEqual(result["quoted_mean_fee"], fee(.8))
+        self.assertAlmostEqual(result["quoted_ev_taker"],
+                               result["quoted_accuracy"] - result["quoted_mean_price"]
+                               - result["quoted_mean_fee"])
+
+    def test_quote_ev_ignores_prices_outside_binary_contract_range(self):
+        row = rows_fixture(1)[0]
+        row.update(result="yes", yes_ask=1.2, no_ask=0)
+        result = metrics([(row, 1)], 1)
+        self.assertEqual(result["quoted_trades"], 0)
+        self.assertIsNone(result["quoted_ev_taker"])
+
+    def test_spot_thresholds_map_to_dollar_gaps(self):
+        result = walk_forward(rows_fixture(8), train_days=7, test_days=1, trials=0, min_trades=10)
+        self.assertEqual(result["configuration"]["spot_threshold_gap_dollars"],
+                         {"spot_threshold_1": 25, "spot_threshold_2": 50,
+                          "spot_threshold_2.5": 62.5})
+
+    def test_report_shows_quote_ev_diagnostics(self):
+        rows = rows_fixture(8)
+        result = walk_forward(rows, train_days=7, test_days=1, trials=0, min_trades=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_report(result, rows, Path(tmp), charts=False)
+            report = (Path(tmp)/"REPORT.md").read_text()
+        self.assertIn("Quote accuracy | Mean quote price | Quote EV, taker", report)
+        self.assertIn("ending 60 seconds before market open", report)
+        self.assertIn("strict $62.50 gap", report)
 
     def test_future_label_changes_cannot_change_first_fold_model(self):
         rows = rows_fixture()
