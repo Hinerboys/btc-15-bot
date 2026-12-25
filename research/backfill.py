@@ -238,7 +238,7 @@ def quotes_history(db, client, base, retry_missing=False):
         except HTTPError as exc:
             if exc.code not in (404, 410):
                 raise
-            logging.debug("Opening candles unavailable for %s: HTTP %s", m["ticker"], exc.code)
+            logging.warning("Opening candles unavailable for %s: HTTP %s", m["ticker"], exc.code)
             unavailable += 1
             with db:
                 set_state(db, key, "UNAVAILABLE")
