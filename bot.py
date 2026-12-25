@@ -9,8 +9,10 @@ logged with the reason. The open-time order-book snapshots are taken by capture.
 import hashlib
 import json
 import logging
+import threading
 import time
-from datetime import timedelta
+from concurrent.futures import Future
+from datetime import datetime, timedelta, timezone
 
 import capture
 import capture_config as cfg
@@ -24,6 +26,8 @@ DECIDE_AFTER_OPEN = timedelta(minutes=1)  # predict this long after a market ope
 POLL_SECONDS = 20
 MODEL_LABEL = "mastermind-v1"
 BOOK_TIMEOUT_S = 5.0
+SETTLEMENT_RETRY_S = 60
+SETTLEMENT_OPEN_DELAY_S = 20
 
 
 def model_params():
@@ -160,16 +164,68 @@ def decide(conn, pending, results, clock):
     return made, skipped
 
 
-def cycle(conn, now=None):
+class SettlementRefresh:
+    """Keep settled-list reads out of idle cycles and the startup/open capture burst."""
+
+    def __init__(self, defer_first=True):
+        self.first = defer_first
+        self.next_attempt = None
+        self.future = None
+
+    def due(self, now, latest, pending):
+        seconds = cfg.MARKET_MINUTES * 60
+        boundary = datetime.fromtimestamp(int(now.timestamp()) // seconds * seconds, timezone.utc)
+        first, self.first = self.first, False
+        if latest is not None and latest >= boundary:
+            return False
+        # Never put a settled-list request in front of a pending decision.
+        if pending:
+            return False
+        if first or now < boundary + timedelta(seconds=SETTLEMENT_OPEN_DELAY_S):
+            return False
+        return self.next_attempt is None or now >= self.next_attempt
+
+    def attempted(self, now):
+        self.next_attempt = now + timedelta(seconds=SETTLEMENT_RETRY_S)
+
+    def collect(self):
+        if self.future is None or not self.future.done():
+            return None
+        future, self.future = self.future, None
+        return future.result()
+
+    def start(self, since, now):
+        self.attempted(now)
+        self.future = _submit_settled(since)
+
+
+def _submit_settled(since):
+    """Fetch without holding the prediction/housekeeping thread or sharing its database connection."""
+    future = Future()
+
+    def fetch():
+        try:
+            future.set_result(feeds.settled_markets(since=since))
+        except Exception as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=fetch, name="settled-markets", daemon=True).start()
+    return future
+
+
+_SETTLEMENT = SettlementRefresh()
+
+
+def cycle(conn, now=None, settlement=None):
     """One pass of the bot, then the trader's housekeeping, which runs even when the pass fails: orders already on
     Kalshi must still be cancelled and reconciled whatever TRADE_SIGNAL says and however the predictions are doing."""
     try:
-        predict_and_grade(conn, now)
+        predict_and_grade(conn, now, settlement)
     finally:
         live_hook.manage()
 
 
-def predict_and_grade(conn, now=None):
+def predict_and_grade(conn, now=None, settlement=None):
     if now is None:
         feeds.CLOCK.sync_if_due()
         clock = feeds.CLOCK.now
@@ -178,17 +234,25 @@ def predict_and_grade(conn, now=None):
         def clock():
             return now
     markets = [feeds.normalize(m) for m in feeds.kalshi_markets("open")]
-    try:
-        since = store.latest_settled_close(conn)
-        markets += [feeds.normalize(m) for m in feeds.settled_markets(since=since)]
-    except Exception as exc:  # grading can wait for the next cycle; a prediction cannot
-        LOG.warning("settled markets unavailable, grading postponed | %s: %s", type(exc).__name__, exc)
-    store.upsert_markets(conn, markets, now)
-    graded = store.grade(conn)
-    results = store.recent_results(conn)
     due_markets = [m for m in markets if m["status"] in ("active", "open") and due(m, now)]
     done = store.predicted_tickers(conn, [m["ticker"] for m in due_markets])
     pending = [m for m in due_markets if m["ticker"] not in done]
+    settlement = settlement or _SETTLEMENT
+    try:
+        settled = settlement.collect()
+        if settled is not None:
+            markets += [feeds.normalize(m) for m in settled]
+    except Exception as exc:  # grading can wait for the next cycle; a prediction cannot
+        LOG.warning("settled markets unavailable, grading postponed | %s: %s", type(exc).__name__, exc)
+    store.upsert_markets(conn, markets, now)
+    try:
+        since = store.latest_settled_close(conn)
+        if settlement.future is None and settlement.due(now, since, pending):
+            settlement.start(since, now)
+    except Exception as exc:
+        LOG.warning("settled markets unavailable, grading postponed | %s: %s", type(exc).__name__, exc)
+    graded = store.grade(conn)
+    results = store.recent_results(conn)
     made, skipped = decide(conn, pending, results, clock) if pending else (0, 0)
     wins, graded_total, stays = store.record(conn)
     conn.commit()  # leave no transaction open while sleeping: an idle one would hold locks and block schema changes
@@ -232,11 +296,12 @@ def main():
         except Exception:
             LOG.exception("snapshot capture could not start; predictions continue without it")
     live_hook.startup()
+    settlement = SettlementRefresh()
     while True:
         try:
             if conn is None:
                 conn = store.connect()
-            cycle(conn)
+            cycle(conn, settlement=settlement)
         except Exception as exc:  # keep running through network or API hiccups
             LOG.warning("cycle failed | %s: %s", type(exc).__name__, exc)
             conn = _recover(conn)

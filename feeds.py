@@ -173,11 +173,16 @@ def kalshi_get(path, params=None, timeout=15):
         except ValueError:
             problems.append("%s invalid JSON" % host)
             HOSTS.fail(base)
+            LOG.warning("kalshi host failed | %s | invalid JSON | %s", host, path)
             continue
         if not isinstance(payload, dict):
             raise FeedError("kalshi_format", "%s did not return a JSON object" % path)
         HOSTS.success(base)
+        if problems:
+            LOG.info("kalshi host recovered | via=%s | path=%s", host, path)
         return payload
+    if path == "/markets" or path.startswith("/markets/"):
+        LOG.warning("kalshi market read failed | path=%s | all hosts failed", path)
     raise FeedError("kalshi_unavailable", "; ".join(problems) or "all read hosts are rate-limited")
 
 

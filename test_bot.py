@@ -1,6 +1,8 @@
 import logging
 import re
 import sys
+import threading
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -19,6 +21,7 @@ import trader as tr
 from pgtest import conn, db_url  # noqa: F401
 
 T0 = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+REAL_SUBMIT_SETTLED = bot._submit_settled
 
 
 class Housekeeping:
@@ -40,6 +43,17 @@ def trading(monkeypatch):
     fake = Housekeeping()
     monkeypatch.setattr(tr, "manage", fake.manage)
     monkeypatch.setattr(tr, "_default", None)  # whatever a test builds there is dropped afterwards
+    monkeypatch.setattr(bot, "_SETTLEMENT", bot.SettlementRefresh(defer_first=False))
+
+    def submit(since):
+        future = Future()
+        try:
+            future.set_result(feeds.settled_markets(since=since))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+    monkeypatch.setattr(bot, "_submit_settled", submit)
     return fake
 
 
@@ -135,7 +149,7 @@ def run_main(monkeypatch, connect, cycle, naps=3, capture_start=None, startup=la
     monkeypatch.setattr(store, "init", lambda conn: None)
     monkeypatch.setattr(store, "register_model_version", lambda *args: None)
     monkeypatch.setattr(feeds.CLOCK, "sync", lambda *args, **kw: False)
-    monkeypatch.setattr(bot, "cycle", cycle)
+    monkeypatch.setattr(bot, "cycle", lambda conn, settlement=None: cycle(conn))
     monkeypatch.setattr(live_hook, "startup", startup)
     monkeypatch.setattr(bot.cfg, "CAPTURE_ENABLED", capture_start is not None)
     if capture_start is not None:
@@ -314,6 +328,7 @@ def count(connection, table):
 def test_cycle_stores_the_decision_with_what_is_needed_to_measure_edge(ready, net, trader, caplog):
     caplog.set_level(logging.DEBUG)
     net.settled = [settled_previous()]
+    store.upsert_markets(ready, [feeds.normalize(settled_previous())], NOW)
     run_cycle(ready, net)
 
     changes = (85, 90, 95, 110, 140)  # spot 50080 against the closes 5/10/15/30/60 minutes back
@@ -468,16 +483,98 @@ def test_results_grade_earlier_predictions_and_bound_the_next_settled_fetch(read
     store.save_prediction(ready, PREVIOUS, "UP", "made by an earlier run", T0 - timedelta(minutes=13))
     net.settled = [settled_previous()]
     run_cycle(ready, net)
+    assert not net.settled_args
+    run_cycle(ready, net, 20)
+    run_cycle(ready, net, 40)
     assert fetch(ready, "SELECT correct FROM predictions WHERE ticker = %s", PREVIOUS)[0]["correct"] is True
     assert "newly graded 1" in caplog.text
-    run_cycle(ready, net, 20)
-    # only results newer than the newest stored one need fetching; None (nothing stored yet) means the newest page
-    assert net.settled_args == [None, T0]
+    run_cycle(ready, net, 60)
+    assert net.settled_args == [None]
+
+
+def test_settlement_schedule_defers_idle_startup_and_avoids_redundant_reads(ready, net, trader):
+    scheduler = bot.SettlementRefresh()
+    store.upsert_markets(ready, [feeds.normalize(raw_market())], NOW)
+    store.save_prediction(ready, TICKER, "UP", "already predicted", NOW)
+    net.settled = [settled_previous()]
+    bot.cycle(ready, NOW, scheduler)
+    assert net.settled_args == []
+    bot.cycle(ready, NOW + timedelta(seconds=20), scheduler)
+    assert net.settled_args == [None]
+    bot.cycle(ready, NOW + timedelta(seconds=40), scheduler)
+    assert net.settled_args == [None]
+    assert fetch(ready, "SELECT result FROM markets WHERE ticker = %s", PREVIOUS)[0]["result"] == "yes"
+
+
+def test_settlement_retry_is_throttled_and_starts_after_capture_open_burst(ready, net, trader):
+    scheduler = bot.SettlementRefresh(defer_first=False)
+    net.open_markets = []
+    net.fail["settled_markets"] = feeds.FeedError("kalshi_unavailable", "both hosts")
+    for seconds in (0, 19, 20, 40, 79, 80):
+        bot.cycle(ready, T0 + timedelta(seconds=seconds), scheduler)
+    assert net.settled_args == [None, None]
+
+
+def test_pending_prediction_does_not_wait_for_stale_settlement_on_startup(ready, net, trader):
+    scheduler = bot.SettlementRefresh()
+    net.settled = [settled_previous()]
+    bot.cycle(ready, NOW, scheduler)
+    assert not net.settled_args
+    assert count(ready, "predictions") == 1
+    bot.cycle(ready, NOW + timedelta(seconds=20), scheduler)
+    assert net.settled_args == [None]
+    bot.cycle(ready, NOW + timedelta(seconds=40), scheduler)
+    assert fetch(ready, "SELECT result FROM markets WHERE ticker = %s", PREVIOUS)[0]["result"] == "yes"
+
+
+def test_fresh_results_do_not_delay_the_decision(ready, net, trader):
+    scheduler = bot.SettlementRefresh()
+    store.upsert_markets(ready, [feeds.normalize(settled_previous())], T0)
+    bot.cycle(ready, NOW, scheduler)
+    assert not net.settled_args and count(ready, "predictions") == 1
+
+
+def test_slow_settlement_read_never_blocks_prediction_or_starts_a_second_read(ready, net, trader, monkeypatch):
+    scheduler = bot.SettlementRefresh(defer_first=False)
+    pending_fetch = Future()
+    calls = []
+
+    def submit(since):
+        calls.append(since)
+        return pending_fetch
+
+    monkeypatch.setattr(bot, "_submit_settled", submit)
+    bot.cycle(ready, T0 + timedelta(seconds=40), scheduler)
+    bot.cycle(ready, NOW, scheduler)
+    assert calls == [None] and count(ready, "predictions") == 1
+    pending_fetch.set_result([settled_previous()])
+    bot.cycle(ready, NOW + timedelta(seconds=20), scheduler)
+    assert calls == [None]
+    assert fetch(ready, "SELECT result FROM markets WHERE ticker = %s", PREVIOUS)[0]["result"] == "yes"
+
+
+def test_settled_fetch_runs_on_a_separate_thread(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def fetch(since):
+        started.set()
+        assert release.wait(5)
+        return [since]
+
+    monkeypatch.setattr(feeds, "settled_markets", fetch)
+    future = REAL_SUBMIT_SETTLED(T0)
+    try:
+        assert started.wait(5) and not future.done()
+    finally:
+        release.set()
+    assert future.result(timeout=5) == [T0]
 
 
 def test_a_settled_list_outage_postpones_grading_but_not_predictions(ready, net, trader, caplog):
     net.fail["settled_markets"] = feeds.FeedError("kalshi_unavailable", "both hosts failed")
     run_cycle(ready, net)
+    run_cycle(ready, net, 20)
+    run_cycle(ready, net, 40)
     assert count(ready, "predictions") == 1 and "grading postponed" in caplog.text
 
 

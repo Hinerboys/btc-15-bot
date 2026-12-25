@@ -143,6 +143,24 @@ def test_kalshi_falls_back_to_the_legacy_host_and_remembers_for_a_minute(monkeyp
     assert s.urls == [hosts.PRIMARY + "/markets"]
 
 
+@pytest.mark.parametrize("failure", [FakeResponse(429), FakeResponse(503),
+                                     FakeResponse(200, bad_json=True), requests.Timeout("slow")])
+def test_kalshi_logs_recovery_once_after_failure(monkeypatch, hosts, caplog, failure):
+    caplog.set_level(logging.INFO)
+    install(monkeypatch, lambda url, params: failure if "primary" in url else FakeResponse(200, {"ok": True}))
+    assert feeds.kalshi_get("/markets") == {"ok": True}
+    recovered = [r for r in caplog.records if "kalshi host recovered" in r.getMessage()]
+    assert len(recovered) == 1
+    assert recovered[0].getMessage() == "kalshi host recovered | via=legacy.test | path=/markets"
+
+
+def test_all_market_hosts_failed_is_explicit(monkeypatch, hosts, caplog):
+    install(monkeypatch, lambda url, params: FakeResponse(429))
+    with pytest.raises(feeds.FeedError):
+        feeds.kalshi_get("/markets")
+    assert "kalshi market read failed | path=/markets | all hosts failed" in caplog.text
+
+
 def test_kalshi_404_is_final(monkeypatch, hosts):
     s = install(monkeypatch, lambda url, params: FakeResponse(404))
     with pytest.raises(feeds.NotFound):
