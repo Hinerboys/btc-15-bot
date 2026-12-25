@@ -133,22 +133,31 @@ def _on_decision(decision, ticker, environ):
     if not isinstance(decision, dict):
         _skip("bad_decision", ticker, signal)
         return None
+    context = dict(spot=decision.get("spot"), strike=decision.get("strike"))
     seconds = _decimal(decision.get("seconds_since_open"))
     if seconds is None or seconds < 0 or seconds > max_seconds:
-        _skip("late_decision", ticker, signal, seconds_since_open=decision.get("seconds_since_open"), max=max_seconds)
+        _skip("late_decision", ticker, signal, seconds_since_open=decision.get("seconds_since_open"), max=max_seconds,
+              direction=choose(signal, decision, min_distance)[0],
+              strike_distance=decision.get("strike_distance"), **context)
         return None
     direction, reason = choose(signal, decision, min_distance)
     if direction == "STAY":
         detail = {"strike_distance": decision.get("strike_distance"), "min": min_distance} \
             if signal == "spot_vs_strike" else {}
-        _skip(reason, ticker, signal, **detail)
+        if "strike_distance" not in detail:
+            detail["strike_distance"] = decision.get("strike_distance")
+        _skip(reason, ticker, signal, **detail, direction=direction, **context)
         return None
     trader = _load_trader()
     if trader is None:
+        _skip("trader_unavailable", ticker, signal, direction=direction,
+              strike_distance=decision.get("strike_distance"), **context)
         return None
     result = trader.enter_decision(dict(decision, decision=direction))  # a copy: the caller's dict is never changed
-    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | scorer=%s | strike_distance=%s | result=%s%s",
+    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | scorer=%s | spot=%s | strike=%s | "
+             "strike_distance=%s | result=%s%s",
              _clean(ticker), signal, _clean(direction), _clean(decision.get("decision")),
+             _clean(decision.get("spot")), _clean(decision.get("strike")),
              _clean(decision.get("strike_distance")), getattr(result, "status", None),
              "" if not getattr(result, "reason", "") else " (%s)" % _clean(result.reason))
     return result

@@ -229,7 +229,8 @@ def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     fake.result = tr.EntryResult("skipped", "quote_stale", TICKER)
     live_hook.on_decision(hook(decision="STAY", strike_distance=D("-80")))
-    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | scorer=STAY | strike_distance=-80 "
+    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | scorer=STAY | "
+            "spot=87012.34 | strike=87000.50 | strike_distance=-80 "
             "| result=skipped (quote_stale)" % TICKER) in [r.getMessage() for r in caplog.records]
 
 

@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -100,18 +101,41 @@ class HostRotation:
         self.cooloff = cooloff
         self._clock = clock
         self._bad_until = {}
+        self._rate_until = {}
+        self._rate_delay = {}
         self._lock = threading.Lock()
 
     def order(self):
         now = self._clock()
         with self._lock:
-            good = [b for b in self.bases if self._bad_until.get(b, 0) <= now]
-            bad = [b for b in self.bases if b not in good]
+            available = [b for b in self.bases if self._rate_until.get(b, 0) <= now]
+            good = [b for b in available if self._bad_until.get(b, 0) <= now]
+            bad = [b for b in available if b not in good]
         return good + bad
 
     def fail(self, base):
         with self._lock:
             self._bad_until[base] = self._clock() + self.cooloff
+
+    def rate_limit(self, base, retry_after=None):
+        """Do not probe a throttled host, even when the fallback fails. Never sleep in a read caller."""
+        delay = None
+        if retry_after:
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    delay = (parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        with self._lock:
+            backoff = min(900, max(self.cooloff, 1) * 2 ** min(self._rate_delay.get(base, 0), 4))
+            self._rate_delay[base] = self._rate_delay.get(base, 0) + 1
+            self._rate_until[base] = self._clock() + max(backoff, delay or 0)
+
+    def success(self, base):
+        with self._lock:
+            self._rate_delay.pop(base, None)
 
 
 HOSTS = HostRotation(cfg.KALSHI_READ_BASES, cfg.HOST_COOLOFF_S)
@@ -135,7 +159,10 @@ def kalshi_get(path, params=None, timeout=15):
             raise NotFound("kalshi_not_found", path)
         if r.status_code != 200:
             problems.append("%s HTTP %d" % (host, r.status_code))
-            HOSTS.fail(base)
+            if r.status_code == 429:
+                HOSTS.rate_limit(base, getattr(r, "headers", {}).get("Retry-After"))
+            else:
+                HOSTS.fail(base)
             LOG.warning("kalshi host failed | %s | HTTP %d | %s", host, r.status_code, path)
             continue
         try:
@@ -146,8 +173,9 @@ def kalshi_get(path, params=None, timeout=15):
             continue
         if not isinstance(payload, dict):
             raise FeedError("kalshi_format", "%s did not return a JSON object" % path)
+        HOSTS.success(base)
         return payload
-    raise FeedError("kalshi_unavailable", "; ".join(problems))
+    raise FeedError("kalshi_unavailable", "; ".join(problems) or "all read hosts are rate-limited")
 
 
 # --- Clock ------------------------------------------------------------------------------------------------------

@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 import requests
+from email.utils import format_datetime
 
 import capture_config as cfg
 import feeds
@@ -162,6 +163,48 @@ def test_kalshi_non_object_json_is_a_format_error(monkeypatch, hosts):
     with pytest.raises(feeds.FeedError) as err:
         feeds.kalshi_get("/markets")
     assert err.value.code == "kalshi_format"
+
+
+@pytest.mark.parametrize("header", ["180", "bad", None])
+def test_rate_limited_host_is_not_retried_when_fallback_also_fails(monkeypatch, hosts, header):
+    response = FakeResponse(429)
+    response.headers = {} if header is None else {"Retry-After": header}
+    s = install(monkeypatch, lambda url, params: response if "primary" in url else FakeResponse(503))
+    with pytest.raises(feeds.FeedError):
+        feeds.kalshi_get("/markets")
+    s.calls.clear()
+    with pytest.raises(feeds.FeedError):
+        feeds.kalshi_get("/markets/T/orderbook")
+    assert s.urls == [hosts.LEGACY + "/markets/T/orderbook"]
+    hosts.now += 61
+    assert (hosts.PRIMARY in feeds.HOSTS.order()) == (header != "180")
+
+
+def test_retry_after_http_date_and_repeated_throttles(monkeypatch, hosts):
+    header = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=180), usegmt=True)
+    feeds.HOSTS.rate_limit(hosts.PRIMARY, header)
+    hosts.now += 61
+    assert hosts.PRIMARY not in feeds.HOSTS.order()
+    hosts.now += 120
+    assert hosts.PRIMARY in feeds.HOSTS.order()
+    feeds.HOSTS.rate_limit(hosts.PRIMARY)
+    hosts.now += 61
+    assert hosts.PRIMARY not in feeds.HOSTS.order()  # second throttle waits 120s, not 60s
+    hosts.now += 60
+    feeds.HOSTS.success(hosts.PRIMARY)
+    feeds.HOSTS.rate_limit(hosts.PRIMARY)
+    hosts.now += 61
+    assert hosts.PRIMARY in feeds.HOSTS.order()
+
+
+def test_all_rate_limited_hosts_fail_explicitly_without_network_or_sleep(monkeypatch, hosts):
+    feeds.HOSTS.rate_limit(hosts.PRIMARY)
+    feeds.HOSTS.rate_limit(hosts.LEGACY)
+    s = install(monkeypatch, lambda *a: pytest.fail("no request during Retry-After"))
+    monkeypatch.setattr(feeds.time, "sleep", lambda *a: pytest.fail("do not delay capture"))
+    with pytest.raises(feeds.FeedError, match="all read hosts are rate-limited"):
+        feeds.kalshi_get("/markets/T/orderbook")
+    assert not s.calls
 
 
 def test_kalshi_market_requires_a_market_object(monkeypatch, hosts):

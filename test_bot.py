@@ -346,6 +346,11 @@ def test_cycle_stores_the_decision_with_what_is_needed_to_measure_edge(ready, ne
     assert (handed["ticker"], handed["decision"], handed["yes_ask"], handed["strike_distance"]) == (
         TICKER, pred["decision"], Decimal("0.50"), Decimal("80"))
     assert "predictions made 1 | skipped 0 | newly graded 0" in caplog.text
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("prediction |")]
+    assert "ticker=%s | decision=%s" % (TICKER, pred["decision"]) in line
+    assert "score_total=%s" % handed["score_total"] in line
+    assert "reason=%s" % pred["reason"].replace("|", "/") in line
+    assert "seconds_since_open=%s" % handed["seconds_since_open"] in line
     assert count(ready, "skip_log") == 0
 
 
@@ -355,6 +360,7 @@ def test_a_market_is_predicted_once(ready, net, trader, caplog):
     caplog.clear()
     run_cycle(ready, net, 20)
     assert "predictions made 0 | skipped 0" in caplog.text
+    assert not [r for r in caplog.records if r.getMessage().startswith("prediction |")]
     assert len(trader) == 1 and count(ready, "predictions") == 1 and count(ready, "snapshots") == 1
 
 

@@ -6,6 +6,7 @@ Paper only unless trading is explicitly turned on (see "Trading" below): with no
 Run tests: `pip install -r requirements.txt pytest pgserver && python -m pytest -q -rs`. Several test modules run real SQL on PostgreSQL: they use `TEST_DATABASE_URL` (any server you can create schemas on; one schema per test, dropped afterwards) or, when that is unset, a private server from the `pgserver` package. With neither, those tests are skipped, not faked, so read the `-rs` lines: a green run with skips has not tested the database. `test_trader.py` runs on sqlite unless `TEST_DATABASE_URL` is set (one test in it is skipped then), so run the whole suite on PostgreSQL before relying on it (the production database is PostgreSQL). To get a URL from `pgserver`: `python -c "import pgserver; print(pgserver.get_server(r'<an empty folder outside the repo>', cleanup_mode=None).get_uri())"`, then set `TEST_DATABASE_URL` to what it prints and run the tests again. No test uses the network or a Kalshi key.
 
 ## Run
+- Python is pinned to 3.12 in `.python-version` (also read by Railway Railpack).
 - `pip install -r requirements.txt`, set `DATABASE_URL` (Railway Postgres), then `python bot.py`.
 - Railway: new project, new Postgres, `Procfile` runs `bot.py` as a worker. The predictor needs no Kalshi keys (public read-only data); placing orders and `check_kalshi.py`'s login and balance checks do (see "Trading").
 - Each Kalshi `KXBTC15M` market gets one prediction ~1 minute after it opens (UP / DOWN / STAY), graded against Kalshi's official result. STAY is not graded.
@@ -21,7 +22,29 @@ Besides predicting, the bot records what the market looked like around each open
 - **New columns on `predictions`**: `model_version`, `seconds_since_open`, `spot`, `spot_time`, `spot_age_s`, `strike`, `strike_distance`, `yes_bid`, `yes_ask`, `yes_bid_size`, `yes_ask_size`, `spread`, `book_at`, `volume`, `open_interest`, `score_total`, and the inputs of the score: `d300`, `d600`, `d900`, `d1800`, `d3600` (price changes over 5, 10, 15, 30 and 60 minutes, in dollars) and `range_pct` (60-minute range, percent). Rows written before the upgrade keep NULL in every new column.
 - The upgrade is additive and idempotent (`store.migrate`): it adds only what is missing, drops and rewrites nothing, and an older bot can run beside it while a deploy rolls over.
 - Optional variables: `CAPTURE_ENABLED` (default on; `0`, `false`, `no` or `off` turns the capture thread off, predictions carry on) and `KALSHI_READ_BASES` (comma separated read hosts, tried in order; default `https://external-api-read.kalshi.com/trade-api/v2` then the legacy `https://api.elections.kalshi.com/trade-api/v2`).
+- Every saved prediction has an INFO `prediction` line with ticker, UP/DOWN/STAY, total score, compact reason and seconds since open. Trade hook outcomes include direction, spot, strike and distance.
+- The cycle lists open and settled markets once each every 20 s. Capture normally resolves by ticker (listing only as a fallback); trader housekeeping reads individual tickers. Public read hosts still rotate on failures; a 429 excludes that host for at least the existing cooloff, doubling on repeated throttles up to 15 minutes, or longer if `Retry-After` requests it. Reads never sleep for backoff, and no market-list or book cache is added: decision and open-snapshot polling schedules are unchanged. If every host is throttled, reads fail explicitly until one recovers.
 - Quality check: each market's window should hold about 138 rows with few or no `error` values, and `strike_known` should turn true early in the window (when it does is exactly what this data shows): `SELECT ticker, count(*) AS rows, count(*) FILTER (WHERE error IS NOT NULL) AS errors, min(seconds_from_open), max(seconds_from_open), min(seconds_from_open) FILTER (WHERE strike_known) AS strike_after_s FROM snapshots WHERE kind = 'open' GROUP BY ticker ORDER BY ticker DESC LIMIT 10;`
+
+## Results report
+
+Run `python report.py` with `DATABASE_URL` set, or `python report.py --database-url sqlite:///path/to/results.db`.
+It opens the existing database read-only, uses a consistent snapshot, makes no exchange calls, imports no trader code,
+and does not create tables or grade predictions. Missing optional tables are named in the output.
+
+Daily (America/Los_Angeles) and overall output includes predictions by decision, graded UP/DOWN accuracy
+(STAY and ungraded calls excluded), orders by mode/status, filled order count, dollar cost/fees/net P&L and
+filled live win rate (positive net P&L divided by filled live orders with known P&L). Pending P&L and unknown
+cost/fee/P&L counts are explicit; known totals are not estimates of pending fills. Orders and their eventual P&L
+are attributed to entry day (`created_at`), predictions to decision day. Mode/direction breakdowns show profit
+for UP and DOWN separately; the historical `TRADE_SIGNAL` selector is not stored, so these cannot compare
+`scorer` with `spot_vs_strike`.
+
+Existing `skip_log` counts are prediction/capture skips, not trade skips. Repeated counts are attributed to the
+first occurrence day because that table stores only first/last timestamps and an accumulated count. Trade skip
+reasons are only in logs. A minimal future additive persistence option is a separate `trade_decisions` table with
+ticker, decision timestamp, signal selector, direction, status and reason, written by the hook. It is deliberately
+not implemented here: no new database writes or trading-schema semantics are introduced.
 
 ## Trading (real money: off unless you turn it on)
 
