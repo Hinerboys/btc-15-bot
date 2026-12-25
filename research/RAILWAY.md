@@ -1,5 +1,62 @@
 # Run research on Railway without leaving a laptop on
 
+## Prospective overnight paper comparison
+
+This is a **separate, research-only worker**. It reads the live bot's existing
+`public.markets` and `public.snapshots` and writes only
+`research.paper_experiments` and `research.paper_observations`. It submits no
+orders, makes no market API requests, and does not change the live bot's
+settings or tables. It needs the live bot's snapshot capture to stay enabled.
+Database reads still share resources with the live service; use one replica and
+stop this worker if there is contention.
+
+1. Create a new empty Railway service, **BTC Paper Comparison**. Before connecting
+   the GitHub source, set its custom start command to `python -m research.paper`.
+   If Railway cannot stage this command first, do not connect/deploy the service
+   until it can: the repository's default Procfile starts the live bot.
+2. Set `DATABASE_URL` to a reference to the same Postgres as the live bot. Do
+   not give this service trading variables or Kalshi credentials.
+3. Connect the repository on branch **research-paper-overnight**, not main,
+   keep one replica, and deploy the paper service only. Set a restart-on-failure
+   policy so a transient database failure is visible and the worker can restart.
+   Do not redeploy or reconfigure the live bot or existing research services.
+4. The `PAPER START` log shows the persisted UTC experiment start. Only markets
+   opening **after that start** are included, even on restart; existing history is
+   never retrospectively included. After each market has been open three minutes
+   the worker records one immutable observation per market and prints
+   `PAPER OBSERVATION`. Every two minutes it logs a cumulative JSON report,
+   including per-UTC-day results. A market result remains pending until the live
+   bot records the official settlement.
+5. In the paper service shell, run `python -m research.paper --report` for the
+   latest report, or stop only this service to end collection. The experiment
+   and observations remain in Postgres. Restarting resumes the same experiment,
+   including any newly recorded markets since the first start; it does not
+   create a fresh holdout.
+
+The frozen rules compare absolute spot/strike gaps strictly greater than $15
+(baseline), $50 and $62.50. Positive gaps select YES, negative gaps NO. They
+use a captured Coinbase spot and strike from seconds 55–60 and a book snapshot
+from seconds 70–75 after open. **This spot is an approximation, not the completed
+one-minute candle used in the historical research**, so results are not an
+exact replication. Missing or stale observations are recorded as skips; the
+worker waits three minutes for snapshot writes, and does not later rewrite a
+missing observation. Markets never recorded in `public.markets` are absent
+from the denominator.
+
+For each signal, the simulated entry is the displayed YES ask or 1 minus the
+YES bid for NO, only when at least one contract is displayed. The worker reads
+the snapshot after the fact and cannot know whether an order would have filled
+at that price; no actual or guaranteed fill is claimed. Net results use the
+one-contract taker fee, and exclude slippage. `signal_accuracy` includes all
+settled signals, even without quotes; `accuracy` and P&L include settled
+simulated entries only. Coverage is the share of observed markets with signals.
+`skip_reasons` and the observed market count expose
+missing inputs; `accuracy_wilson95` assumes independent markets and can
+overstate confidence. Daily figures may be very small. No regime classification
+is produced because the snapshots do not contain the necessary historical
+features. Reviewing the same growing sample repeatedly is exploratory; reserve
+later untouched data for a final check.
+
 ## Add a third service for partial research
 
 The **partial researcher** is separate from both the live trading worker and the

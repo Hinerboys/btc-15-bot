@@ -32,6 +32,14 @@ incrementally backfilled history while collection continues. It makes no market
 requests and places no orders. See the partial-research section of
 [RAILWAY.md](RAILWAY.md) for deployment, minimum data and caveats.
 
+For a prospective overnight comparison, a separate service can run
+`python -m research.paper`. It records frozen $15, $50 and $62.50 gap rules
+using the live worker's existing snapshots, without orders or extra API requests.
+It starts counting only markets opened after its first start and retains results
+in the research schema. See the paper-worker section of
+[RAILWAY.md](RAILWAY.md) for setup, reporting, and important fill and signal
+limitations.
+
 `research/data/` is gitignored: SQLite history, URL-keyed raw public response
 cache, feature CSV, and evaluation JSON. Rerunning resumes completed pages and
 Coinbase chunks; failed network calls are not cached. Use `--refresh-markets`
