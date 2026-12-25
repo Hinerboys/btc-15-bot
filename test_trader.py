@@ -785,6 +785,7 @@ def test_an_unfilled_order_is_cancelled_after_the_ttl_and_reconciled(tmp_path, c
     assert any("reason=ttl" in m for m in messages(caplog, "cancel"))
     assert any("result=confirmed" in m for m in messages(caplog, "cancel"))
     assert len(messages(caplog, "reconcile")) == 1
+    assert not messages(caplog, "result") and not messages(caplog, "totals")
     assert len(rig.ex.calls("DELETE")) == 1, "one cancel is enough; confirming it must not send another"
 
 
@@ -993,11 +994,69 @@ def test_a_filled_order_is_settled_and_reconciled_against_the_balance(tmp_path, 
     assert rig.ex.balances[2] == 20 + D(pnl)
     assert rig.t.blocked() is None
     assert any("pnl=%s" % D(pnl) in m for m in messages(caplog, "reconcile"))
+    [trade_result] = messages(caplog, "result")
+    assert ("ticker=%s | mode=live | side=%s | price=%sc | filled=1" % (TICKER, direction, limit)) in trade_result
+    assert "outcome=%s" % ("WIN" if payout else "LOSS") in trade_result
+    assert "pnl=%s$%.2f" % ("+" if D(pnl) >= 0 else "-", abs(D(pnl))) in trade_result
+    assert "fees=$%.2f" % D(fee) in trade_result
+    [totals] = messages(caplog, "totals")
+    assert "live trades 1 | wins %d | losses %d | win rate %s" % (
+        payout, 1 - payout, "100.0%" if payout else "0.0%") in totals
+    assert caplog.records.index(next(r for r in caplog.records if r.getMessage() == totals)) == (
+        caplog.records.index(next(r for r in caplog.records if r.getMessage() == trade_result)) + 1)
+    rig.t.manage()
+    assert len(messages(caplog, "result")) == 1
     assert KEY_ID not in caplog.text
     assert "".join(pem(ed_key()).splitlines()[1:-1])[:20] not in caplog.text
     for req in rig.ex.log:
         signature = req.headers.get("KALSHI-ACCESS-SIGNATURE")
         assert signature is None or signature not in caplog.text
+
+
+def test_totals_exclude_unfilled_paper_and_unreconciled_and_disclose_incomplete(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path)
+    rig.seed(pnl="0.50", reconciled=T0)
+    rig.seed(pnl="-0.48", reconciled=T0)
+    rig.seed(pnl="3.00", mode="paper", reconciled=T0)
+    rig.seed(pnl="2.00", filled=0, reconciled=T0)
+    rig.seed(pnl="1.00", reconciled=None)
+    rig.seed(pnl=None, reconciled=T0)
+    rig.sql("UPDATE trader_orders SET result = ?, fees = ? WHERE client_order_id = ?", ("yes", "0.02", "seed-1"))
+    rig.sql("UPDATE trader_orders SET result = ?, fees = ? WHERE client_order_id = ?", ("no", "0.01", "seed-2"))
+    rig.t.log_totals()
+    assert messages(caplog, "totals") == [
+        "trade totals | live trades 2 | wins 1 | losses 1 | win rate 50.0% | pnl +$0.02 | fees $0.03 | incomplete 1"]
+
+
+def test_totals_read_failure_does_not_change_reconciliation(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path)
+    res = enter(rig.t)
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+
+    def broken():
+        raise RuntimeError("no summary")
+
+    monkeypatch.setattr(rig.t, "log_totals", broken)
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["reconciled_at"] is not None
+    assert rig.t.blocked() is None
+    assert len(messages(caplog, "result")) == 1
+    assert "trade error | result logging failed" in caplog.text
+
+
+def test_totals_do_not_create_trader_tables(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    path = str(tmp_path / "empty.db")
+    sqlite3.connect(path).close()
+    instance = tr.Trader(risk.Settings.from_env({"LIVE": "0"}), connect=lambda: sqlite3.connect(path))
+    instance.log_totals()
+    assert "trade totals | unavailable | OperationalError" in caplog.text
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
 
 
 def test_a_partial_fill_that_is_then_cancelled_settles_only_what_filled(tmp_path):

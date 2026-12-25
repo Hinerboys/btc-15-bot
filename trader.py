@@ -1047,6 +1047,50 @@ class Trader:
         _log(logging.ERROR if issue else logging.INFO, "reconcile", ticker=row["ticker"], status=row["status"],
              outcome=row["outcome"], filled=row["filled"], result=result, cost=cost, fees=fees, payout=payout,
              pnl=pnl, balance=balance, issue=issue, client_order_id=row["client_order_id"])
+        try:
+            if num(row["filled"]) and result in ("yes", "no") and all(
+                    value is not None for value in (cost, fees, payout, pnl)):
+                _log(logging.INFO, "result", ticker=row["ticker"], mode=row["mode"], side=row["direction"],
+                     price="%sc" % format((cost / num(row["filled"]) * 100).normalize(), "f"),
+                     filled=row["filled"], outcome="WIN" if result == row["outcome"] else "LOSS",
+                     pnl="%s$%.2f" % ("+" if pnl >= 0 else "-", abs(pnl)), fees="$%.2f" % fees)
+                self.log_totals()
+        except Exception:
+            LOG.exception("trade error | result logging failed | ticker=%s", _clean(row["ticker"]))
+
+    def log_totals(self):
+        """Log settled live fills without initializing or modifying the database."""
+        conn = None
+        try:
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                cur.execute("""SELECT
+                    COUNT(*), COALESCE(SUM(complete), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 AND result = outcome THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 THEN pnl ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 THEN fees ELSE 0 END), 0)
+                    FROM (SELECT result, outcome, pnl, fees,
+                                 CASE WHEN result IN ('yes', 'no') AND outcome IN ('yes', 'no')
+                                           AND pnl IS NOT NULL AND fees IS NOT NULL
+                                      THEN 1 ELSE 0 END AS complete
+                          FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NOT NULL AND filled > 0) settled""")
+                total, count, wins, pnl, fees = cur.fetchone()
+            finally:
+                cur.close()
+            pnl, fees = Decimal(str(pnl)), Decimal(str(fees))
+            rate = "N/A" if not count else "%.1f%%" % (100 * wins / count)
+            LOG.info("trade totals | live trades %d | wins %d | losses %d | win rate %s | pnl %s$%.2f | fees $%.2f%s",
+                     count, wins, count - wins, rate, "+" if pnl >= 0 else "-", abs(pnl), fees,
+                     " | incomplete %d" % (total - count) if total != count else "")
+        except Exception as exc:
+            LOG.error("trade totals | unavailable | %s", type(exc).__name__)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    LOG.exception("trade totals | connection close failed")
 
     # ---- status
 

@@ -154,9 +154,9 @@ def _on_decision(decision, ticker, environ):
               strike_distance=decision.get("strike_distance"), **context)
         return None
     result = trader.enter_decision(dict(decision, decision=direction))  # a copy: the caller's dict is never changed
-    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | scorer=%s | spot=%s | strike=%s | "
+    LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | spot=%s | strike=%s | "
              "strike_distance=%s | result=%s%s",
-             _clean(ticker), signal, _clean(direction), _clean(decision.get("decision")),
+             _clean(ticker), signal, _clean(direction),
              _clean(decision.get("spot")), _clean(decision.get("strike")),
              _clean(decision.get("strike_distance")), getattr(result, "status", None),
              "" if not getattr(result, "reason", "") else " (%s)" % _clean(result.reason))
@@ -189,7 +189,8 @@ def startup():
             fields.append("mode=trader_unavailable")
         else:
             try:
-                rules = trader.get_trader().settings
+                instance = trader.get_trader()
+                rules = instance.settings
                 fields.append("mode=%s" % ("live" if rules.live else "paper"))
             except ValueError as exc:
                 fields.append("mode=invalid_settings")
@@ -199,5 +200,6 @@ def startup():
         LOG.info("trade hook | %s", " | ".join(fields))
         if rules is not None:
             LOG.info("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe().items()))
+            instance.log_totals()
     except Exception:
         LOG.exception("trade hook | startup report failed")

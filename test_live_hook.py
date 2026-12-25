@@ -229,7 +229,7 @@ def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     fake.result = tr.EntryResult("skipped", "quote_stale", TICKER)
     live_hook.on_decision(hook(decision="STAY", strike_distance=D("-80")))
-    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | scorer=STAY | "
+    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | "
             "spot=87012.34 | strike=87000.50 | strike_distance=-80 "
             "| result=skipped (quote_stale)" % TICKER) in [r.getMessage() for r in caplog.records]
 
@@ -330,6 +330,15 @@ def test_startup_cannot_raise(monkeypatch):
 
     monkeypatch.setattr(live_hook, "_load_trader", broken)
     live_hook.startup()
+
+
+def test_startup_logs_existing_live_totals_once(tmp_path, monkeypatch, caplog):
+    rig = Rig(tmp_path, live=False, client=False)
+    monkeypatch.setattr(tr, "_default", rig.t)
+    caplog.set_level(logging.INFO)
+    live_hook.startup()
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade totals |")] == [
+        "trade totals | live trades 0 | wins 0 | losses 0 | win rate N/A | pnl +$0.00 | fees $0.00"]
 
 
 # ---- through bot.hand_to_trader into the real trader, on the fake exchange (no network)
