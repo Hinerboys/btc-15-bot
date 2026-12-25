@@ -435,6 +435,34 @@ def test_contracts_per_market_is_configurable(tmp_path):
     assert rig.order()["contracts"] == 3
 
 
+def test_a_requested_size_is_used_and_capped_by_contracts_per_market(tmp_path):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    assert rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=4).status == "placed"
+    assert rig.ex.creates()[0].body["count"] == "4.00"
+    assert rig.order()["contracts"] == 4
+    (tmp_path / "capped").mkdir()
+    capped = Rig(tmp_path / "capped", live=False, client=False, CONTRACTS_PER_MARKET=2)
+    assert capped.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5).status == "paper"
+    assert capped.order()["contracts"] == 2
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True, "3"])
+def test_an_invalid_requested_size_is_skipped(tmp_path, bad):
+    rig = Rig(tmp_path, live=False, client=False, CONTRACTS_PER_MARKET=5)
+    res = rig.t.enter_decision(decision(contracts=bad))
+    assert (res.status, res.reason) == ("skipped", "bad_contracts")
+    assert rig.sql("SELECT * FROM trader_orders") == []
+
+
+def test_a_tiered_size_the_balance_cannot_cover_is_reduced_not_halted(tmp_path):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    rig.ex.balances = {0: D(0), 2: D("1.00")}
+    res = rig.t.enter(TICKER, "UP", 48, 2, 1, 47, 49, contracts=5)
+    assert res.status == "placed" and rig.halt_text() in (None, "")
+    assert rig.ex.creates()[0].body["count"] == "2.00"
+    assert rig.order()["contracts"] == 2
+
+
 @pytest.mark.parametrize("balances", [{0: D(20), 2: D(0)}, {0: D(0), 2: D("0.30")}], ids=["money_on_other_shard",
                                                                                          "too_little"])
 def test_not_enough_money_halts_and_sends_nothing(tmp_path, balances):

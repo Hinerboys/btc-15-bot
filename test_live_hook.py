@@ -221,7 +221,27 @@ def test_the_hooks_dict_is_never_changed_and_the_trader_gets_a_copy(monkeypatch,
     [entered] = fake.entered
     assert entered["decision"] == "DOWN" and entered is not sent
     assert sent == before and sent["decision"] == "UP"
-    assert {k: v for k, v in entered.items() if k != "decision"} == {k: v for k, v in sent.items() if k != "decision"}
+    assert entered["contracts"] == 5
+    assert {k: v for k, v in entered.items() if k not in ("decision", "contracts")} == \
+        {k: v for k, v in sent.items() if k != "decision"}
+
+
+@pytest.mark.parametrize("distance,contracts", [
+    (D("15"), 1), (D("-24.99"), 1), (D("25"), 2), (D("-34.99"), 2), (D("35"), 3), (D("-49.99"), 3),
+    (D("50"), 4), (D("-64.99"), 4), (D("65"), 5), (D("-400"), 5)])
+def test_spot_vs_strike_sizes_by_the_gap(monkeypatch, fake, distance, contracts):
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    live_hook.on_decision(hook(strike_distance=distance))
+    [entered] = fake.entered
+    assert entered["contracts"] == contracts
+    assert entered["decision"] == ("UP" if distance > 0 else "DOWN")
+
+
+def test_scorer_signal_keeps_the_configured_size(monkeypatch, fake):
+    monkeypatch.setenv("TRADE_SIGNAL", "scorer")
+    live_hook.on_decision(hook(strike_distance=D("90")))
+    [entered] = fake.entered
+    assert "contracts" not in entered
 
 
 def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
@@ -229,7 +249,7 @@ def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     fake.result = tr.EntryResult("skipped", "quote_stale", TICKER)
     live_hook.on_decision(hook(decision="STAY", strike_distance=D("-80")))
-    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | scorer=STAY | "
+    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | contracts_requested=5 | "
             "spot=87012.34 | strike=87000.50 | strike_distance=-80 "
             "| result=skipped (quote_stale)" % TICKER) in [r.getMessage() for r in caplog.records]
 
@@ -305,7 +325,7 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog):
     monkeypatch.setenv("KALSHI_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----\nsecretsecret\n-----END PRIVATE KEY-----")
     live_hook.startup()
     assert ("trade hook | TRADE_SIGNAL=spot_vs_strike | MAX_SECONDS_SINCE_OPEN=180 | SPOT_STRIKE_MIN_DISTANCE=15 "
-            "| mode=paper | kalshi_key=set") in caplog.text
+            "| size_tiers=$25:2,$35:3,$50:4,$65:5 | mode=paper | kalshi_key=set") in caplog.text
     assert "trade rules | live=False | kill_switch=False" in caplog.text
     assert "key-id-9f3a7c" not in caplog.text and "secretsecret" not in caplog.text
 

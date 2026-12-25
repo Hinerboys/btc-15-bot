@@ -422,17 +422,18 @@ class Trader:
     # ---- entry
 
     def enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
-              close_time=None):
+              close_time=None, contracts=None):
         """Record (paper) or place (live) at most one order for this market. Never raises.
 
         direction: "UP" (buys YES) or "DOWN" (buys NO). limit_price_cents: price of the contract being bought.
         best_bid / best_ask: the YES book, in cents. spot_age_s / quote_age_s: age of the BTC price and of the
         Kalshi quote, in seconds (None is refused). close_time: the market close (datetime, ISO text or Unix
-        seconds); live trading uses Kalshi's own value. Returns an EntryResult.
+        seconds); live trading uses Kalshi's own value. contracts: how many to buy, at most CONTRACTS_PER_MARKET
+        (a larger request is reduced to it); None buys CONTRACTS_PER_MARKET. Returns an EntryResult.
         """
         try:
             return self._enter(ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
-                               close_time)
+                               close_time, contracts)
         except Exception as exc:
             LOG.exception("trade error | ticker=%s | %s: %s", ticker, type(exc).__name__, exc)
             return EntryResult("error", type(exc).__name__, str(ticker), mode=self._mode())
@@ -442,7 +443,9 @@ class Trader:
 
         Reads ticker; decision ("UP", "DOWN" or "STAY"); yes_bid and yes_ask (dollars between 0 and 1, or None when
         the book was unreadable or a side was empty); book_at and decided_at (the quote's age is their difference);
-        spot_age_s (seconds) and close_time. STAY and any missing or unusable field skip the market with a reason and
+        spot_age_s (seconds), close_time and the optional contracts (a whole number from 1, capped at
+        CONTRACTS_PER_MARKET; absent means CONTRACTS_PER_MARKET). STAY and any missing or unusable field skip the
+        market with a reason and
         send nothing. The order rests at the passive limit: UP buys YES at the best bid, DOWN buys NO at 100 - best
         ask. Returns an EntryResult.
         """
@@ -472,10 +475,13 @@ class Trader:
             return self._skip(ticker, "bad_price", mode)
         if bid is None or ask is None:
             return self._skip(ticker, "no_quote", mode)
+        contracts = d.get("contracts")
+        if contracts is not None and (isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1):
+            return self._skip(ticker, "bad_contracts", mode)
         book_at, decided_at = parse_time(d.get("book_at")), parse_time(d.get("decided_at"))
         quote_age = None if book_at is None or decided_at is None else (decided_at - book_at).total_seconds()
         return self.enter(ticker, direction, risk.passive_limit(direction, bid, ask), _seconds(d.get("spot_age_s")),
-                          quote_age, bid, ask, d.get("close_time"))
+                          quote_age, bid, ask, d.get("close_time"), contracts)
 
     def _skip(self, ticker, reason, mode):
         if self._last_skip.get(ticker) != reason:
@@ -483,8 +489,14 @@ class Trader:
             _log(logging.INFO, "skip", ticker=ticker, reason=reason, mode=mode)
         return EntryResult("skipped", reason, str(ticker), mode=mode)
 
-    def _enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time):
+    def _enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time,
+               contracts=None):
         s, now, mode = self.settings, self._now(), self._mode()
+        if contracts is None:
+            contracts = s.contracts
+        elif isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1:
+            return self._skip(ticker, "bad_contracts", mode)
+        contracts = min(contracts, s.contracts)
         close_dt = parse_time(close_time)
         to_close = None if close_dt is None else (close_dt - now).total_seconds()
         problem = risk.check_entry(s, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
@@ -513,17 +525,19 @@ class Trader:
                     return EntryResult("halted", reason, ticker, cid, mode=mode)
                 return self._skip(ticker, reason, mode)
             return self._enter_live(ticker, direction.upper(), outcome, cid, limit, now,
-                                    (spot_age_s, quote_age_s, best_bid, best_ask))
-        return self._enter_paper(ticker, direction.upper(), outcome, cid, limit, now, close_dt)
+                                    (spot_age_s, quote_age_s, best_bid, best_ask), contracts)
+        return self._enter_paper(ticker, direction.upper(), outcome, cid, limit, now, close_dt, contracts)
 
-    def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before):
+    def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before,
+                 contracts=None):
         """A complete trader_orders row (every column), so code that reads a fresh row sees the same keys as a
         row loaded from the database."""
         side, yes_cents = kc.order_leg(outcome, limit)
         return {
             "client_order_id": cid, "ticker": ticker, "direction": direction, "outcome": outcome,
             "book_side": side, "price_cents": limit, "yes_price_cents": yes_cents,
-            "contracts": self.settings.contracts, "mode": mode, "status": status, "exchange_order_id": None,
+            "contracts": self.settings.contracts if contracts is None else contracts, "mode": mode,
+            "status": status, "exchange_order_id": None,
             "filled": Decimal(0), "created_at": iso(now), "updated_at": iso(now),
             "expires_at": iso(expires) if expires else None, "close_time": iso(close_dt) if close_dt else None,
             "balance_before": balance_before, "result": None, "cost": None, "fees": None, "payout": None,
@@ -554,15 +568,16 @@ class Trader:
                 return "halted", "max_consecutive_losses"
         return None
 
-    def _enter_paper(self, ticker, direction, outcome, cid, limit, now, close_dt):
+    def _enter_paper(self, ticker, direction, outcome, cid, limit, now, close_dt, contracts):
         s = self.settings
         expires = now + timedelta(seconds=s.order_ttl_s)
-        row = self._new_row(ticker, direction, outcome, cid, limit, "paper", "paper", now, expires, close_dt, None)
+        row = self._new_row(ticker, direction, outcome, cid, limit, "paper", "paper", now, expires, close_dt, None,
+                            contracts)
         row["reconciled_at"] = iso(now)
         if not self._insert(row):
             return self._skip(ticker, "already_attempted", "paper")
         _log(logging.INFO, "paper", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             price_cents=limit, contracts=s.contracts, client_order_id=cid)
+             price_cents=limit, contracts=contracts, client_order_id=cid)
         return EntryResult("paper", "", ticker, cid, "", "paper")
 
     def _failure(self, ticker, cid, exc):
@@ -572,7 +587,7 @@ class Trader:
         _log(logging.WARNING, "error", ticker=ticker, reason=reason, action=action, error=exc)
         return EntryResult(status, reason, ticker, cid, "", "live")
 
-    def _enter_live(self, ticker, direction, outcome, cid, limit, now, ages):
+    def _enter_live(self, ticker, direction, outcome, cid, limit, now, ages, contracts):
         s = self.settings
         try:
             client = self._get_client()
@@ -601,7 +616,9 @@ class Trader:
                       "about, e.g. %s" % (len(unowned), ticker, unowned[0].get("order_id")))
             return EntryResult("halted", "unowned_orders", ticker, cid, "", "live")
 
-        cost = Decimal(limit * s.contracts) / 100
+        # A tiered size larger than the balance covers is reduced to what it does cover; zero halts as before.
+        contracts = max(1, min(contracts, int(balance * 100 // limit)))
+        cost = Decimal(limit * contracts) / 100
         if balance < cost:
             self.halt("insufficient_funds", "balance $%s is below the $%s cost of one entry" % (balance, cost))
             return EntryResult("halted", "insufficient_funds", ticker, cid, "", "live")
@@ -615,20 +632,20 @@ class Trader:
         now = later
         expiration_ts = risk.order_expiry(now.timestamp(), close_dt.timestamp(), s)
         try:
-            kc.order_body(ticker, outcome, limit, s.contracts, cid, exchange_index=s.exchange_index,
+            kc.order_body(ticker, outcome, limit, contracts, cid, exchange_index=s.exchange_index,
                           expiration_ts=expiration_ts)
         except ValueError as exc:
             LOG.error("trade error | ticker=%s | order parameters rejected before sending: %s", ticker, exc)
             return self._skip(ticker, "invalid_order_params", "live")
 
         row = self._new_row(ticker, direction, outcome, cid, limit, "live", "submitting", now,
-                            datetime.fromtimestamp(expiration_ts, timezone.utc), close_dt, balance)
+                            datetime.fromtimestamp(expiration_ts, timezone.utc), close_dt, balance, contracts)
         if not self._insert(row):
             # the unique index also refuses a second open live order for another market
             same = self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s", (ticker,))
             return self._skip(ticker, "already_attempted" if same else "other_market_open", "live")
         _log(logging.INFO, "order", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             price_cents=limit, yes_price_cents=row["yes_price_cents"], contracts=s.contracts, status="submitting",
+             price_cents=limit, yes_price_cents=row["yes_price_cents"], contracts=contracts, status="submitting",
              client_order_id=cid, balance=balance)
         blocked = self.blocked()          # the kill switch may have been thrown while the preflight ran
         if blocked:
@@ -636,7 +653,7 @@ class Trader:
                           error=("blocked before sending: %s" % blocked)[:300])
             return EntryResult("halted", blocked, ticker, cid, "", "live")
         try:
-            resp = self._api(client.create_order, ticker, outcome, limit, s.contracts, cid,
+            resp = self._api(client.create_order, ticker, outcome, limit, contracts, cid,
                              expiration_ts=expiration_ts)
         except kc.KalshiError as exc:
             return self._send_failed(row, exc)
@@ -1083,7 +1100,8 @@ def get_trader():
     return _default
 
 
-def enter(ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time=None):
+def enter(ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time=None,
+          contracts=None):
     """See Trader.enter. Never raises; invalid settings come back as status 'error'."""
     try:
         trader = get_trader()
@@ -1091,7 +1109,7 @@ def enter(ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bi
         LOG.error("trade error | invalid settings, nothing was placed: %s", exc)
         return EntryResult("error", "bad_settings", str(ticker))
     return trader.enter(ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
-                        close_time)
+                        close_time, contracts)
 
 
 def enter_decision(decision):
