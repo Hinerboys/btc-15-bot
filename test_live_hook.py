@@ -410,6 +410,19 @@ def test_spot_vs_strike_can_trade_against_the_scorer(tmp_path, monkeypatch):
     assert rig.order(NEXT_TICKER)["direction"] == "UP"
 
 
+def test_price_band_skip_includes_checked_no_ask_for_spot_signal(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path, live=False, client=False)
+    monkeypatch.setattr(tr, "_default", rig.t)
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    result = bot.hand_to_trader(hook(strike_distance=D("-73.24"), yes_bid=D("0.34"), yes_ask=D("0.35")))
+    assert (result.status, result.reason) == ("skipped", "price_out_of_band")
+    assert ("outcome=no | entry=taker | price_cents=66 | yes_bid_cents=34 | yes_ask_cents=35 | "
+            "min_cents=40 | cap_cents=65 | band_reason=above_cap") in caplog.text
+    assert "result=skipped (price_out_of_band)" in caplog.text
+    assert not rig.sql("SELECT * FROM trader_orders")
+
+
 def test_a_missing_quote_is_left_to_the_trader_to_refuse(tmp_path, monkeypatch):
     rig = Rig(tmp_path, live=False, client=False)
     monkeypatch.setattr(tr, "_default", rig.t)

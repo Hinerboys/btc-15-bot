@@ -495,11 +495,22 @@ class Trader:
         return self.enter(ticker, direction, limit, _seconds(d.get("spot_age_s")),
                           quote_age, bid, ask, d.get("close_time"), contracts, tier)
 
-    def _skip(self, ticker, reason, mode):
-        if self._last_skip.get(ticker) != reason:
+    def _skip(self, ticker, reason, mode, **details):
+        if reason == "price_out_of_band" or self._last_skip.get(ticker) != reason:
             self._last_skip = {ticker: reason}
-            _log(logging.INFO, "skip", ticker=ticker, reason=reason, mode=mode)
+            _log(logging.INFO, "skip", ticker=ticker, reason=reason, mode=mode, **details)
         return EntryResult("skipped", reason, str(ticker), mode=mode)
+
+    def _entry_skip(self, ticker, reason, mode, direction, limit, bid, ask, strong, taker):
+        if reason != "price_out_of_band":
+            return self._skip(ticker, reason, mode)
+        price = risk.as_cents(limit)
+        cap = self.settings.max_entry_cents_strong if strong else self.settings.max_entry_cents
+        return self._skip(ticker, reason, mode, outcome=risk.outcome_for(direction),
+                          entry="taker" if taker else "maker", price_cents=price,
+                          yes_bid_cents=risk.as_cents(bid), yes_ask_cents=risk.as_cents(ask),
+                          min_cents=self.settings.min_entry_cents, cap_cents=cap,
+                          band_reason="below_min" if price < self.settings.min_entry_cents else "above_cap")
 
     def _enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time,
                contracts=None, tier=None):
@@ -520,7 +531,8 @@ class Trader:
         if not problem and not (isinstance(ticker, str) and ticker.startswith(SERIES_PREFIX)):
             problem = "wrong_series"
         if problem:
-            return self._skip(ticker, problem, mode)
+            return self._entry_skip(ticker, problem, mode, direction, limit_price_cents, best_bid, best_ask,
+                                    strong, taker)
         outcome, limit = risk.outcome_for(direction), risk.as_cents(limit_price_cents)
         try:
             cid = risk.client_order_id(ticker, outcome)
@@ -654,7 +666,8 @@ class Trader:
                                    ages[2], ages[3], (close_dt - later).total_seconds(),
                                    strong=tier is not None and tier >= 3, taker=taker)
         if problem:
-            return self._skip(ticker, problem, "live")
+            return self._entry_skip(ticker, problem, "live", direction, limit, ages[2], ages[3],
+                                    tier is not None and tier >= 3, taker)
         now = later
         expiration_ts = risk.order_expiry(now.timestamp(), close_dt.timestamp(), s)
         try:

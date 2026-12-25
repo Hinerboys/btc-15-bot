@@ -94,6 +94,8 @@ A live entry must pass every one of these, in this order. The first failure is l
 5. The ticker is a `KXBTC15M` market with enough time left; no kill switch or halt; no earlier attempt on this market; no other live market still open or unreconciled; the optional loss limits.
 6. Checked against Kalshi just before sending: the market is `active`, on the configured shard and closes in time, and the shard balance covers the cost. For a taker entry the balance check reserves the limit-price cost plus `ceil(0.07 * contracts * price * (1 - price))` dollars rounded up to a cent. Actual fill fees are read during reconciliation.
 
+For `price_out_of_band`, the skip log also shows the outcome, maker/taker entry, checked contract price, YES bid and ask, applicable minimum and cap in cents, and whether the price was `below_min` or `above_cap`.
+
 The fee reserve assumes a 0.07 multiplier and the order's limit price; actual exchange fees and rounding may differ, including on partial or better-priced fills. The exchange may reject an order if its required funds exceed the estimate. Verify the current market's fee schedule before enabling live taker entries.
 
 ### UP and DOWN on the wire

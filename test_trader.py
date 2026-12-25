@@ -1438,6 +1438,42 @@ def test_weak_and_strong_entry_price_caps(tmp_path, tier, direction, bid, ask, e
     assert not rig.sql("SELECT * FROM trader_orders")
 
 
+@pytest.mark.parametrize("tier,direction,bid,ask,taker_enabled,outcome,entry,price,cap,band_reason", [
+    (5, "DOWN", "0.34", "0.35", True, "no", "taker", 66, 65, "above_cap"),
+    (3, "UP", "0.65", "0.66", True, "yes", "taker", 66, 65, "above_cap"),
+    (3, "UP", "0.38", "0.39", True, "yes", "taker", 39, 65, "below_min"),
+    (3, "DOWN", "0.61", "0.62", True, "no", "taker", 39, 65, "below_min"),
+    (2, "UP", "0.61", "0.62", True, "yes", "maker", 61, 60, "above_cap"),
+    (1, "DOWN", "0.38", "0.39", True, "no", "maker", 61, 60, "above_cap"),
+    (None, "UP", "0.39", "0.40", True, "yes", "maker", 39, 60, "below_min"),
+    (None, "DOWN", "0.60", "0.61", True, "no", "maker", 39, 60, "below_min"),
+    (3, "UP", "0.66", "0.67", False, "yes", "maker", 66, 65, "above_cap"),
+    (5, "DOWN", "0.349", "0.351", True, "no", "taker", 66, 65, "above_cap"),
+])
+def test_price_band_skip_logs_the_checked_price_and_quotes(
+        tmp_path, caplog, tier, direction, bid, ask, taker_enabled, outcome, entry, price, cap, band_reason):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path, live=False, client=False, STRONG_TAKER=int(taker_enabled))
+    result = rig.t.enter_decision(decision(tier=tier, decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
+    assert (result.status, result.reason) == ("skipped", "price_out_of_band")
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade skip |")]
+    assert line == (f"trade skip | ticker={TICKER} | reason=price_out_of_band | mode=paper | outcome={outcome}"
+                    f" | entry={entry} | price_cents={price} | yes_bid_cents={int(D(bid) * 100)}"
+                    f" | yes_ask_cents={int((D(ask) * 100).to_integral_value(rounding='ROUND_CEILING'))}"
+                    f" | min_cents=40 | cap_cents={cap} | band_reason={band_reason}")
+    assert not rig.sql("SELECT * FROM trader_orders")
+
+
+def test_repeated_out_of_band_skips_log_each_checked_price(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path, live=False, client=False)
+    for bid, ask in (("0.34", "0.35"), ("0.33", "0.34")):
+        result = rig.t.enter_decision(decision(tier=5, decision="DOWN", yes_bid=D(bid), yes_ask=D(ask)))
+        assert result.reason == "price_out_of_band"
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade skip |")]
+    assert len(lines) == 2 and "price_cents=66" in lines[0] and "price_cents=67" in lines[1]
+
+
 def test_strong_taker_off_uses_post_only_but_keeps_strong_cap(tmp_path):
     rig = Rig(tmp_path, STRONG_TAKER=0)
     rig.ex.set_book(TICKER, [("0.63", "20")], [("0.36", "20")])
