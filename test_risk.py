@@ -58,7 +58,7 @@ def test_overrides():
 
 
 @pytest.mark.parametrize("name,value", [
-    ("CONTRACTS_PER_MARKET", "0"), ("CONTRACTS_PER_MARKET", "51"), ("CONTRACTS_PER_MARKET", "1.5"),
+    ("CONTRACTS_PER_MARKET", "0"), ("CONTRACTS_PER_MARKET", "2147483648"), ("CONTRACTS_PER_MARKET", "1.5"),
     ("CONTRACTS_PER_MARKET", "two"), ("MIN_ENTRY_CENTS", "0"), ("MAX_ENTRY_CENTS", "100"),
     ("MAX_SPOT_AGE_S", "nan"), ("MAX_SPOT_AGE_S", "inf"), ("MAX_CLOCK_SKEW_S", "30"),
     ("ORDER_TTL_S", "1"), ("KALSHI_ENV", "staging"), ("MAX_API_ERRORS", "0"),

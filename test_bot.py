@@ -687,7 +687,7 @@ def test_a_cycle_turns_the_spot_against_the_strike_into_a_paper_order(ready, net
         TICKER, "paper", "paper", "UP", "yes", "bid", 50, 1)
     assert order["exchange_order_id"] is None
     assert " | scorer=" not in caplog.text
-    assert "trade signal | ticker=%s | signal=spot_vs_strike | direction=UP | contracts_requested=3" % TICKER in caplog.text
+    assert "trade signal | ticker=%s | signal=spot_vs_strike | direction=UP | contracts_requested=default" % TICKER in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     run_cycle(ready, net, 20)
     assert count(ready, "trader_orders") == 1 and count(ready, "predictions") == 1

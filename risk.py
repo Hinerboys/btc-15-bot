@@ -99,7 +99,7 @@ class Settings:
             kill_switch=kill_text not in _FALSE,
             env=kalshi_env,
             exchange_index=number("KALSHI_EXCHANGE_INDEX", d.exchange_index, int, 0, 100),
-            contracts=number("CONTRACTS_PER_MARKET", d.contracts, int, 1, 50),
+            contracts=number("CONTRACTS_PER_MARKET", d.contracts, int, 1, 2147483647),
             min_entry_cents=number("MIN_ENTRY_CENTS", d.min_entry_cents, int, 1, 99),
             max_entry_cents=number("MAX_ENTRY_CENTS", d.max_entry_cents, int, 1, 99),
             max_spread_cents=number("MAX_SPREAD_CENTS", d.max_spread_cents, int, 0, 98),

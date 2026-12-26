@@ -221,7 +221,7 @@ def test_the_hooks_dict_is_never_changed_and_the_trader_gets_a_copy(monkeypatch,
     [entered] = fake.entered
     assert entered["decision"] == "DOWN" and entered is not sent
     assert sent == before and sent["decision"] == "UP"
-    assert entered["contracts"] == 3
+    assert "contracts" not in entered
     assert "tier" not in entered
     assert {k: v for k, v in entered.items() if k not in ("decision", "contracts")} == \
         {k: v for k, v in sent.items() if k != "decision"}
@@ -229,24 +229,25 @@ def test_the_hooks_dict_is_never_changed_and_the_trader_gets_a_copy(monkeypatch,
 
 @pytest.mark.parametrize("distance", [D("15"), D("-24.99"), D("25"), D("-34.99"), D("35"),
                                       D("-49.99"), D("50"), D("-64.99"), D("65"), D("-400")])
-def test_spot_vs_strike_requests_three_contracts_at_every_gap(monkeypatch, fake, distance):
+def test_spot_vs_strike_uses_configured_contracts_at_every_gap(monkeypatch, fake, distance):
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     live_hook.on_decision(hook(strike_distance=distance))
     [entered] = fake.entered
-    assert entered["contracts"] == 3
+    assert "contracts" not in entered
     assert "tier" not in entered
     assert entered["decision"] == ("UP" if distance > 0 else "DOWN")
 
 
-@pytest.mark.parametrize("distance", [D("15"), D("-15"), D("90"), D("-90")])
-def test_flat_spot_vs_strike_size_remains_capped_by_contracts_per_market(tmp_path, monkeypatch, distance):
-    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=2)
+@pytest.mark.parametrize("distance,contracts", [(D("15"), 1), (D("-15"), 2), (D("90"), 5), (D("-90"), 51)])
+def test_spot_vs_strike_uses_contracts_per_market(tmp_path, monkeypatch, distance, contracts):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=contracts)
+    rig.ex.balances[2] = D("100")
     monkeypatch.setattr(tr, "_default", rig.t)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     result = bot.hand_to_trader(hook(strike_distance=distance))
     assert result.status == "placed" and result.entry == "taker" and result.cap == 60
     [create] = rig.ex.creates()
-    assert create.body["count"] == "2.00" and create.body["post_only"] is False
+    assert create.body["count"] == "%d.00" % contracts and create.body["post_only"] is False
     assert rig.order()["direction"] == ("UP" if distance > 0 else "DOWN")
 
 
@@ -262,7 +263,7 @@ def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     fake.result = tr.EntryResult("skipped", "quote_stale", TICKER, entry="taker", cap=60)
     live_hook.on_decision(hook(decision="STAY", strike_distance=D("-80")))
-    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | contracts_requested=3 | "
+    assert ("trade signal | ticker=%s | signal=spot_vs_strike | direction=DOWN | contracts_requested=default | "
             "entry=taker | cap=60 | "
             "spot=87012.34 | strike=87000.50 | strike_distance=-80 "
             "| result=skipped (quote_stale)" % TICKER) in [r.getMessage() for r in caplog.records]

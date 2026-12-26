@@ -463,6 +463,14 @@ def test_requested_size_the_balance_cannot_cover_is_reduced_not_halted(tmp_path)
     assert rig.order()["contracts"] == 2
 
 
+def test_large_configured_size_is_reduced_to_fee_inclusive_affordability(tmp_path):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=2147483647)
+    rig.ex.balances = {0: D(0), 2: D("1.00")}
+    assert enter(rig.t).status == "placed"
+    assert rig.ex.creates()[0].body["count"] == "2.00"
+    assert rig.order()["contracts"] == 2
+
+
 @pytest.mark.parametrize("balance,expected", [("0.49", 0), ("0.50", 1), ("0.99", 1), ("1.00", 2),
                                                 ("1.99", 4), ("2.49", 5)])
 def test_sized_live_orders_obey_taker_fee_affordability_boundaries(tmp_path, balance, expected):

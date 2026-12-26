@@ -5,7 +5,7 @@ TRADE_SIGNAL chooses the direction handed to the trader:
     scorer          the bot's own UP, DOWN or STAY decision, unchanged
     spot_vs_strike  BTC against the market's strike: UP when spot is above it, DOWN when below, STAY when the strike
                     is unknown or spot is within SPOT_STRIKE_MIN_DISTANCE dollars (default 15) of it; each trade
-                    requests 3 contracts, capped by the trader's CONTRACTS_PER_MARKET
+                    requests the trader's CONTRACTS_PER_MARKET
 Any other value is treated as off and logged as an error that names the variable. STAY never reaches the trader.
 MAX_SECONDS_SINCE_OPEN (default 180): a decision made later than this after the market opened is skipped, so a
 restart or an outage cannot trade a market that opened long ago.
@@ -156,7 +156,7 @@ def _on_decision(decision, ticker, environ):
         return None
     order = dict(decision, decision=direction)  # a copy: the caller's dict is never changed
     if signal == "spot_vs_strike":
-        order["contracts"] = 3
+        order.pop("contracts", None)
     order.pop("tier", None)
     result = trader.enter_decision(order)
     LOG.info("trade signal | ticker=%s | signal=%s | direction=%s | contracts_requested=%s | "

@@ -636,8 +636,15 @@ class Trader:
             fee = (Decimal("0.07") * n * price * (1 - price)).quantize(Decimal("0.01"),
                                                                         rounding=ROUND_CEILING)
             return price * n + fee
-        while contracts > 1 and required(contracts) > balance:
-            contracts -= 1
+        if required(contracts) > balance:
+            low, high = 1, contracts
+            while low < high:
+                middle = (low + high + 1) // 2
+                if required(middle) <= balance:
+                    low = middle
+                else:
+                    high = middle - 1
+            contracts = low
         cost = required(contracts)
         if balance < cost:
             self.halt("insufficient_funds", "balance $%s is below the $%s cost of one entry" % (balance, cost))
