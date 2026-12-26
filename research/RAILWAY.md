@@ -65,18 +65,20 @@ unavailable the worker retries on later cycles and, one hour after open, records
 the market with `missing_volatility`.
 
 `calm_vol_gap35_min3_cap70` decides at minute 3: calm bucket, inclusive
-|gap| >= $35 using spot at open+180 s, entry = the chosen side's ask at about
-open+180 s, at most 70c (`above_cap`), displayed size >= 1. The live bot only
-snapshots up to +120 s, so the paper worker makes its own capture: between
-+180 s and +200 s it sends one public Coinbase ticker request, then one public
-Kalshi orderbook request (read host), and stores them in
-`research.paper_captures`. This is the worker's only exception to the open
-blackout: two unauthenticated requests per market, after the live bot's capture
-window. The capture is usable only if the spot was received and the book read
-within 180–185 s, the book after the spot, and the Coinbase trade at most 5 s
-old (the same 5-second tolerance as the 70–75 s quote). Otherwise the arm
-records `missing_capture` or `stale_capture`. Each observation stores the
-decision time, spot, spot time, strike, gap and quote under `minute3`.
+|gap| >= $35 using spot at open+180 s, entry = the chosen side's ask at
+open+180 s, at most 70c (`above_cap`). The live bot only snapshots up to
++120 s, so the paper worker reads the market state at exactly +180 s from
+public one-minute history after the open blackout has ended: the Coinbase
+candle finishing at +180 s (its close is the spot; it comes in the same
+request as the volatility candles) and the Kalshi candlestick ending at
++180 s (its closing YES bid/ask; one public read-host request). No request
+is sent inside the blackout, and requests stay at least 2 s apart. Candles
+carry no displayed size, so this arm cannot require size >= 1. If either
+candle is missing, the worker retries on later cycles and, one hour after
+open, records `missing_capture`. Each observation stores the decision time,
+spot, strike, gap, quote and their sources under `minute3`. (Observations
+recorded by the first v4 deploy, commit 54fa208, used a live +180 s capture
+instead; their `minute3` has `book_at_s` rather than `quote_source`.)
 
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
