@@ -4,14 +4,31 @@ import json
 import logging
 import math
 import os
+import statistics
 import time
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from research.evaluate import fee, wilson
 
-EXPERIMENT = "delayed_gap_v3"
+EXPERIMENT = "delayed_gap_v4"
 GAP_STRATEGIES = {"gap_15": 15, "gap_25": 25, "gap_35": 35,
                   "gap_50": 50, "gap_62_50": 62.5, "gap_65": 65}
-STRATEGIES = tuple(GAP_STRATEGIES)
+# Prior-hour volatility arms: (bucket, inclusive |gap| dollars, maximum entry price).
+VOL_STRATEGIES = {"normal_vol_gap50_cap70": ("normal", 50, .70),
+                  "choppy_vol_gap75_cap70": ("choppy", 75, .70)}
+STRATEGIES = tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES)
+
+# Typical 15-minute move as a fraction of price: stdev(1-minute log returns over the 60 minutes
+# before open) * sqrt(15). Cut-offs are the research buckets ($119 and $186 at BTC $80,000)
+# converted to fractions so they scale with price.
+VOL_CALM_BELOW = 119 / 80000      # 0.0014875
+VOL_CHOPPY_ABOVE = 186 / 80000    # 0.002325
+VOL_MIN_RETURNS = 50
+COINBASE_CANDLES = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
+BLACKOUT_BEFORE, BLACKOUT_AFTER = 30, 210  # same quiet window around opens as the collector
+VOLATILITY_DEADLINE = 3600  # after this many seconds past open, record volatility as missing
 
 DDL = """
 CREATE SCHEMA IF NOT EXISTS research;
@@ -67,7 +84,47 @@ def number(value):
     return value if math.isfinite(value) else None
 
 
-def observation(row):
+def volatility(candles, opened_ts):
+    """Prior-hour volatility from Coinbase 1-minute (start_ts, close) candles.
+
+    Only candles that finished by the open are used: the newest starts one minute before it."""
+    closes = {}
+    for start, close in candles:
+        start, close = int(start), number(close)
+        if opened_ts - 3660 <= start <= opened_ts - 60 and close and close > 0:
+            closes[start] = close
+    returns = [math.log(closes[t] / closes[t - 60])
+               for t in range(opened_ts - 3600, opened_ts - 59, 60)
+               if t in closes and t - 60 in closes]
+    result = {"source": "coinbase_1m_prior_60m", "returns": len(returns), "fraction": None,
+              "dollars_15m": None, "price": closes[max(closes)] if closes else None,
+              "bucket": None, "calm_below": VOL_CALM_BELOW, "choppy_above": VOL_CHOPPY_ABOVE}
+    if len(returns) < VOL_MIN_RETURNS:
+        return result
+    fraction = statistics.stdev(returns) * math.sqrt(15)
+    result.update(fraction=fraction, dollars_15m=fraction * result["price"],
+                  bucket="calm" if fraction < VOL_CALM_BELOW else
+                  "choppy" if fraction > VOL_CHOPPY_ABOVE else "normal")
+    return result
+
+
+def coinbase_candles(opened_ts):
+    """Public, unauthenticated Coinbase candles for the hour before opened_ts."""
+    def iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    query = urlencode({"granularity": 60, "start": iso(opened_ts - 3660), "end": iso(opened_ts - 60)})
+    request = Request(f"{COINBASE_CANDLES}?{query}", headers={"User-Agent": "btc15-paper-research"})
+    with urlopen(request, timeout=10) as response:
+        rows = json.load(response)
+    return [(row[0], row[4]) for row in rows]
+
+
+def in_blackout(now_ts):
+    position = now_ts % 900
+    return position >= 900 - BLACKOUT_BEFORE or position < BLACKOUT_AFTER
+
+
+def observation(row, vol=None):
     (ticker, opened, closed, spot_at, spot, spot_time, quote_at, strike, bid, ask,
      bid_size, ask_size) = row
     spot, strike, bid, ask, bid_size, ask_size = map(
@@ -77,37 +134,55 @@ def observation(row):
               "spot_time": spot_time.isoformat() if spot_time else None,
               "quote_at": quote_at.isoformat() if quote_at else None,
               "spot": spot, "strike": strike, "yes_bid": bid, "yes_ask": ask,
-              "yes_bid_size": bid_size, "yes_ask_size": ask_size, "strategies": {}}
+              "yes_bid_size": bid_size, "yes_ask_size": ask_size, "volatility": vol,
+              "strategies": {}}
     gap = spot - strike if spot is not None and strike is not None and spot > 0 and strike > 0 else None
     result["gap"] = gap
     book_ok = bid is not None and ask is not None and 0 < bid <= ask < 1
 
-    def add_strategy(name, direction, reason, signal_at):
+    def add_strategy(name, direction, reason, signal_at, cap=None):
         quote_after_signal = (quote_at is not None and signal_at is not None
                               and quote_at >= signal_at)
         usable_book = book_ok and quote_after_signal
         price = (ask if direction == "yes" else 1 - bid) if direction and usable_book else None
         size = (ask_size if direction == "yes" else bid_size) if direction and usable_book else None
         executable = price is not None and size is not None and size >= 1
+        above_cap = executable and cap is not None and price > cap + 1e-9
         if direction and not quote_after_signal:
             reason = "missing_quote" if quote_at is None else "quote_precedes_signal"
         elif direction and not book_ok:
             reason = "missing_quote"
         elif direction and not executable:
             reason = "insufficient_displayed_size"
+        elif above_cap:
+            reason = "above_cap"
         result["strategies"][name] = {
             "direction": direction, "observed_ask": price, "displayed_size": size,
-            "simulated_entry": price if executable else None, "skip_reason": reason}
+            "simulated_entry": price if executable and not above_cap else None, "skip_reason": reason}
 
     for name, threshold in GAP_STRATEGIES.items():
         direction = None if gap is None or abs(gap) <= threshold else ("yes" if gap > 0 else "no")
         reason = "missing_signal" if gap is None else "below_threshold" if not direction else None
         add_strategy(name, direction, reason, spot_at)
+    bucket = (vol or {}).get("bucket")
+    for name, (wanted, threshold, cap) in VOL_STRATEGIES.items():
+        direction = None
+        if gap is None:
+            reason = "missing_signal"
+        elif bucket is None:
+            reason = "missing_volatility"
+        elif bucket != wanted:
+            reason = f"volatility_{bucket}"
+        elif abs(gap) < threshold:
+            reason = "below_threshold"
+        else:
+            direction, reason = ("yes" if gap > 0 else "no"), None
+        add_strategy(name, direction, reason, spot_at, cap)
     return result
 
 
-def summarize(rows, started_at):
-    output = {"experiment": EXPERIMENT, "started_at": started_at.isoformat(),
+def summarize(rows, started_at, experiment=EXPERIMENT):
+    output = {"experiment": experiment, "started_at": started_at.isoformat(),
               "observed_markets": len(rows), "strategies": {}, "days_utc": {}}
     output["strategies"] = strategy_summary(rows)
     for day in sorted({payload["open_time"][:10] for payload, _ in rows}):
@@ -119,8 +194,12 @@ def summarize(rows, started_at):
 
 def strategy_summary(rows):
     output = {}
-    for name in STRATEGIES:
-        selected = [(payload["strategies"][name], outcome) for payload, outcome in rows]
+    # Older experiments lack newer arms; report only arms they actually recorded.
+    names = [name for name in STRATEGIES
+             if not rows or any(name in payload["strategies"] for payload, _ in rows)]
+    for name in names:
+        selected = [(payload["strategies"][name], outcome) for payload, outcome in rows
+                    if name in payload["strategies"]]
         signals = sum(item["direction"] is not None for item, _ in selected)
         settled_signals = [(item, outcome) for item, outcome in selected
                            if item["direction"] is not None and outcome in ("yes", "no")]
@@ -190,13 +269,23 @@ def initialize(conn):
         return cur.fetchone()[0]
 
 
-def collect(conn):
+def collect(conn, fetch_candles=coinbase_candles, now=None):
     observations = []
+    now_ts = int(now if now is not None else time.time())
     with conn, conn.cursor() as cur:
         cur.execute(MARKETS_SQL, (EXPERIMENT, EXPERIMENT))
         rows = cur.fetchall()
         for row in rows:
-            data = observation(row)
+            opened_ts = int(row[1].timestamp())
+            vol = None
+            if not in_blackout(now_ts):
+                try:
+                    vol = volatility(fetch_candles(opened_ts), opened_ts)
+                except Exception as exc:  # public endpoint; retry on a later cycle
+                    logging.warning("PAPER VOLATILITY unavailable for %s: %s", row[0], exc)
+            if vol is None and now_ts < opened_ts + VOLATILITY_DEADLINE:
+                continue  # Observations are immutable, so wait rather than record a gap.
+            data = observation(row, vol)
             cur.execute("""INSERT INTO research.paper_observations(experiment,ticker,open_time,payload)
                            VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
                         (EXPERIMENT, row[0], row[1], json.dumps(data, allow_nan=False)))
@@ -204,26 +293,28 @@ def collect(conn):
                 observations.append(data)
     for data in observations:
         logging.info("PAPER OBSERVATION %s", json.dumps(data, allow_nan=False))
-    return len(rows)
+    return len(observations)
 
 
-def report(conn):
+def report(conn, experiment=EXPERIMENT):
     with conn, conn.cursor() as cur:
-        cur.execute("SELECT started_at FROM research.paper_experiments WHERE id=%s", (EXPERIMENT,))
+        cur.execute("SELECT started_at FROM research.paper_experiments WHERE id=%s", (experiment,))
         row = cur.fetchone()
         if not row:
             raise RuntimeError("Paper experiment not initialized")
         start = row[0]
         cur.execute("""SELECT o.payload, m.result FROM research.paper_observations o
                        LEFT JOIN public.markets m ON m.ticker=o.ticker
-                       WHERE o.experiment=%s ORDER BY o.open_time, o.ticker""", (EXPERIMENT,))
-        return summarize(cur.fetchall(), start)
+                       WHERE o.experiment=%s ORDER BY o.open_time, o.ticker""", (experiment,))
+        return summarize(cur.fetchall(), start, experiment)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", action="store_true", help="Print current report and exit")
     parser.add_argument("--once", action="store_true", help="Collect once, report and exit")
+    parser.add_argument("--experiment", default=EXPERIMENT,
+                        help="With --report, show an earlier experiment such as delayed_gap_v3")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     conn = connect()
@@ -232,7 +323,7 @@ def main():
             start = initialize(conn)
             logging.info("PAPER START experiment=%s prospective_start=%s; no orders", EXPERIMENT, start)
         if args.report:
-            print(json.dumps(report(conn), indent=2), flush=True)
+            print(json.dumps(report(conn, args.experiment), indent=2), flush=True)
             return
         interval = int(os.getenv("PAPER_SUMMARY_SECONDS", "3600"))
         last, last_logged = None, None

@@ -9,7 +9,19 @@ try:
 except ImportError:
     pgserver = None
 
-from research.paper import collect, initialize, report
+import time
+
+from research.paper import EXPERIMENT, collect, initialize, report
+
+
+def candles(opened_ts):
+    return [(start, 50000 * (1.0005 if (start // 60) % 2 else 1))
+            for start in range(opened_ts - 3660, opened_ts - 59, 60)]
+
+
+def quiet_now():
+    # Mid-way between quarter-hour opens, outside the Coinbase/Kalshi blackout.
+    return int(time.time()) // 900 * 900 + 400
 
 
 @unittest.skipIf(pgserver is None, "requires pgserver and psycopg2")
@@ -45,12 +57,20 @@ class PaperPostgresTests(unittest.TestCase):
                                     ("KXBTC15M-TEST", opened + timedelta(seconds=59),
                                      opened + timedelta(seconds=59), "KXBTC15M-TEST",
                                      opened + timedelta(seconds=70)))
-                    self.assertEqual(collect(conn), 1)
-                    self.assertEqual(collect(conn), 0)
+                    # During the open blackout nothing is fetched or recorded yet.
+                    blackout = int(time.time()) // 900 * 900 + 60
+                    self.assertEqual(collect(conn, candles, blackout), 0)
+                    self.assertEqual(collect(conn, candles, quiet_now()), 1)
+                    self.assertEqual(collect(conn, candles, quiet_now()), 0)
                     initial = report(conn)
                     self.assertEqual(initial["strategies"]["gap_50"]["settled"], 0)
                     self.assertEqual(initial["strategies"]["gap_50"]["signals"], 1)
                     self.assertEqual(initial["observed_markets"], 1)
+                    self.assertEqual(initial["experiment"], EXPERIMENT)
+                    self.assertIn("normal_vol_gap50_cap70", initial["strategies"])
+                    with conn, conn.cursor() as cur:
+                        cur.execute("SELECT payload->'volatility'->>'bucket' FROM research.paper_observations")
+                        self.assertEqual(cur.fetchone()[0], "normal")
                     with conn, conn.cursor() as cur:
                         cur.execute("SELECT COUNT(*) FROM research.paper_experiments")
                         self.assertEqual(cur.fetchone()[0], 2)
@@ -71,8 +91,14 @@ class PaperPostgresTests(unittest.TestCase):
                                     ("KXBTC15M-GAP", later + timedelta(seconds=59),
                                      later + timedelta(seconds=60), "KXBTC15M-GAP",
                                      later + timedelta(seconds=70)))
-                    self.assertEqual(collect(conn), 1)
+                    def fail(opened_ts):
+                        raise OSError("offline")
+                    self.assertEqual(collect(conn, fail, quiet_now()), 0)  # retried later
+                    late = int(later.timestamp()) + 3600
+                    self.assertEqual(collect(conn, fail, late), 1)  # recorded as missing
                     stats = report(conn)["strategies"]["gap_50"]
+                    vol_stats = report(conn)["strategies"]["normal_vol_gap50_cap70"]
+                    self.assertEqual(vol_stats["skip_reasons"].get("missing_signal"), 1)
                     self.assertEqual(stats["skip_reasons"]["missing_signal"], 1)
                     self.assertEqual(stats["settled"], 1)
                 finally:

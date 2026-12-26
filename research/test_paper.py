@@ -1,10 +1,28 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from research.paper import observation, report_lines, summarize
+from research.paper import (VOL_CALM_BELOW, VOL_CHOPPY_ABOVE, observation, report_lines, summarize,
+                            volatility)
 
 
 OPEN = datetime(2026, 12, 25, tzinfo=timezone.utc)
+OPEN_TS = int(OPEN.timestamp())
+
+
+def candles(step, price=50000.0):
+    """Alternating +/-step log returns for the hour before OPEN."""
+    import math
+    rows, value = [], price
+    for index, start in enumerate(range(OPEN_TS - 3660, OPEN_TS - 59, 60)):
+        if index:
+            value *= math.exp(step if index % 2 else -step)
+        rows.append((start, value))
+    return rows
+
+
+def vol(bucket):
+    step = {"calm": .0002, "normal": .0005, "choppy": .0008}[bucket]
+    return volatility(candles(step), OPEN_TS)
 
 
 def row(spot=50060, strike=50000, bid=.48, ask=.52, bid_size=5, ask_size=4, quote_offset=70):
@@ -48,6 +66,47 @@ class PaperTests(unittest.TestCase):
         self.assertEqual(observation(row(ask_size=.5))["strategies"]["gap_50"]["skip_reason"],
                          "insufficient_displayed_size")
         self.assertIsNone(observation(row(bid=.6, ask=.5))["strategies"]["gap_50"]["simulated_entry"])
+
+    def test_prior_hour_volatility_buckets_without_lookahead(self):
+        self.assertEqual([vol(b)["bucket"] for b in ("calm", "normal", "choppy")],
+                         ["calm", "normal", "choppy"])
+        normal = vol("normal")
+        self.assertEqual(normal["returns"], 60)
+        self.assertLess(VOL_CALM_BELOW, normal["fraction"])
+        self.assertLess(normal["fraction"], VOL_CHOPPY_ABOVE)
+        self.assertAlmostEqual(normal["dollars_15m"], normal["fraction"] * normal["price"])
+        # Candles starting at or after the open have not finished by then and must be ignored.
+        future = candles(.0005) + [(OPEN_TS, 90000), (OPEN_TS + 60, 10000)]
+        self.assertEqual(volatility(future, OPEN_TS), normal)
+        self.assertIsNone(volatility(candles(.0005)[:40], OPEN_TS)["bucket"])
+
+    def test_volatility_arms_require_bucket_inclusive_gap_and_cap(self):
+        arms = observation(row(spot=50050), vol("normal"))["strategies"]
+        self.assertEqual(arms["normal_vol_gap50_cap70"]["simulated_entry"], .52)
+        self.assertIsNone(arms["gap_50"]["direction"])  # existing arms stay strict
+        self.assertEqual(arms["choppy_vol_gap75_cap70"]["skip_reason"], "volatility_normal")
+        capped = observation(row(spot=50060, bid=.70, ask=.71), vol("normal"))["strategies"]
+        self.assertEqual(capped["normal_vol_gap50_cap70"]["skip_reason"], "above_cap")
+        self.assertIsNone(capped["normal_vol_gap50_cap70"]["simulated_entry"])
+        at_cap = observation(row(spot=50060, bid=.69, ask=.70), vol("normal"))["strategies"]
+        self.assertEqual(at_cap["normal_vol_gap50_cap70"]["simulated_entry"], .70)
+        choppy = observation(row(spot=49925, bid=.40, ask=.42), vol("choppy"))
+        self.assertEqual(choppy["strategies"]["choppy_vol_gap75_cap70"]["direction"], "no")
+        self.assertAlmostEqual(choppy["strategies"]["choppy_vol_gap75_cap70"]["simulated_entry"], .60)
+        self.assertEqual(observation(row(spot=49926), vol("choppy"))["strategies"]
+                         ["choppy_vol_gap75_cap70"]["skip_reason"], "below_threshold")
+        self.assertEqual(choppy["volatility"]["bucket"], "choppy")
+        missing = observation(row(spot=50100))["strategies"]["normal_vol_gap50_cap70"]
+        self.assertEqual(missing["skip_reason"], "missing_volatility")
+
+    def test_earlier_experiment_payloads_report_only_their_arms(self):
+        old = observation(row())
+        for name in ("normal_vol_gap50_cap70", "choppy_vol_gap75_cap70"):
+            del old["strategies"][name]
+        summary = summarize([(old, "yes")], OPEN, "delayed_gap_v3")
+        self.assertEqual(summary["experiment"], "delayed_gap_v3")
+        self.assertNotIn("normal_vol_gap50_cap70", summary["strategies"])
+        self.assertEqual(summary["strategies"]["gap_50"]["wins"], 1)
 
     def test_pending_settlement_and_fee_adjusted_summary(self):
         yes = observation(row())

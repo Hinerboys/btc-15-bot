@@ -5,10 +5,12 @@
 This is a **separate, research-only worker**. It reads the live bot's existing
 `public.markets` and `public.snapshots` and writes only
 `research.paper_experiments` and `research.paper_observations`. It submits no
-orders, makes no market API requests, and does not change the live bot's
+orders, makes no Kalshi requests, and does not change the live bot's
 settings or tables. It needs the live bot's snapshot capture to stay enabled.
 Database reads still share resources with the live service; use one replica and
-stop this worker if there is contention.
+stop this worker if there is contention. Its only outside request is one public,
+unauthenticated Coinbase 1-minute candle request per market (the hour before
+open), made outside the :14:30-:18:30-style open blackout used by the collector.
 
 1. Create a new empty Railway service, **BTC Paper Comparison**. Before connecting
    the GitHub source, set its custom start command to `python -m research.paper`.
@@ -20,10 +22,11 @@ stop this worker if there is contention.
    keep one replica, and deploy the paper service only. Set a restart-on-failure
    policy so a transient database failure is visible and the worker can restart.
    Do not redeploy or reconfigure the live bot or existing research services.
-4. The `PAPER START` log shows the persisted UTC experiment start. Version 3
-   uses experiment ID `delayed_gap_v3`; it starts a fresh prospective sample
-   when first deployed, while earlier v1/v2 results remain stored.
-   Only markets opening **after the v3 start** are included, even on restart;
+4. The `PAPER START` log shows the persisted UTC experiment start. Version 4
+   uses experiment ID `delayed_gap_v4`; it starts a fresh prospective sample
+   when first deployed, while earlier v1/v2/v3 results remain stored (see
+   `python -m research.paper --report --experiment delayed_gap_v3`).
+   Only markets opening **after the v4 start** are included, even on restart;
    existing history is never retrospectively included. After each market has
    been open three minutes the worker records one immutable observation per market and prints
    `PAPER OBSERVATION`. When the totals change, at most once an hour
@@ -38,9 +41,28 @@ stop this worker if there is contention.
    including any newly recorded markets since the first start; it does not
    create a fresh holdout.
 
-The frozen rules compare absolute spot/strike gaps strictly greater than $15,
+The frozen gap rules compare absolute spot/strike gaps strictly greater than $15,
 $25, $35, $50, $62.50 and $65. Positive gaps select YES, negative gaps NO.
 Mastermind is no longer evaluated.
+
+Version 4 adds two prior-hour volatility arms, using inclusive gaps like the
+live bot and a 70c maximum entry (`above_cap` skip otherwise):
+
+| Arm | Volatility bucket | Gap |
+|---|---|---|
+| `normal_vol_gap50_cap70` | normal | >= $50 |
+| `choppy_vol_gap75_cap70` | choppy | >= $75 |
+
+Volatility = sample stdev of the 60 one-minute Coinbase log returns in the hour
+before open, times sqrt(15): the typical 15-minute move as a fraction of price.
+Only candles finished by the open are used (the newest starts one minute before
+it); at least 50 returns are required. Buckets: calm below 0.0014875, normal
+0.0014875-0.002325, choppy above 0.002325. These are the research cut-offs of
+$119 and $186 at BTC $80,000, converted to fractions so they scale with price
+(about $74 and $116 at $50,000); they were not re-fitted. Each observation stores
+`volatility` (fraction, dollars_15m, price, returns, bucket). If Coinbase is
+unavailable the worker retries on later cycles and, one hour after open, records
+the market with `missing_volatility`.
 
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
