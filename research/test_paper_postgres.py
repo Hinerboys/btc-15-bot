@@ -11,7 +11,7 @@ except ImportError:
 
 import time
 
-from research.paper import EXPERIMENT, collect, initialize, report
+from research.paper import EXPERIMENT, capture_minute3, collect, initialize, report
 
 
 def candles(opened_ts):
@@ -96,6 +96,28 @@ class PaperPostgresTests(unittest.TestCase):
                     self.assertEqual(collect(conn, fail, quiet_now()), 0)  # retried later
                     late = int(later.timestamp()) + 3600
                     self.assertEqual(collect(conn, fail, late), 1)  # recorded as missing
+                    # The worker's own +180s capture feeds the minute-3 arm.
+                    later_ts = int(later.timestamp())
+                    ticks = iter([later_ts + 180.2, later_ts + 180.4, later_ts + 180.5, later_ts + 180.9])
+                    spot_time = (later + timedelta(seconds=180)).isoformat()
+                    stored = capture_minute3(conn, later_ts, clock=lambda: next(ticks),
+                                             fetch_spot=lambda: (50040.0, spot_time),
+                                             fetch_book=lambda ticker: {"yes_bid": .6, "yes_ask": .66,
+                                                                        "yes_bid_size": 2, "yes_ask_size": 3})
+                    self.assertTrue(stored)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("SELECT payload->>'book_at_s' FROM research.paper_captures WHERE ticker='KXBTC15M-GAP'")
+                        self.assertEqual(float(cur.fetchone()[0]), 180.7)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("DELETE FROM research.paper_observations WHERE ticker='KXBTC15M-GAP'")
+                    self.assertEqual(collect(conn, candles, late), 1)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("""SELECT payload->'minute3'->>'gap'
+                                       FROM research.paper_observations WHERE ticker='KXBTC15M-GAP'""")
+                        self.assertEqual(cur.fetchone()[0], "40.0")
+                    with conn, conn.cursor() as cur:
+                        cur.execute("DELETE FROM research.paper_observations WHERE ticker='KXBTC15M-GAP'")
+                    self.assertEqual(collect(conn, fail, late), 1)
                     stats = report(conn)["strategies"]["gap_50"]
                     vol_stats = report(conn)["strategies"]["normal_vol_gap50_cap70"]
                     self.assertEqual(vol_stats["skip_reasons"].get("missing_signal"), 1)

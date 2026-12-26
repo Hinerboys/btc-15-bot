@@ -45,7 +45,7 @@ The frozen gap rules compare absolute spot/strike gaps strictly greater than $15
 $25, $35, $50, $62.50 and $65. Positive gaps select YES, negative gaps NO.
 Mastermind is no longer evaluated.
 
-Version 4 adds two prior-hour volatility arms, using inclusive gaps like the
+Version 4 adds prior-hour volatility arms, using inclusive gaps like the
 live bot and a 70c maximum entry (`above_cap` skip otherwise):
 
 | Arm | Volatility bucket | Gap |
@@ -63,6 +63,20 @@ $119 and $186 at BTC $80,000, converted to fractions so they scale with price
 `volatility` (fraction, dollars_15m, price, returns, bucket). If Coinbase is
 unavailable the worker retries on later cycles and, one hour after open, records
 the market with `missing_volatility`.
+
+`calm_vol_gap35_min3_cap70` decides at minute 3: calm bucket, inclusive
+|gap| >= $35 using spot at open+180 s, entry = the chosen side's ask at about
+open+180 s, at most 70c (`above_cap`), displayed size >= 1. The live bot only
+snapshots up to +120 s, so the paper worker makes its own capture: between
++180 s and +200 s it sends one public Coinbase ticker request, then one public
+Kalshi orderbook request (read host), and stores them in
+`research.paper_captures`. This is the worker's only exception to the open
+blackout: two unauthenticated requests per market, after the live bot's capture
+window. The capture is usable only if the spot was received and the book read
+within 180–185 s, the book after the spot, and the Coinbase trade at most 5 s
+old (the same 5-second tolerance as the 70–75 s quote). Otherwise the arm
+records `missing_capture` or `stale_capture`. Each observation stores the
+decision time, spot, spot time, strike, gap and quote under `minute3`.
 
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,

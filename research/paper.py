@@ -18,7 +18,13 @@ GAP_STRATEGIES = {"gap_15": 15, "gap_25": 25, "gap_35": 35,
 # Prior-hour volatility arms: (bucket, inclusive |gap| dollars, maximum entry price).
 VOL_STRATEGIES = {"normal_vol_gap50_cap70": ("normal", 50, .70),
                   "choppy_vol_gap75_cap70": ("choppy", 75, .70)}
-STRATEGIES = tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES)
+# Minute-3 arms decide from the worker's own spot+book capture at open+180s.
+MINUTE3_STRATEGIES = {"calm_vol_gap35_min3_cap70": ("calm", 35, .70)}
+STRATEGIES = tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES) + tuple(MINUTE3_STRATEGIES)
+MINUTE3_AT, MINUTE3_TOLERANCE = 180, 5  # same 5-second freshness window as the 70-75s quote
+MINUTE3_WINDOW_END = 200  # stop trying to capture this many seconds after open
+KALSHI_READ = "https://external-api-read.kalshi.com/trade-api/v2"
+COINBASE_TICKER = "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
 
 # Typical 15-minute move as a fraction of price: stdev(1-minute log returns over the 60 minutes
 # before open) * sqrt(15). Cut-offs are the research buckets ($119 and $186 at BTC $80,000)
@@ -41,12 +47,17 @@ CREATE TABLE IF NOT EXISTS research.paper_observations (
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   payload jsonb NOT NULL, PRIMARY KEY (experiment, ticker)
 );
+CREATE TABLE IF NOT EXISTS research.paper_captures (
+  ticker text PRIMARY KEY, open_time timestamptz NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(), payload jsonb NOT NULL
+);
 """
 
 MARKETS_SQL = """
 SELECT m.ticker, m.open_time, m.close_time,
        p.captured_at, p.spot, p.spot_time,
-       q.captured_at, p.strike, q.yes_bid, q.yes_ask, q.yes_bid_size, q.yes_ask_size
+       q.captured_at, p.strike, q.yes_bid, q.yes_ask, q.yes_bid_size, q.yes_ask_size,
+       k.strike, c.payload
 FROM public.markets m
 LEFT JOIN LATERAL (
   SELECT captured_at, spot, spot_time, strike FROM public.snapshots
@@ -67,6 +78,12 @@ LEFT JOIN LATERAL (
     AND captured_at <= m.open_time + interval '75 seconds'
   ORDER BY captured_at LIMIT 1
 ) q ON true
+LEFT JOIN LATERAL (
+  SELECT strike FROM public.snapshots
+  WHERE ticker=m.ticker AND strike IS NOT NULL AND strike > 0
+  ORDER BY captured_at LIMIT 1
+) k ON true
+LEFT JOIN research.paper_captures c ON c.ticker=m.ticker
 WHERE m.ticker LIKE 'KXBTC15M-%%'
   AND m.open_time >= (SELECT started_at FROM research.paper_experiments WHERE id=%s)
   AND m.open_time + interval '180 seconds' <= clock_timestamp()
@@ -119,6 +136,101 @@ def coinbase_candles(opened_ts):
     return [(row[0], row[4]) for row in rows]
 
 
+def http_json(url, timeout=5):
+    request = Request(url, headers={"User-Agent": "btc15-paper-research"})
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def fetch_spot_now():
+    """Latest Coinbase BTC-USD trade: (price, ISO trade time)."""
+    data = http_json(COINBASE_TICKER)
+    return float(data["price"]), data["time"]
+
+
+def best_level(levels):
+    """Highest-priced (dollars, size) bid with size > 0 from Kalshi's [[price, size], ...] strings."""
+    usable = [(float(price), float(size)) for price, size in levels or [] if float(size) > 0]
+    return max(usable) if usable else (None, None)
+
+
+def fetch_book_now(ticker):
+    """Public Kalshi order-book top: yes_bid, yes_ask (= 1 - best NO bid) and displayed sizes."""
+    book = http_json(f"{KALSHI_READ}/markets/{ticker}/orderbook")["orderbook_fp"]
+    yes_bid, yes_bid_size = best_level(book.get("yes_dollars"))
+    no_bid, no_bid_size = best_level(book.get("no_dollars"))
+    return {"yes_bid": yes_bid, "yes_bid_size": yes_bid_size,
+            "yes_ask": None if no_bid is None else round(1 - no_bid, 6), "yes_ask_size": no_bid_size}
+
+
+def market_ticker(opened_ts):
+    """KXBTC15M ticker named for the close time in US Eastern, e.g. KXBTC15M-26DEC241045-45."""
+    from zoneinfo import ZoneInfo
+    close = datetime.fromtimestamp(opened_ts + 900, timezone.utc).astimezone(ZoneInfo("America/New_York"))
+    months = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+    return "KXBTC15M-%02d%s%02d%02d%02d-%02d" % (close.year % 100, months[close.month - 1], close.day,
+                                                 close.hour, close.minute, close.minute)
+
+
+def capture_minute3(conn, opened_ts, clock=time.time, fetch_spot=fetch_spot_now, fetch_book=fetch_book_now):
+    """One spot then one book request for the market that opened at opened_ts. Returns True once stored.
+
+    This is the paper worker's only request inside the open blackout: two public requests per market,
+    after the live bot's own capture window (which ends at +120s)."""
+    opened = datetime.fromtimestamp(opened_ts, timezone.utc)
+    with conn, conn.cursor() as cur:
+        cur.execute("""SELECT ticker FROM public.markets
+                       WHERE open_time BETWEEN %s - interval '2 seconds' AND %s + interval '2 seconds'
+                         AND ticker LIKE 'KXBTC15M-%%' ORDER BY open_time LIMIT 1""", (opened, opened))
+        found = cur.fetchone()
+        ticker = found[0] if found else market_ticker(opened_ts)
+        cur.execute("SELECT 1 FROM research.paper_captures WHERE ticker=%s", (ticker,))
+        if cur.fetchone():
+            return True
+    spot_sent = clock()
+    spot, spot_time = fetch_spot()
+    spot_received = clock()
+    book_sent = clock()
+    book = fetch_book(ticker)
+    book_at = (book_sent + clock()) / 2
+    payload = {"ticker": ticker, "source": "coinbase_ticker+kalshi_orderbook",
+               "spot": spot, "spot_time": spot_time,
+               "spot_requested_s": round(spot_sent - opened_ts, 3),
+               "spot_received_s": round(spot_received - opened_ts, 3),
+               "book_at_s": round(book_at - opened_ts, 3), **book}
+    with conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO research.paper_captures(ticker, open_time, payload)
+                       VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
+                    (ticker, opened, json.dumps(payload, allow_nan=False)))
+    logging.info("PAPER MINUTE3 CAPTURE %s spot=%s yes_bid=%s yes_ask=%s at=+%ss", ticker, spot,
+                 book["yes_bid"], book["yes_ask"], payload["book_at_s"])
+    return True
+
+
+def minute3_decision(capture, strike, opened):
+    """The +180s decision inputs from a stored capture, or a reason they are unusable."""
+    if not capture:
+        return None, "missing_capture"
+    spot, bid, ask = (number(capture.get(k)) for k in ("spot", "yes_bid", "yes_ask"))
+    received, book_at = capture.get("spot_received_s"), capture.get("book_at_s")
+    try:
+        traded = datetime.fromisoformat(capture["spot_time"].replace("Z", "+00:00"))
+        spot_age = opened.timestamp() + received - traded.timestamp()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        spot_age = None
+    low, high = MINUTE3_AT, MINUTE3_AT + MINUTE3_TOLERANCE
+    fresh = (received is not None and book_at is not None and low <= received <= high
+             and low <= book_at <= high and book_at >= received
+             and spot_age is not None and -2 <= spot_age <= MINUTE3_TOLERANCE)  # 2s clock-skew allowance
+    gap = spot - strike if spot and strike and spot > 0 and strike > 0 else None
+    decision = {"decision_s": book_at, "spot": spot, "spot_time": capture.get("spot_time"),
+                "spot_age_s": None if spot_age is None else round(spot_age, 3), "strike": strike,
+                "gap": gap, "yes_bid": bid, "yes_ask": ask,
+                "yes_bid_size": number(capture.get("yes_bid_size")),
+                "yes_ask_size": number(capture.get("yes_ask_size")), "fresh": fresh}
+    return decision, None if fresh else "stale_capture"
+
+
 def in_blackout(now_ts):
     position = now_ts % 900
     return position >= 900 - BLACKOUT_BEFORE or position < BLACKOUT_AFTER
@@ -126,7 +238,8 @@ def in_blackout(now_ts):
 
 def observation(row, vol=None):
     (ticker, opened, closed, spot_at, spot, spot_time, quote_at, strike, bid, ask,
-     bid_size, ask_size) = row
+     bid_size, ask_size, *extra) = row
+    any_strike, capture = (extra + [None, None])[:2]
     spot, strike, bid, ask, bid_size, ask_size = map(
         number, (spot, strike, bid, ask, bid_size, ask_size))
     result = {"ticker": ticker, "open_time": opened.isoformat(), "close_time": closed.isoformat(),
@@ -178,6 +291,36 @@ def observation(row, vol=None):
         else:
             direction, reason = ("yes" if gap > 0 else "no"), None
         add_strategy(name, direction, reason, spot_at, cap)
+    minute3, problem = minute3_decision(capture, number(any_strike), opened)
+    result["minute3"] = minute3
+    for name, (wanted, threshold, cap) in MINUTE3_STRATEGIES.items():
+        direction, reason, price, size = None, None, None, None
+        gap3 = minute3["gap"] if minute3 else None
+        if problem:
+            reason = problem
+        elif gap3 is None:
+            reason = "missing_signal"
+        elif bucket is None:
+            reason = "missing_volatility"
+        elif bucket != wanted:
+            reason = f"volatility_{bucket}"
+        elif abs(gap3) < threshold:
+            reason = "below_threshold"
+        else:
+            direction = "yes" if gap3 > 0 else "no"
+            b, a = minute3["yes_bid"], minute3["yes_ask"]
+            if b is None or a is None or not 0 < b <= a < 1:
+                reason = "missing_quote"
+            else:
+                price = a if direction == "yes" else round(1 - b, 6)
+                size = minute3["yes_ask_size"] if direction == "yes" else minute3["yes_bid_size"]
+                if size is None or size < 1:
+                    reason = "insufficient_displayed_size"
+                elif price > cap + 1e-9:
+                    reason = "above_cap"
+        result["strategies"][name] = {
+            "direction": direction, "observed_ask": price, "displayed_size": size,
+            "simulated_entry": price if direction and reason is None else None, "skip_reason": reason}
     return result
 
 
@@ -277,6 +420,8 @@ def collect(conn, fetch_candles=coinbase_candles, now=None):
         rows = cur.fetchall()
         for row in rows:
             opened_ts = int(row[1].timestamp())
+            if row[-1] is None and now_ts < opened_ts + MINUTE3_WINDOW_END:
+                continue  # the +180s capture may still be written
             vol = None
             if not in_blackout(now_ts):
                 try:
@@ -327,18 +472,35 @@ def main():
             return
         interval = int(os.getenv("PAPER_SUMMARY_SECONDS", "3600"))
         last, last_logged = None, None
+        next_collect, captured = 0.0, set()
         while True:
-            collect(conn)
-            lines = report_lines(report(conn))
-            # Changed summaries are logged at most once per interval to fit Railway log exports.
-            if lines != last and (last_logged is None or args.once
-                                  or time.monotonic()-last_logged >= interval):
-                for line in lines:
-                    logging.info("%s", line)
-                last, last_logged = lines, time.monotonic()
+            now = time.time()
+            opened = int(now) // 900 * 900
+            if (not args.once and opened not in captured
+                    and MINUTE3_AT <= now - opened < MINUTE3_WINDOW_END):
+                try:
+                    if capture_minute3(conn, opened):
+                        captured.add(opened)
+                except Exception as exc:  # retried until the window closes
+                    logging.warning("PAPER MINUTE3 CAPTURE failed: %s", exc)
+            if now >= next_collect:
+                collect(conn)
+                lines = report_lines(report(conn))
+                # Changed summaries are logged at most once per interval to fit Railway log exports.
+                if lines != last and (last_logged is None or args.once
+                                      or time.monotonic()-last_logged >= interval):
+                    for line in lines:
+                        logging.info("%s", line)
+                    last, last_logged = lines, time.monotonic()
+                next_collect = time.time() + 120
             if args.once:
                 break
-            time.sleep(120)
+            capture_at = opened + MINUTE3_AT
+            if opened in captured or time.time() >= opened + MINUTE3_WINDOW_END:
+                capture_at += 900
+            elif time.time() >= capture_at:
+                capture_at = time.time() + 1  # retry inside the window
+            time.sleep(max(.2, min(next_collect, capture_at) - time.time()))
     finally:
         conn.close()
 

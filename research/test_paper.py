@@ -31,7 +31,42 @@ def row(spot=50060, strike=50000, bid=.48, ask=.52, bid_size=5, ask_size=4, quot
             OPEN + timedelta(seconds=quote_offset), strike, bid, ask, bid_size, ask_size)
 
 
+def capture(spot=50040, bid=.6, ask=.66, received=181, book=182, age=1, bid_size=2, ask_size=3):
+    traded = OPEN + timedelta(seconds=received - age)
+    return {"spot": spot, "spot_time": traded.isoformat().replace("+00:00", "Z"),
+            "spot_received_s": received, "book_at_s": book, "yes_bid": bid, "yes_ask": ask,
+            "yes_bid_size": bid_size, "yes_ask_size": ask_size}
+
+
+def minute3(cap, strike=50000):
+    return row() + (strike, cap)
+
+
 class PaperTests(unittest.TestCase):
+    def test_minute3_calm_arm(self):
+        name = "calm_vol_gap35_min3_cap70"
+        data = observation(minute3(capture()), vol("calm"))
+        arm = data["strategies"][name]
+        self.assertEqual((arm["direction"], arm["simulated_entry"], arm["skip_reason"]), ("yes", .66, None))
+        self.assertEqual(data["minute3"]["gap"], 40)
+        self.assertEqual(data["minute3"]["decision_s"], 182)
+        self.assertEqual(observation(minute3(capture(spot=50035)), vol("calm"))["strategies"][name]["direction"],
+                         "yes")  # inclusive
+        def reason(cap, bucket="calm"):
+            return observation(minute3(cap), vol(bucket))["strategies"][name]["skip_reason"]
+        self.assertEqual(reason(capture(spot=50034.99)), "below_threshold")
+        self.assertEqual(reason(capture(ask=.71)), "above_cap")
+        self.assertEqual(reason(capture(), "normal"), "volatility_normal")
+        self.assertEqual(reason(None), "missing_capture")
+        self.assertEqual(reason(capture(received=176, book=177)), "stale_capture")
+        self.assertEqual(reason(capture(age=8)), "stale_capture")
+        self.assertEqual(reason(capture(book=180.5)), "stale_capture")  # quote before spot
+        self.assertEqual(reason(capture(ask_size=0)), "insufficient_displayed_size")
+        down = observation(minute3(capture(spot=49950, bid=.35, ask=.4)), vol("calm"))["strategies"][name]
+        self.assertEqual(down["direction"], "no")
+        self.assertAlmostEqual(down["simulated_entry"], .65)
+        self.assertEqual(observation(row(), vol("calm"))["strategies"][name]["skip_reason"], "missing_capture")
+
     def test_gap_thresholds_and_side_specific_book(self):
         data = observation(row())
         self.assertEqual(data["strategies"]["gap_50"]["direction"], "yes")
