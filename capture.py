@@ -71,14 +71,16 @@ class Capture:
     """Polls one market after another. Every dependency is injectable so tests can drive it with a fake clock."""
 
     def __init__(self, clock=feeds.CLOCK, sleep=None, resolve=feeds.resolve_market, fetch_book=feeds.fetch_orderbook,
-                 fetch_spot=feeds.fetch_spot, fetch_market=feeds.kalshi_market, db=store):
+                 fetch_spot=feeds.fetch_spot, fetch_market=feeds.kalshi_market, db=store, path=False):
         self.clock = clock
+        self.path = path  # also poll slowly from the end of the open window to just before the close
         self._stop = threading.Event()
         self.sleep = sleep or self._stop.wait
         self.resolve, self.fetch_book, self.fetch_spot, self.fetch_market, self.db = (
             resolve, fetch_book, fetch_spot, fetch_market, db)
         self._conn = None
         self._buffer = deque(maxlen=cfg.CAPTURE_BUFFER_MAX)
+        self._path_buffer = deque(maxlen=cfg.CAPTURE_BUFFER_MAX)
         self._last_flush = 0.0
         self._retry_at = 0.0
 
@@ -113,6 +115,8 @@ class Capture:
             LOG.warning("capture database not reachable yet | %s: %s", type(exc).__name__, exc)
         try:
             self._tick_loop(st)
+            if self.path:
+                self._tick_loop(st, st.end, st.opened + cfg.CAPTURE_PATH_END_S, "path")
         finally:
             self._finish(st)
 
@@ -140,18 +144,20 @@ class Capture:
             LOG.warning("skip log write failed | %s: %s", type(exc).__name__, exc)
         return None
 
-    def _tick_loop(self, st):
+    def _tick_loop(self, st, start=None, end=None, kind="open"):
         def gap(t):
-            return interval_after(t - st.opened)
+            return cfg.CAPTURE_PATH_INTERVAL_S if kind == "path" else interval_after(t - st.opened)
 
-        t, now = st.start, self.clock.epoch()
+        start = st.start if start is None else start
+        end = st.end if end is None else end
+        t, now = start, self.clock.epoch()
         while t < now:  # joined late: skip the slots that are already gone
             t += gap(t)
-        while t < st.end:
+        while t < end:
             if not self._wait_until(t):
                 return
             try:
-                self._tick(st)
+                self._tick(st, kind)
             except Exception:
                 LOG.exception("capture tick failed | %s", st.ticker)
             now = self.clock.epoch()
@@ -159,7 +165,7 @@ class Capture:
             while t <= now:  # a slow poll skips slots rather than catching up with a burst
                 t += gap(t)
 
-    def _tick(self, st):
+    def _tick(self, st, kind="open"):
         began = self.clock.epoch()
         problems = []
         if began >= st.next_spot:  # Coinbase's ticker is cached for about a second, so poll it at most that often
@@ -180,10 +186,13 @@ class Capture:
         captured = book.captured_at if book is not None else utc(self.clock.epoch())
         if st.first_book_s is None and book is not None and (book.yes_bids or book.no_bids):
             st.first_book_s = captured.timestamp() - st.opened
-        row = snapshot_row(st.ticker, "open", utc(st.opened), captured, book, st.spot, st.strike,
+        row = snapshot_row(st.ticker, kind, utc(st.opened), captured, book, st.spot, st.strike,
                            "; ".join(problems)[:500] or None)
-        self._buffer.append(row)
-        st.rows += 1
+        if kind == "path":
+            self._path_buffer.append(row)
+        else:
+            self._buffer.append(row)
+            st.rows += 1
         self._flush()
 
     def _poll_strike(self, st, now):
@@ -200,24 +209,30 @@ class Capture:
 
     def _flush(self, force=False):
         """Write buffered rows in small batches. Returns True when nothing is left unsaved."""
-        if not self._buffer:
+        if not self._buffer and not self._path_buffer:
             return True
         now = self.clock.epoch()
-        if not force and (now < self._retry_at or (len(self._buffer) < cfg.CAPTURE_FLUSH_ROWS
+        if not force and (now < self._retry_at or (len(self._buffer) + len(self._path_buffer) < cfg.CAPTURE_FLUSH_ROWS
                                                     and now - self._last_flush < cfg.CAPTURE_FLUSH_S)):
             return False
-        rows = list(self._buffer)
-        try:
-            self._db_call(self.db.save_snapshots, rows)
-        except Exception as exc:  # keep the rows and try again later; polling must never wait on the database
-            self._drop_conn()
-            self._retry_at = now + cfg.CAPTURE_DB_RETRY_S
-            LOG.warning("snapshot write failed, %d rows kept | %s: %s", len(rows), type(exc).__name__, exc)
-            return False
-        for _ in rows:
-            self._buffer.popleft()
+        for buffer, save in ((self._buffer, self.db.save_snapshots), (self._path_buffer, self._save_path)):
+            rows = list(buffer)
+            if not rows:
+                continue
+            try:
+                self._db_call(save, rows)
+            except Exception as exc:  # keep the rows and try again later; polling must never wait on the database
+                self._drop_conn()
+                self._retry_at = now + cfg.CAPTURE_DB_RETRY_S
+                LOG.warning("snapshot write failed, %d rows kept | %s: %s", len(rows), type(exc).__name__, exc)
+                return False
+            for _ in rows:
+                buffer.popleft()
         self._last_flush = now
-        return not self._buffer
+        return True
+
+    def _save_path(self, conn, rows):
+        return self.db.save_path_snapshots(conn, rows)
 
     def _finish(self, st):
         saved = self._flush(force=True)
@@ -227,7 +242,7 @@ class Capture:
             except Exception as exc:
                 self._drop_conn()
                 LOG.warning("strike backfill failed | %s | %s: %s", st.ticker, type(exc).__name__, exc)
-        unsaved = len(self._buffer)
+        unsaved = len(self._buffer) + len(self._path_buffer)
         self._drop_conn()  # one connection per window: nothing sits idle for the 13 minutes in between
         LOG.info("capture | %s | rows %d | book errors %d | first book %s | strike seen %s | unsaved %d",
                  st.ticker, st.rows, st.book_errors,
@@ -259,6 +274,7 @@ class Capture:
 
 def start(**kwargs):
     """Run the capture loop in a daemon thread. Returns (capture, thread); capture.stop() ends it."""
+    kwargs.setdefault("path", cfg.CAPTURE_PATH_ENABLED)
     capture = Capture(**kwargs)
     thread = threading.Thread(target=capture.run_forever, name="capture", daemon=True)
     thread.start()

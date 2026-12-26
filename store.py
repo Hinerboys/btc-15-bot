@@ -95,6 +95,27 @@ CREATE TABLE IF NOT EXISTS snapshots (
     error TEXT,
     UNIQUE (ticker, kind, captured_at)
 );
+CREATE TABLE IF NOT EXISTS path_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    captured_at TIMESTAMPTZ NOT NULL,
+    seconds_from_open NUMERIC(10,3),
+    yes_bid NUMERIC(8,4),
+    yes_bid_size NUMERIC(20,2),
+    yes_ask NUMERIC(8,4),
+    yes_ask_size NUMERIC(20,2),
+    spread NUMERIC(8,4),
+    depth JSONB,
+    book_ms NUMERIC(10,1),
+    spot NUMERIC(20,4),
+    spot_time TIMESTAMPTZ,
+    spot_age_s NUMERIC(12,3),
+    strike NUMERIC(20,4),
+    strike_known BOOLEAN NOT NULL DEFAULT FALSE,
+    strike_distance NUMERIC(20,4),
+    error TEXT,
+    UNIQUE (ticker, captured_at)
+);
 CREATE TABLE IF NOT EXISTS model_versions (
     version TEXT PRIMARY KEY,
     label TEXT,
@@ -239,6 +260,18 @@ def save_snapshots(conn, rows):
     with conn, conn.cursor() as cur:
         execute_values(cur, "INSERT INTO snapshots (%s) VALUES %%s ON CONFLICT (ticker, kind, captured_at) DO NOTHING"
                        % ", ".join(SNAPSHOT_COLUMNS), values)
+
+
+def save_path_snapshots(conn, rows):
+    """Insert path rows (same columns as snapshots, minus kind): the slow poll from the end of the open window to the
+    close. Replays are ignored."""
+    if not rows:
+        return
+    columns = [c for c in SNAPSHOT_COLUMNS if c != "kind"]
+    values = [tuple(Json(r[c]) if c == "depth" and r.get(c) is not None else r.get(c) for c in columns) for r in rows]
+    with conn, conn.cursor() as cur:
+        execute_values(cur, "INSERT INTO path_snapshots (%s) VALUES %%s ON CONFLICT (ticker, captured_at) DO NOTHING"
+                       % ", ".join(columns), values)
 
 
 def backfill_snapshot_strike(conn, ticker, strike):
