@@ -6,8 +6,15 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from research.backfill import (
-    PublicClient, connect, market_history, coinbase_history, quotes_history, set_state, state, timestamp,
+    PublicClient, connect, market_history, coinbase_history, quote_prices, quotes_history, repair_quotes,
+    set_state, state, timestamp,
 )
+from research.features import build_rows
+from research.postgres import repaired_quote
+from research.test_features import fixture
+
+# Shape observed in research.opening_quotes: decimal-dollar strings in close, no close_dollars.
+REAL_RAW = {"end_period_ts": 0, "yes_bid": {"close": "0.3900"}, "yes_ask": {"close": "0.4000"}}
 
 
 class BackfillTests(unittest.TestCase):
@@ -35,6 +42,29 @@ class BackfillTests(unittest.TestCase):
                              [(0.48, 0.52), (0.49, 0.51)])
             self.assertEqual(json.loads(rows[0]["raw"])["yes_ask"]["close_dollars"], "0.5200")
             self.assertEqual(state(db, "quote300:KXBTC15M-TEST"), "DONE")
+            db.close()
+
+    def test_decimal_dollar_close_strings_are_not_divided_again(self):
+        self.assertEqual(quote_prices(REAL_RAW), (0.39, 0.40))
+        self.assertEqual(quote_prices(json.dumps(REAL_RAW)), (0.39, 0.40))
+        self.assertEqual(quote_prices({"yes_bid": {"close": 39}, "yes_ask": {"close": "40"}}),
+                         (0.39, 0.40))
+        bad = {"ticker": "T", "end_ts": 60, "yes_bid": .0039, "yes_ask": .004,
+               "raw": json.dumps(REAL_RAW)}
+        self.assertEqual((repaired_quote(bad)["yes_bid"], repaired_quote(bad)["yes_ask"]), (.39, .40))
+
+    def test_wrong_stored_prices_are_repaired_and_used_by_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = connect(Path(tmp) / "history.sqlite")
+            opening = fixture(db)
+            db.execute("INSERT INTO quotes VALUES ('KXBTC15M-A',?,.0039,.004,?)",
+                       (opening+60, json.dumps(REAL_RAW)))
+            row = next(r for r in build_rows(db, offset=70) if r["ticker"] == "KXBTC15M-A")
+            self.assertEqual((row["yes_ask"], row["no_ask"]), (.40, .61))
+            self.assertEqual(repair_quotes(db), 1)
+            self.assertEqual(repair_quotes(db), 0)
+            self.assertEqual(tuple(db.execute("SELECT yes_bid,yes_ask FROM quotes").fetchone()),
+                             (.39, .40))
             db.close()
 
     def test_old_180s_quotes_are_refetched_once_with_300s_window(self):

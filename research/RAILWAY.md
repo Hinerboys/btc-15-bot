@@ -267,6 +267,26 @@ opening report. Exported charts are SVG files. The DB artifacts survive service
 restarts; the export directory on the service is ephemeral. No web server,
 public unauthenticated dashboard, or laptop running continuously is required.
 
+## One-off studies from the service console
+
+Both commands are read-only: they copy the saved history from Postgres into a temporary
+file, make no Kalshi/Coinbase requests and place no orders. Run them in the **Console** of
+**BTC Research Strategy Tests** (it already has `DATABASE_URL`). Each takes about a minute
+and prints a Markdown report of roughly 150 lines.
+
+- `python -m research.quote_ev` - quoted-entry EV after taker fees for the $15 baseline and
+  the $35/$50/$65 gaps, with 60c/70c/no entry caps, at +45/70/180/300s, plus quote coverage.
+- `python -m research.reversal` - compares follow, fade and stay-out after streaks and large
+  BTC/strike moves (several explicit definitions) against the plain spot-vs-strike baseline,
+  with confidence intervals and a multiple-testing check. Add `--offset 70 --offset 180` for
+  other decision times, `--gap 50` for another baseline gap. It also summarizes the live
+  bot's actual settled trades (read-only) when that table exists.
+
+**Quote price fix:** Kalshi now sends quote closes as decimal-dollar strings ("0.4000"); older
+collectors divided them by 100 again, so stored prices looked like 0.4c. Prices are now
+re-derived from each stored raw candle when history is snapshotted, when features are
+built and when the collector starts, so no data is downloaded again.
+
 ## Restart, refresh, stop
 
 For a manually requested fresh run, use the start command

@@ -27,6 +27,17 @@ CREATE TABLE IF NOT EXISTS research.artifacts (
 """
 
 
+def repaired_quote(payload):
+    """Re-derive dollar prices from the stored raw Kalshi candle (no HTTP).
+
+    Older collectors divided decimal-dollar closes such as "0.4000" by 100 again."""
+    from research.backfill import quote_prices
+    bid, ask = quote_prices(payload.get("raw"))
+    if bid is None or ask is None:
+        return payload
+    return {**payload, "yes_bid": bid, "yes_ask": ask}
+
+
 class ResearchStore:
     def __init__(self, connection):
         self.connection = connection
@@ -103,10 +114,13 @@ class ResearchStore:
                         cursor.execute(f"SELECT payload FROM research.{source}")
                         count = 0
                         while batch := cursor.fetchmany(1000):
+                            payloads = [row[0] for row in batch]
+                            if target == "quotes":
+                                payloads = [repaired_quote(payload) for payload in payloads]
                             db.executemany(
                                 f"INSERT INTO {target}({','.join(columns)}) "
                                 f"VALUES ({','.join('?' for _ in columns)})",
-                                [tuple(row[0][column] for column in columns) for row in batch])
+                                [tuple(payload[column] for column in columns) for payload in payloads])
                             count += len(batch)
                         counts[target] = count
         return counts

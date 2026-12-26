@@ -53,5 +53,22 @@ class ReversalTests(unittest.TestCase):
         self.assertEqual(summary["next_trade_after_4_losses"], {"cases": 1, "next_won": 0})
 
 
+
+
+class QuoteEvTests(unittest.TestCase):
+    def test_cap_and_uncovered_markets(self):
+        from research.quote_ev import rule_rows
+        def row(spot, result, yes_ask=None, no_ask=None):
+            return {"eligible": 1, "result": result, "spot": spot, "strike": 100,
+                    "yes_ask": yes_ask, "no_ask": no_ask}
+        rows = [row(150, "yes", yes_ask=.70), row(160, "no", yes_ask=.71),
+                row(40, "no", no_ask=.55), row(150, "yes"), row(120, "yes", yes_ask=.5)]
+        capped = rule_rows(rows, 50, .70)
+        self.assertEqual((capped["signals"], capped["quoted"], capped["trades"]), (4, 3, 2))
+        self.assertEqual(capped["wins"], 2)
+        self.assertAlmostEqual(capped["total"], (1-.70-.02) + (1-.55-.02))
+        self.assertEqual(rule_rows(rows, 50, None)["trades"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

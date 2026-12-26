@@ -7,7 +7,7 @@ import os
 import time
 from pathlib import Path
 
-from research.backfill import KALSHI, PublicClient, collect, connect, iso
+from research.backfill import KALSHI, PublicClient, collect, connect, iso, repair_quotes
 from research.evaluate import evaluate
 from research.features import DECISION_OFFSETS, write_features
 from research.postgres import ResearchStore
@@ -69,6 +69,7 @@ def run_once(args, store=None, refresh=False, feature_rows=None):
         synthetic_history(data)
     db = connect(data / "history.sqlite")
     try:
+        repair_quotes(db)
         if store and not args.offline and not args.demo:
             # Migrate progress from SQLite databases created by older collector versions.
             store.save_history(db)

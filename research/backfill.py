@@ -213,6 +213,46 @@ def coinbase_history(db, client):
         logging.debug("Coinbase through %s", iso(right))
 
 
+def quote_price(values):
+    """Closing price in dollars. Kalshi sends close_dollars, a decimal dollar string such as
+    "0.4000" in close, or legacy integer cents in close."""
+    values = values or {}
+    if values.get("close_dollars") is not None:
+        return float(values["close_dollars"])
+    value = values.get("close")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return float(value) if "." in value else float(value) / 100
+    if isinstance(value, float) and not value.is_integer():
+        return value
+    return float(value) / 100
+
+
+def quote_prices(candle):
+    """(yes_bid, yes_ask) in dollars from one raw Kalshi candlestick (dict or JSON string)."""
+    if isinstance(candle, str):
+        candle = json.loads(candle) if candle else {}
+    candle = candle or {}
+    return quote_price(candle.get("yes_bid")), quote_price(candle.get("yes_ask"))
+
+
+def repair_quotes(db):
+    """Rewrite stored quote prices from their raw candles; returns rows changed. No HTTP."""
+    changed = []
+    for ticker, end_ts, bid, ask, raw in db.execute(
+            "SELECT ticker, end_ts, yes_bid, yes_ask, raw FROM quotes"):
+        new_bid, new_ask = quote_prices(raw)
+        if new_bid is not None and new_ask is not None and (new_bid, new_ask) != (bid, ask):
+            changed.append((new_bid, new_ask, ticker, end_ts))
+    if changed:
+        with db:
+            db.executemany("UPDATE quotes SET yes_bid=?, yes_ask=? WHERE ticker=? AND end_ts=?",
+                           changed)
+        logging.warning("QUOTES REPAIRED: %s stored prices re-derived from raw candles", len(changed))
+    return len(changed)
+
+
 def quotes_history(db, client, base, retry_missing=False):
     markets = db.execute("SELECT * FROM markets ORDER BY open_ts").fetchall()
     logging.info("QUOTES START: markets=%s window=+%ss (cached responses are not re-requested)",
@@ -246,15 +286,9 @@ def quotes_history(db, client, base, retry_missing=False):
         candles = payload["candlesticks"]
         with db:
             for c in candles:
-                def side(name):
-                    values = c.get(name) or {}
-                    if values.get("close_dollars") is not None:
-                        return float(values["close_dollars"])
-                    value = values.get("close")
-                    return None if value is None else float(value) / 100
+                bid, ask = quote_prices(c)
                 db.execute("INSERT OR REPLACE INTO quotes VALUES (?,?,?,?,?)",
-                           (m["ticker"], c["end_period_ts"], side("yes_bid"),
-                            side("yes_ask"), json.dumps(c)))
+                           (m["ticker"], c["end_period_ts"], bid, ask, json.dumps(c)))
             publish_rows(client, "quotes", [dict(row) for row in db.execute(
                 "SELECT * FROM quotes WHERE ticker=?", (m["ticker"],))])
             set_state(db, key, "DONE" if candles else "UNAVAILABLE")

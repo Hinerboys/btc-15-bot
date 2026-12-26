@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from research.backfill import connect
+from research.backfill import connect, quote_prices
 
 WINDOWS = (5, 10, 15, 30, 60, 240, 1440)
 SPOT_STRIKE_DOLLARS_PER_SCORE = 25
@@ -96,6 +96,11 @@ def build_rows(db, offset=0, latency=2):
                  offset, len(candles), time.monotonic()-started)
     quotes = {}
     for q in db.execute("SELECT * FROM quotes ORDER BY end_ts"):
+        q = dict(q)
+        bid, ask = quote_prices(q["raw"])
+        if bid is not None and ask is not None:
+            # Older collectors stored decimal-string closes divided by 100 again.
+            q["yes_bid"], q["yes_ask"] = bid, ask
         quotes.setdefault(q["ticker"], []).append(q)
     settled = sorted((m for m in markets if m["settlement_ts"] is not None),
                      key=lambda m: (max(m["settlement_ts"], m["close_ts"]), m["ticker"]))
