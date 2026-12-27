@@ -22,7 +22,26 @@ VOL_STRATEGIES = {"normal_vol_gap50_cap70": ("normal", 50, .70),
 # ending then (spot) and the Kalshi one-minute candle ending then (bid/ask). Both are fetched only
 # after the open blackout ends, so the worker sends no request inside it.
 MINUTE3_STRATEGIES = {"calm_vol_gap35_min3_cap70": ("calm", 35, .70)}
-STRATEGIES = tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES) + tuple(MINUTE3_STRATEGIES)
+# Scan-with-lockout arms, (inclusive |gap| dollars, maximum entry): every 5s from +5s to +120s check
+# the price of the side BTC is on; any check above the cap locks the market out for good; otherwise
+# buy at the first 30/60/90/120s mark with |gap| >= G and 40c <= price <= cap.
+SCAN_STRATEGIES = {"scan_lockout_gap35_cap65": (35, .65), "scan_lockout_gap50_cap65": (50, .65),
+                   "scan_lockout_gap50_cap70": (50, .70), "scan_lockout_gap35_cap70": (35, .70)}
+# The same settings as one check at 60s, without lockout.
+SINGLE60_STRATEGIES = {"single60_gap35_cap65": (35, .65), "single60_gap50_cap65": (50, .65),
+                       "single60_gap50_cap70": (50, .70), "single60_gap35_cap70": (35, .70)}
+STRATEGIES = (tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES) + tuple(MINUTE3_STRATEGIES)
+              + tuple(SCAN_STRATEGIES) + tuple(SINGLE60_STRATEGIES))
+SCAN_CHECKS = tuple(range(5, 121, 5))
+SCAN_MARKS = (30, 60, 90, 120)
+SCAN_MAX_AGE = 5      # a check uses the latest usable snapshot at most this many seconds old
+SCAN_FLOOR = .40
+SNAPSHOTS_SQL = """
+SELECT seconds_from_open, yes_bid, yes_ask, yes_bid_size, yes_ask_size, spot, strike, strike_known
+FROM public.snapshots
+WHERE ticker=%s AND kind='open' AND seconds_from_open >= 0 AND seconds_from_open <= 120
+ORDER BY seconds_from_open
+"""
 MINUTE3_AT = 180
 KALSHI_READ = "https://external-api-read.kalshi.com/trade-api/v2"
 REQUEST_SPACING = 2.0  # seconds between this worker's public requests, like the collector
@@ -173,12 +192,91 @@ def minute3_decision(candles, quote, strike, opened_ts):
             "quote_source": "kalshi_1m_candle_close_ending_+180s"}, None
 
 
+def scan_checks(snapshots):
+    """One entry per SCAN_CHECKS second, from the live bot's ~1/s open snapshots (read after the fact).
+
+    Each check uses the latest snapshot at or before that second, at most SCAN_MAX_AGE old, that has a
+    valid book, a spot and a known strike; otherwise the check is None (missing)."""
+    usable = []
+    for at, bid, ask, bid_size, ask_size, spot, strike, known in snapshots or []:
+        at, bid, ask, spot, strike = map(number, (at, bid, ask, spot, strike))
+        if (at is not None and known and strike and strike > 0 and spot and spot > 0
+                and bid is not None and ask is not None and 0 < bid <= ask < 1):
+            usable.append((at, bid, ask, number(bid_size), number(ask_size), spot, strike))
+    checks = {}
+    for second in SCAN_CHECKS:
+        found = [item for item in usable if second - SCAN_MAX_AGE <= item[0] <= second]
+        if not found:
+            checks[second] = None
+            continue
+        at, bid, ask, bid_size, ask_size, spot, strike = max(found)
+        side = "yes" if spot > strike else "no"
+        checks[second] = {"second": second, "snapshot_s": at, "spot": spot, "strike": strike,
+                          "gap": spot - strike, "side": side,
+                          "price": ask if side == "yes" else round(1 - bid, 6),
+                          "size": ask_size if side == "yes" else bid_size}
+    return checks
+
+
+def buyable(check, threshold, cap):
+    """Reason the check cannot buy, or None. Displayed size >= 1 is required, like the other arms."""
+    if check is None:
+        return "missing_snapshot"
+    if abs(check["gap"]) < threshold:
+        return "below_threshold"
+    if check["price"] > cap + 1e-9:
+        return "above_cap"
+    if check["price"] < SCAN_FLOOR - 1e-9:
+        return "below_floor"
+    if check["size"] is None or check["size"] < 1:
+        return "insufficient_displayed_size"
+    return None
+
+
+def scan_arm(checks, threshold, cap):
+    lockout = trigger = None
+    for second in SCAN_CHECKS:
+        check = checks.get(second)
+        if check is None:
+            continue
+        if check["price"] > cap + 1e-9:
+            lockout = {"second": second, "price": check["price"], "gap": check["gap"]}
+            break
+        if second in SCAN_MARKS and buyable(check, threshold, cap) is None:
+            trigger = check
+            break
+    if trigger:
+        reason = None
+    elif lockout:
+        reason = "locked_out"
+    elif all(checks.get(second) is None for second in SCAN_CHECKS):
+        reason = "missing_snapshots"
+    else:
+        reason = "no_trigger"
+    return {"direction": trigger["side"] if trigger else None,
+            "observed_ask": trigger["price"] if trigger else None,
+            "displayed_size": trigger["size"] if trigger else None,
+            "simulated_entry": trigger["price"] if trigger else None, "skip_reason": reason,
+            "lockout": lockout, "trigger": trigger,
+            "missing_checks": sum(checks.get(second) is None for second in SCAN_CHECKS)}
+
+
+def single60_arm(checks, threshold, cap):
+    check = checks.get(60)
+    reason = buyable(check, threshold, cap)
+    direction = check["side"] if check and abs(check["gap"]) >= threshold else None
+    return {"direction": direction, "observed_ask": check["price"] if direction else None,
+            "displayed_size": check["size"] if direction else None,
+            "simulated_entry": check["price"] if reason is None else None, "skip_reason": reason,
+            "check": check}
+
+
 def in_blackout(now_ts):
     position = now_ts % 900
     return position >= 900 - BLACKOUT_BEFORE or position < BLACKOUT_AFTER
 
 
-def observation(row, vol=None, candles=None, quote3=None):
+def observation(row, vol=None, candles=None, quote3=None, snapshots=None):
     (ticker, opened, closed, spot_at, spot, spot_time, quote_at, strike, bid, ask,
      bid_size, ask_size, *extra) = row
     any_strike = extra[0] if extra else None
@@ -261,6 +359,12 @@ def observation(row, vol=None, candles=None, quote3=None):
         result["strategies"][name] = {
             "direction": direction, "observed_ask": price, "displayed_size": size,
             "simulated_entry": price if direction and reason is None else None, "skip_reason": reason}
+    checks = scan_checks(snapshots)
+    result["scan_checks_missing"] = [second for second in SCAN_CHECKS if checks[second] is None]
+    for name, (threshold, cap) in SCAN_STRATEGIES.items():
+        result["strategies"][name] = scan_arm(checks, threshold, cap)
+    for name, (threshold, cap) in SINGLE60_STRATEGIES.items():
+        result["strategies"][name] = single60_arm(checks, threshold, cap)
     return result
 
 
@@ -297,7 +401,8 @@ def strategy_summary(rows):
             if item["skip_reason"]:
                 reasons[item["skip_reason"]] = reasons.get(item["skip_reason"], 0) + 1
         output[name] = {
-            "signals": signals, "signal_coverage": signals / len(rows) if rows else None,
+            "observed": len(selected),
+            "signals": signals, "signal_coverage": signals / len(selected) if selected else None,
             "signals_settled": len(settled_signals), "signal_wins": signal_wins,
             "signal_accuracy": signal_wins / len(settled_signals) if settled_signals else None,
             "signal_accuracy_wilson95": wilson(signal_wins, len(settled_signals)),
@@ -325,7 +430,7 @@ def report_lines(summary):
     for name, m in summary["strategies"].items():
         skips = ",".join(f"{k}={v}" for k, v in sorted(m["skip_reasons"].items())) or "none"
         lines.append(
-            f"PAPER {name}: signals={m['signals']} coverage={pct(m['signal_coverage'])} "
+            f"PAPER {name}: observed={m['observed']} signals={m['signals']} coverage={pct(m['signal_coverage'])} "
             f"signal_acc={m['signal_wins']}/{m['signals_settled']}={pct(m['signal_accuracy'])} "
             f"wilson95={interval(m['signal_accuracy_wilson95'])} | entries={m['simulated_entries']} "
             f"acc={m['wins']}/{m['settled']}={pct(m['accuracy'])} "
@@ -377,7 +482,8 @@ def collect(conn, fetch_candles=coinbase_candles, now=None, fetch_quote=kalshi_m
             complete = vol is not None and minute3_decision(candles, quote3, None, opened_ts)[1] is None
             if not complete and now_ts < opened_ts + VOLATILITY_DEADLINE:
                 continue  # Observations are immutable, so wait rather than record a gap.
-            data = observation(row, vol, candles, quote3)
+            cur.execute(SNAPSHOTS_SQL, (row[0],))  # database read; written by the live bot by +120s
+            data = observation(row, vol, candles, quote3, cur.fetchall())
             cur.execute("""INSERT INTO research.paper_observations(experiment,ticker,open_time,payload)
                            VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
                         (EXPERIMENT, row[0], row[1], json.dumps(data, allow_nan=False)))

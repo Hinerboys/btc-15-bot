@@ -61,6 +61,54 @@ class PaperTests(unittest.TestCase):
         self.assertAlmostEqual(down["simulated_entry"], .65)
         self.assertEqual(observation(row(), vol("calm"))["strategies"][name]["skip_reason"], "missing_capture")
 
+    def test_scan_lockout_and_single60(self):
+        def snaps(points, step=1):
+            """points: {second: (spot, yes_bid, yes_ask)} held until the next point, one row per `step` s."""
+            rows, keys = [], sorted(points)
+            for second in range(0, 120, step):
+                key = max((k for k in keys if k <= second), default=None)
+                if key is not None and points[key] is not None:
+                    spot, bid, ask = points[key]
+                    rows.append((second + .3, bid, ask, 5, 5, spot, 50000, True))
+            return rows
+        def arms(points, step=1):
+            data = observation(row(), vol("calm"), snapshots=snaps(points, step))
+            return data, data["strategies"]
+        # Gap +40 from the start at 60c: $35 arms buy YES at the 30s mark; $50 arms never trigger.
+        data, got = arms({0: (50040, .58, .60)})
+        self.assertEqual(data["scan_checks_missing"], [])
+        hit = got["scan_lockout_gap35_cap65"]
+        self.assertEqual((hit["direction"], hit["simulated_entry"], hit["trigger"]["second"]), ("yes", .6, 30))
+        self.assertEqual(hit["trigger"]["snapshot_s"], 29.3)
+        self.assertEqual(got["scan_lockout_gap50_cap65"]["skip_reason"], "no_trigger")
+        self.assertEqual(got["single60_gap35_cap65"]["simulated_entry"], .6)
+        self.assertEqual(got["single60_gap50_cap70"]["skip_reason"], "below_threshold")
+        # 68c at 10s locks out the 65c arms for good, even though the price drops back to 60c by 30s.
+        _, got = arms({0: (50060, .58, .60), 10: (50060, .66, .68), 20: (50060, .58, .60)})
+        locked = got["scan_lockout_gap50_cap65"]
+        self.assertEqual((locked["skip_reason"], locked["lockout"]), ("locked_out", {"second": 15, "price": .68, "gap": 60}))  # 10.3s row is after the 10s check
+        self.assertIsNone(locked["simulated_entry"])
+        self.assertEqual(got["scan_lockout_gap50_cap70"]["trigger"]["second"], 30)
+        self.assertEqual(got["single60_gap50_cap65"]["simulated_entry"], .6)  # no lockout
+        # NO side: price is 1 - YES bid; below 40c is not bought, and the next mark is.
+        _, got = arms({0: (49940, .65, .67), 45: (49940, .42, .44)})
+        down = got["scan_lockout_gap50_cap70"]
+        self.assertEqual((down["direction"], down["simulated_entry"], down["trigger"]["second"]), ("no", .58, 60))
+        self.assertEqual(got["single60_gap35_cap65"]["direction"], "no")
+        # A gap below the threshold is still checked against the cap for lockout.
+        _, got = arms({0: (50010, .70, .72), 15: (50060, .58, .60)})
+        self.assertEqual(got["scan_lockout_gap50_cap70"]["lockout"]["second"], 5)
+        # Snapshots older than 5s are missing; no snapshots at all is its own reason.
+        data, got = arms({0: (50060, .58, .60)}, step=7)
+        self.assertIn(20, data["scan_checks_missing"])  # latest is 14.3s: too old
+        self.assertNotIn(30, data["scan_checks_missing"])  # 28.3s
+        unknown = [r[:7] + (False,) for r in snaps({0: (50060, .58, .60)})]
+        self.assertEqual(observation(row(), snapshots=unknown)["strategies"]["scan_lockout_gap35_cap70"]
+                         ["skip_reason"], "missing_snapshots")  # strike not yet known
+        _, got = arms({})
+        self.assertEqual(got["scan_lockout_gap35_cap70"]["skip_reason"], "missing_snapshots")
+        self.assertEqual(got["single60_gap35_cap70"]["skip_reason"], "missing_snapshot")
+
     def test_minute3_quote_uses_candle_ending_at_180s(self):
         from unittest import mock
         from research import paper

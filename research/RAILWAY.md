@@ -80,6 +80,33 @@ spot, strike, gap, quote and their sources under `minute3`. (Observations
 recorded by the first v4 deploy, commit 54fa208, used a live +180 s capture
 instead; their `minute3` has `book_at_s` rather than `quote_source`.)
 
+Scan-with-lockout arms (added to v4 after commit 571e747; earlier v4
+observations do not contain them, and each arm's coverage uses only markets
+recorded with it, shown as `observed=`):
+
+| Arm | Gap | Cap |
+|---|---|---|
+| `scan_lockout_gap35_cap65` / `single60_gap35_cap65` | >= $35 | 65c |
+| `scan_lockout_gap50_cap65` / `single60_gap50_cap65` | >= $50 | 65c |
+| `scan_lockout_gap50_cap70` / `single60_gap50_cap70` | >= $50 | 70c |
+| `scan_lockout_gap35_cap70` / `single60_gap35_cap70` | >= $35 | 70c |
+
+Every 5 s from +5 s to +120 s the worker checks the gap (spot - strike) and the
+price of the side BTC is on: YES ask if spot > strike, otherwise 1 - YES bid.
+A `scan_lockout_*` arm is locked out for good (`locked_out`) at the first check
+priced above its cap, even if the price later drops. Otherwise it buys at the
+first of the 30/60/90/120 s marks with |gap| >= G, 40c <= price <= cap and
+displayed size >= 1 (`no_trigger` if none). A `single60_*` arm makes only the
+60 s check, without lockout. Checks come from the live bot's ~1/s
+`public.snapshots` rows (kind `open`), read from the database after the open
+blackout, so no request is added: each check uses the latest row at or before
+that second, at most 5 s old, with a valid book, a spot and `strike_known`;
+otherwise the check is missing (`scan_checks_missing` lists them;
+`missing_snapshots` if all are missing). Each scan arm stores `lockout`
+(second, price, gap), `trigger` (the buying mark with its snapshot second,
+spot, strike, gap, side, price and size) and `missing_checks`; each single-60
+arm stores its `check`.
+
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
 not the completed one-minute candle used in the historical research**, so

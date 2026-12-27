@@ -44,7 +44,8 @@ class PaperPostgresTests(unittest.TestCase):
                         cur.execute("""CREATE TABLE public.snapshots
                             (ticker text, kind text, captured_at timestamptz, spot numeric,
                              spot_time timestamptz, strike numeric, yes_bid numeric, yes_ask numeric,
-                             yes_bid_size numeric, yes_ask_size numeric)""")
+                             yes_bid_size numeric, yes_ask_size numeric,
+                             seconds_from_open numeric, strike_known boolean NOT NULL DEFAULT false)""")
                     start = initialize(conn)
                     self.assertEqual(initialize(conn), start)
                     opened = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -62,6 +63,14 @@ class PaperPostgresTests(unittest.TestCase):
                                     ("KXBTC15M-TEST", opened + timedelta(seconds=59),
                                      opened + timedelta(seconds=59), "KXBTC15M-TEST",
                                      opened + timedelta(seconds=70)))
+                        # The live bot's ~1/s open snapshots: gap +60 at 60c (bid .58) throughout.
+                        for second in range(0, 120):
+                            cur.execute("""INSERT INTO public.snapshots(ticker,kind,captured_at,spot,
+                                               strike,yes_bid,yes_ask,yes_bid_size,yes_ask_size,
+                                               seconds_from_open,strike_known)
+                                           VALUES (%s,'open',%s,50060,50000,.58,.60,5,5,%s,true)""",
+                                        ("KXBTC15M-TEST", opened + timedelta(seconds=second + .5),
+                                         second + .5))
                     # During the open blackout nothing is fetched or recorded yet.
                     blackout = int(time.time()) // 900 * 900 + 60
                     self.assertEqual(collect(conn, candles, blackout, quote), 0)
@@ -73,6 +82,11 @@ class PaperPostgresTests(unittest.TestCase):
                     self.assertEqual(initial["observed_markets"], 1)
                     self.assertEqual(initial["experiment"], EXPERIMENT)
                     self.assertIn("normal_vol_gap50_cap70", initial["strategies"])
+                    self.assertEqual(initial["strategies"]["scan_lockout_gap50_cap65"]["simulated_entries"], 1)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("""SELECT payload->'strategies'->'scan_lockout_gap50_cap65'->'trigger'->>'second'
+                                       FROM research.paper_observations WHERE ticker='KXBTC15M-TEST'""")
+                        self.assertEqual(cur.fetchone()[0], "30")
                     with conn, conn.cursor() as cur:
                         cur.execute("SELECT payload->'volatility'->>'bucket' FROM research.paper_observations")
                         self.assertEqual(cur.fetchone()[0], "normal")
