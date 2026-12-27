@@ -2,7 +2,7 @@
 the strike about once a second, from a few seconds before the open to two minutes after it.
 
 This runs in its own thread, apart from the 20-second predict/grade cycle in bot.py, with its own HTTP sessions and its
-own database connection. Nothing here places orders.
+own database connection. Optional scan mode uses these observations to trigger the existing trading hook.
 """
 import logging
 import math
@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 import capture_config as cfg
 import feeds
+import live_hook
 import store
 
 LOG = logging.getLogger("btc15.capture")
@@ -65,6 +66,7 @@ class _Window:
         self.book_errors = 0
         self.first_book_s = None
         self.strike_seen_s = None
+        self.scan = None
 
 
 class Capture:
@@ -100,12 +102,16 @@ class Capture:
     def run_window(self, opened):
         """Capture one market. `opened` is its open time in epoch seconds."""
         start, end = opened - cfg.CAPTURE_PRE_OPEN_S, opened + cfg.CAPTURE_POST_OPEN_S
+        scan_settings = live_hook.scan_config() if live_hook.entry_mode() == "scan" else None
+        if scan_settings is not None:
+            end = max(end, opened + max(scan_settings[1], max(scan_settings[3])) + 1.0)
         if not self._wait_until(start - cfg.CAPTURE_RESOLVE_LEAD_S):
             return
         market = self._resolve(opened, end)
         if market is None:
             return
         st = _Window(market["ticker"], opened, start, end, feeds.to_decimal(market.get("floor_strike")))
+        st.scan = live_hook.new_scan(st.ticker, opened, self.clock, scan_settings)
         try:
             self._db_call(lambda conn: None)  # connect now, not in the middle of the burst around the open
         except Exception as exc:
@@ -184,6 +190,8 @@ class Capture:
                            "; ".join(problems)[:500] or None)
         self._buffer.append(row)
         st.rows += 1
+        if st.scan is not None:
+            st.scan.observe(row, began)
         self._flush()
 
     def _poll_strike(self, st, now):
@@ -220,6 +228,8 @@ class Capture:
         return not self._buffer
 
     def _finish(self, st):
+        if st.scan is not None:
+            st.scan.finish()
         saved = self._flush(force=True)
         if saved and st.strike is not None:
             try:

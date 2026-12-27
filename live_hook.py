@@ -16,7 +16,9 @@ Exception, so a missing package or a bug in trading code cannot stop predictions
 """
 import logging
 import os
+import threading
 import time
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 LOG = logging.getLogger("btc15.live_hook")
@@ -26,6 +28,36 @@ DEFAULT_MAX_SECONDS = Decimal(180)
 IMPORT_LOG_EVERY_S = 900.0     # a trader that cannot be imported is reported at once, then this often
 _monotonic = time.monotonic
 _import_logged = None
+_trade_lock = threading.Lock()
+
+
+def entry_mode(environ=None):
+    env = os.environ if environ is None else environ
+    mode = (env.get("ENTRY_MODE") or "").strip().lower() or "single"
+    if mode not in ("single", "scan"):
+        LOG.error("trade hook | invalid ENTRY_MODE=%s: trading stays off", _clean(mode))
+        return "invalid"
+    return mode
+
+
+def scan_config(environ=None):
+    env = os.environ if environ is None else environ
+    try:
+        start = int((env.get("LOCKOUT_START_S") or "5").strip())
+        end = int((env.get("LOCKOUT_END_S") or "60").strip())
+        interval = int((env.get("LOCKOUT_INTERVAL_S") or "5").strip())
+        marks = tuple(int(part.strip()) for part in (env.get("BUY_MARKS_S") or "60").split(","))
+        maximum = _positive("MAX_SECONDS_SINCE_OPEN", env, DEFAULT_MAX_SECONDS)
+        if not 0 <= start < end <= 840 or interval < 1:
+            raise ValueError("require 0 <= start < end <= 840 and interval >= 1")
+        if (not marks or tuple(sorted(set(marks))) != marks
+                or any(mark < 0 or mark > 840 or mark > maximum for mark in marks)):
+            raise ValueError("buy marks must be increasing and at most MAX_SECONDS_SINCE_OPEN and 840")
+        return start, end, interval, marks
+    except ValueError as exc:
+        LOG.error("trade hook | invalid LOCKOUT_START_S, LOCKOUT_END_S, LOCKOUT_INTERVAL_S or BUY_MARKS_S: %s; "
+                  "trading stays off", _clean(exc))
+        return None
 
 
 def _clean(value, limit=120):
@@ -121,7 +153,10 @@ def on_decision(decision, environ=None):
     was called, else None. Never raises."""
     ticker = decision.get("ticker") if isinstance(decision, dict) else None
     try:
-        return _on_decision(decision, ticker, os.environ if environ is None else environ)
+        env = os.environ if environ is None else environ
+        if entry_mode(env) != "single":
+            return None
+        return _on_decision(decision, ticker, env)
     except Exception:
         LOG.exception("trade hook | failed | ticker=%s", _clean(ticker))
         return None
@@ -170,12 +205,118 @@ def _on_decision(decision, ticker, environ):
     return result
 
 
+class Scan:
+    """Consume the capture loop's observations; never trade after a missing or late check."""
+
+    def __init__(self, ticker, opened, clock, min_distance, max_seconds, rules, config=(5, 60, 5, (60,)),
+                 submit=None):
+        self.ticker, self.opened, self.clock = ticker, opened, clock
+        self.min_distance, self.max_seconds, self.rules = min_distance, max_seconds, rules
+        start, end, interval, self.marks = config
+        self.lock_checks = set(range(start, end + 1, interval))
+        self.events = sorted(self.lock_checks | set(self.marks))
+        self.index, self.done = 0, False
+        self.submit = submit or self._submit
+
+    def _stop(self, reason, **fields):
+        self.done = True
+        _skip(reason, self.ticker, "spot_vs_strike", **fields)
+
+    def observe(self, row, began):
+        if self.done:
+            return
+        mark = self.events[self.index]
+        if began < self.opened + mark:
+            return
+        seconds = began - self.opened
+        allowance = min(2, self.events[self.index + 1] - mark) if self.index + 1 < len(self.events) else 2
+        if seconds >= mark + allowance:
+            self._stop("scan_missing_check", seconds=mark)
+            return
+        now = self.clock.now()
+        if now.timestamp() - self.opened >= mark + allowance:
+            self._stop("scan_missing_check", seconds=mark)
+            return
+        spot, strike = _decimal(row.get("spot")), _decimal(row.get("strike"))
+        bid, ask = _decimal(row.get("yes_bid")), _decimal(row.get("yes_ask"))
+        captured, spot_at = row.get("captured_at"), row.get("spot_time")
+        if (spot is None or strike is None or spot <= 0 or strike <= 0
+                or bid is None or ask is None or not 0 < bid < ask < 1
+                or not isinstance(captured, datetime) or not isinstance(spot_at, datetime)):
+            self._stop("scan_data_unavailable", seconds=mark)
+            return
+        spot_age = (now - spot_at).total_seconds()
+        quote_age = (now - captured).total_seconds()
+        if not (0 <= spot_age <= self.rules.max_spot_age_s and 0 <= quote_age <= self.rules.max_quote_age_s):
+            self._stop("scan_stale_data", seconds=mark)
+            return
+        distance = spot - strike
+        direction = "UP" if distance > 0 else "DOWN"
+        price = ask if direction == "UP" else 1 - bid
+        if mark in self.lock_checks and price * 100 > self.rules.max_entry_cents:
+            self._stop("scan_lockout", seconds=mark, side="yes" if direction == "UP" else "no",
+                       price_cents=price * 100)
+            return
+        self.index += 1
+        if (mark in self.marks and abs(distance) >= self.min_distance
+                and self.rules.min_entry_cents <= price * 100 <= self.rules.max_entry_cents):
+            self.done = True
+            decision = dict(ticker=self.ticker, decision=direction, spot=spot, strike=strike,
+                            strike_distance=distance, yes_bid=bid, yes_ask=ask, book_at=captured,
+                            spot_time=spot_at, seconds_since_open=seconds, decided_at=now,
+                            close_time=datetime.fromtimestamp(self.opened, timezone.utc)
+                            + timedelta(minutes=15))
+            decision["scan_deadline"] = self.opened + mark + allowance
+            self.submit(decision, mark)
+        elif self.index == len(self.events):
+            self._stop("scan_no_qualifying_entry", seconds=mark)
+
+    def _submit(self, decision, mark):
+        def place():
+            try:
+                with _trade_lock:
+                    now = self.clock.now()
+                    seconds = now.timestamp() - self.opened
+                    if now.timestamp() >= decision["scan_deadline"] or seconds > self.max_seconds:
+                        _skip("scan_entry_late", self.ticker, "spot_vs_strike", seconds=seconds)
+                        return
+                    decision["decided_at"] = now
+                    decision["seconds_since_open"] = seconds
+                    decision["spot_age_s"] = (now - decision["spot_time"]).total_seconds()
+                    _on_decision(decision, self.ticker, os.environ)
+            except Exception:
+                LOG.exception("trade hook | scan entry failed | ticker=%s", _clean(self.ticker))
+        threading.Thread(target=place, name="scan-entry", daemon=True).start()
+
+    def finish(self):
+        if not self.done:
+            self._stop("scan_missing_check", seconds=self.events[self.index])
+
+
+def new_scan(ticker, opened, clock, config):
+    if config is None:
+        return None
+    signal, minimum, maximum = settings()
+    if signal != "spot_vs_strike":
+        if signal != "off":
+            LOG.error("trade hook | ENTRY_MODE=scan requires TRADE_SIGNAL=spot_vs_strike: trading stays off")
+        return None
+    try:
+        import risk
+        rules = risk.Settings.from_env()
+    except ValueError as exc:
+        LOG.error("trade hook | invalid scan settings: %s", _clean(exc))
+        return None
+    return Scan(ticker, opened, clock, minimum, maximum, rules, config=config)
+
+
 def manage():
     """trader.manage(), once per bot cycle and whatever TRADE_SIGNAL is, so orders already on Kalshi are still
     cancelled and reconciled after the signal is switched off. Never raises. Returns the trader's summary, or None."""
     try:
-        trader = _load_trader()
-        return None if trader is None else trader.manage()
+        with _trade_lock:
+            trader = _load_trader()
+            return None if trader is None else trader.manage()
     except Exception:
         LOG.exception("trade hook | manage failed")
         return None
@@ -186,6 +327,16 @@ def startup():
     try:
         signal, min_distance, max_seconds = settings()
         fields = ["TRADE_SIGNAL=%s" % signal]
+        mode = entry_mode()
+        if mode != "single":
+            fields.append("ENTRY_MODE=%s" % mode)
+        if mode == "scan":
+            config = scan_config()
+            if config is not None:
+                start, end, interval, marks = config
+                fields.extend(("LOCKOUT_START_S=%s" % start, "LOCKOUT_END_S=%s" % end,
+                               "LOCKOUT_INTERVAL_S=%s" % interval,
+                               "BUY_MARKS_S=%s" % ",".join(str(mark) for mark in marks)))
         if signal != "off":
             fields.append("MAX_SECONDS_SINCE_OPEN=%s" % max_seconds)
         if signal == "spot_vs_strike":
@@ -196,7 +347,8 @@ def startup():
             fields.append("mode=trader_unavailable")
         else:
             try:
-                instance = trader.get_trader()
+                with _trade_lock:
+                    instance = trader.get_trader()
                 rules = instance.settings
                 fields.append("mode=%s" % ("live" if rules.live else "paper"))
             except ValueError as exc:

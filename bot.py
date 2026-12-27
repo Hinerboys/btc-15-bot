@@ -295,6 +295,8 @@ def main():
             capture.start()
         except Exception:
             LOG.exception("snapshot capture could not start; predictions continue without it")
+    elif live_hook.entry_mode() == "scan":
+        LOG.error("trade hook | ENTRY_MODE=scan requires capture; trading stays off")
     live_hook.startup()
     settlement = SettlementRefresh()
     while True:

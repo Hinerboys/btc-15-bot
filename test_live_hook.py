@@ -1,6 +1,7 @@
 import copy
 import logging
 import sys
+from datetime import datetime, timezone
 from decimal import Decimal as D
 
 import pytest
@@ -12,7 +13,7 @@ import trader as tr
 from fake_exchange import NEXT_TICKER, TICKER
 from test_trader import ENV_NAMES, Rig, _drop_postgres_schemas, decision, refuse_dns  # noqa: F401
 
-HOOK_ENV = ("TRADE_SIGNAL", "SPOT_STRIKE_MIN_DISTANCE", "MAX_SECONDS_SINCE_OPEN")
+HOOK_ENV = ("TRADE_SIGNAL", "SPOT_STRIKE_MIN_DISTANCE", "MAX_SECONDS_SINCE_OPEN", "ENTRY_MODE")
 
 
 @pytest.fixture(autouse=True)
@@ -256,6 +257,52 @@ def test_scorer_signal_keeps_the_configured_size(monkeypatch, fake):
     live_hook.on_decision(hook(strike_distance=D("90")))
     [entered] = fake.entered
     assert "contracts" not in entered
+
+
+def test_scan_mark_reaches_existing_taker_order_path(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, CONTRACTS_PER_MARKET=5)
+    monkeypatch.setattr(tr, "_default", rig.t)
+    monkeypatch.setenv("ENTRY_MODE", "scan")
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    opened = rig.ex.clock() - 60
+
+    class Clock:
+        seconds = 0
+
+        def now(self):
+            return datetime.fromtimestamp(opened + self.seconds, timezone.utc)
+
+    class ImmediateThread:
+        def __init__(self, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(live_hook.threading, "Thread", ImmediateThread)
+    clock = Clock()
+    scan = live_hook.Scan(TICKER, opened, clock, D("50"), D("180"), rig.t.settings)
+    for second in range(5, 61, 5):
+        clock.seconds = second
+        now = clock.now()
+        scan.observe(dict(spot=D("50050"), strike=D("50000"), yes_bid=D("0.47"), yes_ask=D("0.49"),
+                          captured_at=now, spot_time=now), opened + second)
+    [create] = rig.ex.creates()
+    assert (create.body["count"], create.body["price"], create.body["post_only"]) == ("5.00", "0.4900", False)
+    assert rig.order()["status"] == "filled"
+
+
+def test_scan_startup_reports_active_schedule(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    monkeypatch.setenv("ENTRY_MODE", "scan")
+    monkeypatch.setenv("LOCKOUT_START_S", "10")
+    monkeypatch.setenv("LOCKOUT_END_S", "55")
+    monkeypatch.setenv("LOCKOUT_INTERVAL_S", "15")
+    monkeypatch.setenv("BUY_MARKS_S", "60")
+    live_hook.startup()
+    assert ("ENTRY_MODE=scan | LOCKOUT_START_S=10 | LOCKOUT_END_S=55 | LOCKOUT_INTERVAL_S=15 "
+            "| BUY_MARKS_S=60") in caplog.text
 
 
 def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):

@@ -5,6 +5,7 @@ from decimal import Decimal
 import capture
 import capture_config as cfg
 import feeds
+import live_hook
 
 OPEN = datetime(2026, 12, 24, 16, 30, tzinfo=timezone.utc).timestamp()
 TICKER = "KXBTC15M-26DEC241145-45"
@@ -165,6 +166,30 @@ def test_a_whole_window_is_captured_at_the_planned_pace():
     assert all(0 <= r["spot_age_s"] < 2 for r in rows)  # ticker polled about once a second, trade is 0.8 s old
     assert w.calls["spot"] < len(rows) * 0.95  # the 4 Hz burst reuses the spot
     assert w.calls["book"] == len(rows)
+
+
+def test_scan_uses_capture_observations_without_extra_book_reads(monkeypatch):
+    monkeypatch.setenv("ENTRY_MODE", "scan")
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    submitted = []
+    monkeypatch.setattr(live_hook.Scan, "_submit", lambda self, decision, mark: submitted.append((decision, mark)))
+    w = World(OPEN - 60)
+    w.capture.run_window(OPEN)
+    assert [mark for _, mark in submitted] == [60]
+    assert w.calls["book"] == len(w.db.rows)
+    assert w.db.rows[-1]["seconds_from_open"] < 120
+
+
+def test_scan_window_longer_than_capture_reaches_final_mark(monkeypatch):
+    monkeypatch.setenv("ENTRY_MODE", "scan")
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    monkeypatch.setenv("SPOT_STRIKE_MIN_DISTANCE", "1000")
+    monkeypatch.setenv("LOCKOUT_END_S", "180")
+    monkeypatch.setenv("BUY_MARKS_S", "180")
+    w = World(OPEN - 60)
+    w.capture.run_window(OPEN)
+    assert w.db.rows[-1]["seconds_from_open"] >= 180
+    assert w.calls["book"] == len(w.db.rows)
 
 
 def test_strike_is_polled_until_it_shows_then_filled_into_earlier_rows():
