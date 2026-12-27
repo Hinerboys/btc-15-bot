@@ -30,10 +30,20 @@ SCAN_STRATEGIES = {"scan_lockout_gap35_cap65": (35, .65), "scan_lockout_gap50_ca
 # The same settings as one check at 60s, without lockout.
 SINGLE60_STRATEGIES = {"single60_gap35_cap65": (35, .65), "single60_gap50_cap65": (50, .65),
                        "single60_gap50_cap70": (50, .70), "single60_gap35_cap70": (35, .70)}
+# Early lockout, buy at 60s only: lock out if any check up to 60s is above the cap; otherwise buy
+# at 60s if |gap| >= G and 40c <= price <= cap. Checks every 5s (5..60) or every 15s (15/30/45/60).
+EARLY5_STRATEGIES = {"early5_lockout_gap35_cap65": (35, .65), "early5_lockout_gap50_cap65": (50, .65),
+                     "early5_lockout_gap50_cap70": (50, .70), "early5_lockout_gap35_cap70": (35, .70)}
+EARLY15_STRATEGIES = {"early15_lockout_gap35_cap65": (35, .65), "early15_lockout_gap50_cap65": (50, .65),
+                      "early15_lockout_gap50_cap70": (50, .70), "early15_lockout_gap35_cap70": (35, .70)}
 STRATEGIES = (tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES) + tuple(MINUTE3_STRATEGIES)
-              + tuple(SCAN_STRATEGIES) + tuple(SINGLE60_STRATEGIES))
+              + tuple(SCAN_STRATEGIES) + tuple(SINGLE60_STRATEGIES)
+              + tuple(EARLY5_STRATEGIES) + tuple(EARLY15_STRATEGIES))
 SCAN_CHECKS = tuple(range(5, 121, 5))
 SCAN_MARKS = (30, 60, 90, 120)
+EARLY5_CHECKS = tuple(range(5, 61, 5))
+EARLY15_CHECKS = (15, 30, 45, 60)
+EARLY_MARKS = (60,)
 SCAN_MAX_AGE = 5      # a check uses the latest usable snapshot at most this many seconds old
 SCAN_FLOOR = .40
 SNAPSHOTS_SQL = """
@@ -219,7 +229,7 @@ def scan_checks(snapshots):
 
 
 def buyable(check, threshold, cap):
-    """Reason the check cannot buy, or None. Displayed size >= 1 is required, like the other arms."""
+    """Reason the check cannot buy, or None. As the rule states, there is no displayed-size condition."""
     if check is None:
         return "missing_snapshot"
     if abs(check["gap"]) < threshold:
@@ -228,29 +238,29 @@ def buyable(check, threshold, cap):
         return "above_cap"
     if check["price"] < SCAN_FLOOR - 1e-9:
         return "below_floor"
-    if check["size"] is None or check["size"] < 1:
-        return "insufficient_displayed_size"
     return None
 
 
-def scan_arm(checks, threshold, cap):
+def scan_arm(checks, threshold, cap, seconds=SCAN_CHECKS, marks=SCAN_MARKS):
     lockout = trigger = None
-    for second in SCAN_CHECKS:
+    for second in seconds:
         check = checks.get(second)
         if check is None:
             continue
         if check["price"] > cap + 1e-9:
             lockout = {"second": second, "price": check["price"], "gap": check["gap"]}
             break
-        if second in SCAN_MARKS and buyable(check, threshold, cap) is None:
+        if second in marks and buyable(check, threshold, cap) is None:
             trigger = check
             break
     if trigger:
         reason = None
     elif lockout:
         reason = "locked_out"
-    elif all(checks.get(second) is None for second in SCAN_CHECKS):
+    elif all(checks.get(second) is None for second in seconds):
         reason = "missing_snapshots"
+    elif all(checks.get(second) is None for second in marks):
+        reason = "missing_snapshot"  # no lockout seen, but no buy mark could be checked
     else:
         reason = "no_trigger"
     return {"direction": trigger["side"] if trigger else None,
@@ -258,7 +268,8 @@ def scan_arm(checks, threshold, cap):
             "displayed_size": trigger["size"] if trigger else None,
             "simulated_entry": trigger["price"] if trigger else None, "skip_reason": reason,
             "lockout": lockout, "trigger": trigger,
-            "missing_checks": sum(checks.get(second) is None for second in SCAN_CHECKS)}
+            "missing_checks": sum(checks.get(second) is None for second in seconds),
+            "size_gate": False}
 
 
 def single60_arm(checks, threshold, cap):
@@ -268,7 +279,7 @@ def single60_arm(checks, threshold, cap):
     return {"direction": direction, "observed_ask": check["price"] if direction else None,
             "displayed_size": check["size"] if direction else None,
             "simulated_entry": check["price"] if reason is None else None, "skip_reason": reason,
-            "check": check}
+            "check": check, "size_gate": False}
 
 
 def in_blackout(now_ts):
@@ -365,6 +376,10 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None):
         result["strategies"][name] = scan_arm(checks, threshold, cap)
     for name, (threshold, cap) in SINGLE60_STRATEGIES.items():
         result["strategies"][name] = single60_arm(checks, threshold, cap)
+    for name, (threshold, cap) in EARLY5_STRATEGIES.items():
+        result["strategies"][name] = scan_arm(checks, threshold, cap, EARLY5_CHECKS, EARLY_MARKS)
+    for name, (threshold, cap) in EARLY15_STRATEGIES.items():
+        result["strategies"][name] = scan_arm(checks, threshold, cap, EARLY15_CHECKS, EARLY_MARKS)
     return result
 
 

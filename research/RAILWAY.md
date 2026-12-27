@@ -91,18 +91,26 @@ recorded with it, shown as `observed=`):
 | `scan_lockout_gap50_cap70` / `single60_gap50_cap70` | >= $50 | 70c |
 | `scan_lockout_gap35_cap70` / `single60_gap35_cap70` | >= $35 | 70c |
 
+The same four settings also run as early-lockout arms that buy only at 60 s:
+`early5_lockout_*` (checks every 5 s from 5 s to 60 s) and `early15_lockout_*`
+(checks at 15, 30, 45 and 60 s), for example `early5_lockout_gap50_cap70`.
+
 Every 5 s from +5 s to +120 s the worker checks the gap (spot - strike) and the
 price of the side BTC is on: YES ask if spot > strike, otherwise 1 - YES bid.
 A `scan_lockout_*` arm is locked out for good (`locked_out`) at the first check
 priced above its cap, even if the price later drops. Otherwise it buys at the
-first of the 30/60/90/120 s marks with |gap| >= G, 40c <= price <= cap and
-displayed size >= 1 (`no_trigger` if none). A `single60_*` arm makes only the
-60 s check, without lockout. Checks come from the live bot's ~1/s
+first of the 30/60/90/120 s marks with |gap| >= G and 40c <= price <= cap
+(`no_trigger` if none). An `early*_lockout_*` arm locks out the same way on its
+own checks up to 60 s and buys only at the 60 s mark. A `single60_*` arm makes
+only the 60 s check, without lockout. None of these arms requires displayed
+size (each stores `size_gate: false`; the few observations recorded by commit
+508a8e8 lack that field and also required displayed size >= 1). Checks come from the live bot's ~1/s
 `public.snapshots` rows (kind `open`), read from the database after the open
 blackout, so no request is added: each check uses the latest row at or before
 that second, at most 5 s old, with a valid book, a spot and `strike_known`;
 otherwise the check is missing (`scan_checks_missing` lists them;
-`missing_snapshots` if all are missing). Each scan arm stores `lockout`
+`missing_snapshots` if all are missing; `missing_snapshot` if no buy mark
+could be checked). Each scan arm stores `lockout`
 (second, price, gap), `trigger` (the buying mark with its snapshot second,
 spot, strike, gap, side, price and size) and `missing_checks`; each single-60
 arm stores its `check`.
