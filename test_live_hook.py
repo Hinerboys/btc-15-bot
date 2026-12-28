@@ -380,9 +380,11 @@ def test_manage_runs_whatever_the_signal_is(monkeypatch, fake, value):
 
 # ---- the boot report
 
-def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog):
+@pytest.mark.parametrize("buffer", ["0", "2"])
+def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog, buffer):
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    monkeypatch.setenv("ENTRY_BUFFER_CENTS", buffer)
     monkeypatch.setenv("KALSHI_API_KEY_ID", "key-id-9f3a7c")
     monkeypatch.setenv("KALSHI_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----\nsecretsecret\n-----END PRIVATE KEY-----")
     live_hook.startup()
@@ -390,6 +392,7 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog):
             "| mode=paper | kalshi_key=set") in caplog.text
     assert "trade rules | live=False | kill_switch=False" in caplog.text
     assert "trade rules |" in caplog.text and "max_entry_cents=60" in caplog.text
+    assert "entry_buffer_cents=%s" % buffer in caplog.text
     assert "key-id-9f3a7c" not in caplog.text and "secretsecret" not in caplog.text
 
 

@@ -19,7 +19,7 @@ D = Decimal
 PG_URL = os.getenv("TEST_DATABASE_URL")   # set it to run this whole module on PostgreSQL (a schema per test)
 PG_SCHEMAS = []
 ENV_NAMES = ("LIVE", "KILL_SWITCH", "KALSHI_ENV", "KALSHI_EXCHANGE_INDEX", "KALSHI_SUBACCOUNT", "CONTRACTS_PER_MARKET",
-             "MIN_ENTRY_CENTS", "MAX_ENTRY_CENTS", "MAX_SPREAD_CENTS", "MAX_SPOT_AGE_S", "MAX_QUOTE_AGE_S",
+             "MIN_ENTRY_CENTS", "MAX_ENTRY_CENTS", "ENTRY_BUFFER_CENTS", "MAX_SPREAD_CENTS", "MAX_SPOT_AGE_S", "MAX_QUOTE_AGE_S",
              "ORDER_TTL_S", "CANCEL_BEFORE_CLOSE_S", "DAILY_LOSS_LIMIT", "MAX_CONSECUTIVE_LOSSES",
              "BALANCE_TOLERANCE_CENTS", "MAX_API_ERRORS", "MAX_CLOCK_SKEW_S", "KALSHI_API_KEY_ID",
              "KALSHI_PRIVATE_KEY", "MAX_ENTRY_CENTS_STRONG", "STRONG_TAKER")
@@ -1402,6 +1402,78 @@ def decision(**over):
          "seconds_since_open": 100}
     d.update(over)
     return d
+
+
+@pytest.mark.parametrize("direction,bid,ask,buffer,expected,side,wire", [
+    ("UP", "0.63", "0.64", 0, 64, "bid", "0.6400"),
+    ("UP", "0.63", "0.64", 2, 66, "bid", "0.6600"),
+    ("UP", "0.68", "0.69", 2, 70, "bid", "0.7000"),
+    ("DOWN", "0.36", "0.37", 2, 66, "ask", "0.3400"),
+    ("DOWN", "0.31", "0.32", 2, 70, "ask", "0.3000"),
+])
+def test_buffered_limit_uses_eligible_ask_and_cap(tmp_path, caplog, direction, bid, ask, buffer, expected, side, wire):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path, MAX_ENTRY_CENTS=70, ENTRY_BUFFER_CENTS=buffer)
+    rig.ex.set_book(TICKER, [(bid, "20")], [(str(D(1) - D(ask)), "20")])
+    out = rig.t.enter_decision(decision(decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
+    assert out.status == "placed"
+    [create] = rig.ex.creates()
+    assert (create.body["side"], create.body["price"]) == (side, wire)
+    assert create.body["client_order_id"] == "b15:%s:%s" % (TICKER, "yes" if direction == "UP" else "no")
+    assert create.body["expiration_time"] == int(rig.ex.now + 45)
+    assert rig.order()["price_cents"] == expected
+    observed = int(D(ask) * 100) if direction == "UP" else 100 - int(D(bid) * 100)
+    assert any("observed_ask_cents=%d | price_cents=%d" % (observed, expected) in line
+               for line in messages(caplog, "order"))
+
+
+@pytest.mark.parametrize("direction,bid,ask", [
+    ("UP", "0.38", "0.39"), ("UP", "0.70", "0.71"),
+    ("DOWN", "0.61", "0.62"), ("DOWN", "0.29", "0.30"),
+])
+def test_buffer_does_not_make_an_out_of_band_ask_eligible(tmp_path, direction, bid, ask):
+    rig = Rig(tmp_path, MAX_ENTRY_CENTS=70, ENTRY_BUFFER_CENTS=2)
+    out = rig.t.enter_decision(decision(decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
+    assert (out.status, out.reason) == ("skipped", "price_out_of_band")
+    assert not rig.ex.creates()
+
+
+def test_buffered_affordability_reserves_at_the_limit(tmp_path):
+    rig = Rig(tmp_path, ENTRY_BUFFER_CENTS=2, CONTRACTS_PER_MARKET=2)
+    rig.ex.balances[2] = D("1.00")
+    assert enter(rig.t, limit=48).status == "placed"
+    assert rig.ex.creates()[0].body["count"] == "1.00"
+    assert rig.order()["price_cents"] == 50
+
+
+def test_paper_entry_records_buffered_limit(tmp_path):
+    rig = Rig(tmp_path, live=False, client=False, ENTRY_BUFFER_CENTS=2)
+    assert rig.t.enter_decision(decision()).status == "paper"
+    assert rig.order()["price_cents"] == 51
+
+
+@pytest.mark.parametrize("direction,bid,ask", [
+    ("UP", "0.47", "0.49"), ("DOWN", "0.47", "0.49"),
+])
+def test_buffered_reconciliation_uses_actual_better_fill_price(tmp_path, direction, bid, ask):
+    rig = Rig(tmp_path, ENTRY_BUFFER_CENTS=2)
+    rig.ex.set_book(TICKER, [(bid, "20")], [(str(D(1) - D(ask)), "20")])
+    out = rig.t.enter_decision(decision(decision=direction, yes_bid=D(bid), yes_ask=D(ask)))
+    assert out.status == "placed" and rig.order()["status"] == "filled"
+    fill = rig.ex.fills[0]
+    observed = D(ask) if direction == "UP" else D(1) - D(bid)
+    fill["yes_price_dollars"] = str(observed if direction == "UP" else D(1) - observed)
+    fill["no_price_dollars"] = str(D(1) - observed if direction == "UP" else observed)
+    rig.ex.balances[2] += D("0.02")
+    fee = D(fill["fee_cost"])
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes" if direction == "UP" else "no")
+    assert rig.t.manage()["reconciled"] == 1
+    row = rig.order()
+    assert D(str(row["cost"])) == observed
+    assert D(str(row["fees"])) == fee
+    assert D(str(row["pnl"])) == D(1) - observed - fee
+    assert row["error"] is None and rig.t.blocked() is None
 
 
 @pytest.mark.parametrize("direction,yes_bid,yes_ask,side,wire_price", [

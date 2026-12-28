@@ -428,7 +428,8 @@ class Trader:
               close_time=None, contracts=None):
         """Record (paper) or place (live) at most one order for this market. Never raises.
 
-        direction: "UP" (buys YES) or "DOWN" (buys NO). limit_price_cents: price of the contract being bought.
+        direction: "UP" (buys YES) or "DOWN" (buys NO). limit_price_cents: reference price of the contract being
+        bought, before the optional entry buffer.
         best_bid / best_ask: the YES book, in cents. spot_age_s / quote_age_s: age of the BTC price and of the
         Kalshi quote, in seconds (None is refused). close_time: the market close (datetime, ISO text or Unix
         seconds); live trading uses Kalshi's own value. contracts: how many to buy, at most CONTRACTS_PER_MARKET
@@ -448,7 +449,8 @@ class Trader:
         the book was unreadable or a side was empty); book_at and decided_at (the quote's age is their difference);
         spot_age_s (seconds), close_time and the optional contracts (a whole number from 1, capped at
         CONTRACTS_PER_MARKET; absent means CONTRACTS_PER_MARKET). STAY and any missing or unusable field skip the
-        market with a reason and send nothing. Entries are taker limits at the chosen side's ask. Returns an EntryResult.
+        market with a reason and send nothing. Taker limits use the selected ask plus the optional capped buffer.
+        Returns an EntryResult.
         """
         ticker = None
         try:
@@ -518,7 +520,8 @@ class Trader:
             problem = "wrong_series"
         if problem:
             return self._entry_skip(ticker, problem, mode, direction, limit_price_cents, best_bid, best_ask)
-        outcome, limit = risk.outcome_for(direction), risk.as_cents(limit_price_cents)
+        outcome, observed = risk.outcome_for(direction), risk.as_cents(limit_price_cents)
+        limit = min(observed + s.entry_buffer_cents, s.max_entry_cents)
         try:
             cid = risk.client_order_id(ticker, outcome)
         except ValueError:
@@ -537,9 +540,9 @@ class Trader:
                 if status == "halted":
                     return EntryResult("halted", reason, ticker, cid, mode=mode)
                 return self._skip(ticker, reason, mode)
-            return self._enter_live(ticker, direction.upper(), outcome, cid, limit, now,
+            return self._enter_live(ticker, direction.upper(), outcome, cid, observed, limit, now,
                                     (spot_age_s, quote_age_s, best_bid, best_ask), contracts)
-        return self._enter_paper(ticker, direction.upper(), outcome, cid, limit, now, close_dt, contracts)
+        return self._enter_paper(ticker, direction.upper(), outcome, cid, observed, limit, now, close_dt, contracts)
 
     def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before,
                  contracts=None):
@@ -581,7 +584,7 @@ class Trader:
                 return "halted", "max_consecutive_losses"
         return None
 
-    def _enter_paper(self, ticker, direction, outcome, cid, limit, now, close_dt, contracts):
+    def _enter_paper(self, ticker, direction, outcome, cid, observed, limit, now, close_dt, contracts):
         s = self.settings
         expires = now + timedelta(seconds=s.order_ttl_s)
         row = self._new_row(ticker, direction, outcome, cid, limit, "paper", "paper", now, expires, close_dt, None,
@@ -590,7 +593,7 @@ class Trader:
         if not self._insert(row):
             return self._skip(ticker, "already_attempted", "paper")
         _log(logging.INFO, "paper", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             price_cents=limit, contracts=contracts, entry="taker", cap=s.max_entry_cents,
+             observed_ask_cents=observed, price_cents=limit, contracts=contracts, entry="taker", cap=s.max_entry_cents,
              client_order_id=cid)
         return EntryResult("paper", "", ticker, cid, "", "paper")
 
@@ -601,7 +604,7 @@ class Trader:
         _log(logging.WARNING, "error", ticker=ticker, reason=reason, action=action, error=exc)
         return EntryResult(status, reason, ticker, cid, "", "live")
 
-    def _enter_live(self, ticker, direction, outcome, cid, limit, now, ages, contracts):
+    def _enter_live(self, ticker, direction, outcome, cid, observed, limit, now, ages, contracts):
         s = self.settings
         try:
             client = self._get_client()
@@ -652,10 +655,10 @@ class Trader:
         # the preflight calls took time: judge the caller's ages and the time to the close again, as of now
         later = self._now()
         elapsed = max(0.0, (later - now).total_seconds())
-        problem = risk.check_entry(s, direction, limit, _older(ages[0], elapsed), _older(ages[1], elapsed),
+        problem = risk.check_entry(s, direction, observed, _older(ages[0], elapsed), _older(ages[1], elapsed),
                                    ages[2], ages[3], (close_dt - later).total_seconds())
         if problem:
-            return self._entry_skip(ticker, problem, "live", direction, limit, ages[2], ages[3])
+            return self._entry_skip(ticker, problem, "live", direction, observed, ages[2], ages[3])
         now = later
         expiration_ts = risk.order_expiry(now.timestamp(), close_dt.timestamp(), s)
         try:
@@ -672,7 +675,8 @@ class Trader:
             same = self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s", (ticker,))
             return self._skip(ticker, "already_attempted" if same else "other_market_open", "live")
         _log(logging.INFO, "order", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             price_cents=limit, yes_price_cents=row["yes_price_cents"], contracts=contracts, status="submitting",
+             observed_ask_cents=observed, price_cents=limit, yes_price_cents=row["yes_price_cents"],
+             contracts=contracts, status="submitting",
              entry="taker", cap=s.max_entry_cents,
              client_order_id=cid, balance=balance)
         blocked = self.blocked()          # the kill switch may have been thrown while the preflight ran

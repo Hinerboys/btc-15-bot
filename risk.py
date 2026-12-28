@@ -31,6 +31,7 @@ class Settings:
     contracts: int = 1
     min_entry_cents: int = 40
     max_entry_cents: int = 60
+    entry_buffer_cents: int = 0
     max_spread_cents: int = 2
     max_spot_age_s: float = 15.0
     max_quote_age_s: float = 5.0
@@ -102,6 +103,7 @@ class Settings:
             contracts=number("CONTRACTS_PER_MARKET", d.contracts, int, 1, 2147483647),
             min_entry_cents=number("MIN_ENTRY_CENTS", d.min_entry_cents, int, 1, 99),
             max_entry_cents=number("MAX_ENTRY_CENTS", d.max_entry_cents, int, 1, 99),
+            entry_buffer_cents=number("ENTRY_BUFFER_CENTS", d.entry_buffer_cents, int, 0, 99),
             max_spread_cents=number("MAX_SPREAD_CENTS", d.max_spread_cents, int, 0, 98),
             max_spot_age_s=number("MAX_SPOT_AGE_S", d.max_spot_age_s, float, 0.0, 3600.0),
             max_quote_age_s=number("MAX_QUOTE_AGE_S", d.max_quote_age_s, float, 0.0, 3600.0),
@@ -152,7 +154,7 @@ def check_entry(s, direction, limit_price_cents, spot_age_s, quote_age_s, best_b
                 seconds_to_close=None):
     """None when the entry passes every pure guard, otherwise a short reason code (first failure wins).
 
-    Entries are takers priced at the ask for the selected outcome.
+    The configured entry path checks the selected outcome's observed ask before applying its limit buffer.
     """
     side = direction.upper() if isinstance(direction, str) else None
     if side not in ("UP", "DOWN"):

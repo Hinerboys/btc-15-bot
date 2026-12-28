@@ -21,6 +21,7 @@ def test_defaults_are_paper_and_conservative():
     s = risk.Settings.from_env({})
     assert (s.live, s.kill_switch, s.env, s.exchange_index) == (False, False, "prod", 2)
     assert s.contracts == 1 and (s.min_entry_cents, s.max_entry_cents) == (40, 60)
+    assert s.entry_buffer_cents == 0
     assert (s.max_spread_cents, s.max_spot_age_s, s.max_quote_age_s, s.order_ttl_s) == (2, 15, 5, 45)
     assert s.daily_loss_limit is None and s.max_consecutive_losses is None
     assert s.min_seconds_to_close == 60
@@ -62,11 +63,16 @@ def test_overrides():
     ("CONTRACTS_PER_MARKET", "two"), ("MIN_ENTRY_CENTS", "0"), ("MAX_ENTRY_CENTS", "100"),
     ("MAX_SPOT_AGE_S", "nan"), ("MAX_SPOT_AGE_S", "inf"), ("MAX_CLOCK_SKEW_S", "30"),
     ("ORDER_TTL_S", "1"), ("KALSHI_ENV", "staging"), ("MAX_API_ERRORS", "0"),
+    ("ENTRY_BUFFER_CENTS", "-1"), ("ENTRY_BUFFER_CENTS", "100"), ("ENTRY_BUFFER_CENTS", "1.5"),
     ("DAILY_LOSS_LIMIT", "-3"), ("DAILY_LOSS_LIMIT", "lots"), ("MAX_CONSECUTIVE_LOSSES", "x"),
 ])
 def test_bad_values_name_the_variable(name, value):
     with pytest.raises(ValueError, match=name):
         risk.Settings.from_env({name: value})
+
+
+def test_entry_buffer_setting_is_in_described_rules():
+    assert risk.Settings.from_env({"ENTRY_BUFFER_CENTS": "2"}).describe()["entry_buffer_cents"] == 2
 
 
 def test_inverted_entry_band_is_rejected():
