@@ -9,6 +9,24 @@ Run tests: `pip install -r requirements.txt pytest pgserver && python -m pytest 
 - Python is pinned to 3.12 in `.python-version` (also read by Railway Railpack).
 - `pip install -r requirements.txt`, set `DATABASE_URL` (Railway Postgres), then `python bot.py`.
 - Railway: new project, new Postgres, `Procfile` runs `bot.py` as a worker. The predictor needs no Kalshi keys (public read-only data); placing orders and `check_kalshi.py`'s login and balance checks do (see "Trading").
+
+### Separate crypto market collector on Railway
+
+1. In the same Railway project as the existing Postgres, create a **new** GitHub service from this repo and select the `hinerboys-multi-market-collector` branch. Do not change the BTC service or its branch.
+2. Set the new service's **Start Command** to `python -m collector.run` before deploying. This overrides the repo's `Procfile`, which starts the BTC bot. Use **one replica** and do not assign a public domain.
+3. Set `DATABASE_URL` to the existing Postgres service's private URL, for example `${{Postgres.DATABASE_URL}}` if the service is named `Postgres`. The database user must be able to create and use the `collector` schema. Do not copy trading variables or Kalshi keys into this service.
+
+The collector writes only `collector.markets` and `collector.snapshots`. Kalshi's reported result and expiration value grade the market; Coinbase Exchange USD trades are timestamped observations, not the CF Benchmarks settlement index. Spot is null when no usable observation is available; products without a feed are labeled unavailable and never substituted with a proxy. The worker logs a heartbeat and one summary per market at close.
+
+| Optional variable | Default and behavior |
+|---|---|
+| `COLLECTOR_SERIES` | `KXETH15M,KXSOL15M,KXXRP15M`. To add a market, append one or more of `KXDOGE15M`, `KXADA15M`, `KXBCH15M`, `KXZEC15M`, `KXBNB15M`, `KXHYPE15M`, `KXTON15M`, `KXNEAR15M`, then redeploy. The corresponding Coinbase Exchange USD products were verified in its public listing. Unknown or repeated series are rejected. BTC and Gold are not supported. |
+| `COLLECTOR_KALSHI_GAP_S` | `1.5` seconds minimum between **all** Kalshi request starts, using `api.elections.kalshi.com` only. On 429, all Kalshi reads pause for at least 60 seconds or `Retry-After`, whichever is longer, with escalating backoff on repeat throttling. |
+| `COLLECTOR_OPEN_EVERY_S` | `6` seconds per series with the default three, or longer as series are added. Default is the greater of 6 seconds and the number of enabled series times the Kalshi gap plus 0.5 seconds per series. Open window: 5 seconds before to 120 seconds after open. |
+| `COLLECTOR_LATE_EVERY_S` | The greater of `30` seconds and the same series-count allowance, from the end of the open window until market close. |
+| `COLLECTOR_OFFSETS_S` | Comma-separated phases in series order, default `0,2,4` for three series at the default Kalshi gap. Omit for automatic spacing when adding markets. Custom offsets must be below both cadences and at least one Kalshi gap apart, including the wrap to the next cycle. |
+
+With four series, the default open spacing becomes 8 seconds per series; with all eleven, it becomes 22 seconds. These are targets: market discovery, strike and settlement checks, slow responses, and throttling share the same budget. Missed snapshots are skipped, not replayed.
 - Each Kalshi `KXBTC15M` market gets one prediction ~1 minute after it opens (UP / DOWN / STAY), graded against Kalshi's official result. STAY is not graded.
 - **Deploying a version that adds columns or tables.** The first start runs a one-time, idempotent schema upgrade (see "Data capture"). Stop the old running instance before the first deploy of this version: it can leave a session that is idle inside a transaction, and that session can delay the one-time `ALTER TABLE` by up to about 45 seconds (the upgrade retries for that long; if the old session still holds its lock after that, start-up fails with a lock error and Railway restarts the worker). Nothing is lost either way, and later deploys take no table locks.
 
