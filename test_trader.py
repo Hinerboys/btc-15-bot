@@ -1063,6 +1063,22 @@ def test_a_filled_order_is_settled_and_reconciled_against_the_balance(tmp_path, 
         assert signature is None or signature not in caplog.text
 
 
+def test_new_order_uses_current_balance_not_a_prior_reconciled_balance(tmp_path):
+    rig = Rig(tmp_path)
+    rig.seed(ticker=NEXT_TICKER, reconciled=T0)
+    rig.sql("UPDATE trader_orders SET balance_before = ? WHERE ticker = ?", ("17.28", NEXT_TICKER))
+    rig.ex.balances[2] = D("75.60")
+    assert rig.t.manage() == {"orders": 0, "cancels": 0, "reconciled": 0}
+    res = enter(rig.t)
+    assert res.status == "placed"
+    assert D(str(rig.order()["balance_before"])) == D("75.60")
+    rig.ex.fill(res.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "yes")
+    assert rig.t.manage()["reconciled"] == 1
+    assert rig.order()["error"] is None and rig.t.blocked() is None
+
+
 def test_totals_exclude_unfilled_paper_and_unreconciled_and_disclose_incomplete(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     rig = Rig(tmp_path)
