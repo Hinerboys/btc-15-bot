@@ -88,6 +88,46 @@ Unset means the default shown. An invalid value is an error that names the varia
 
 There is no loss-based halt unless you set `DAILY_LOSS_LIMIT` or `MAX_CONSECUTIVE_LOSSES`. The integrity halts below are always on.
 
+#### Trading manually alongside the bot
+
+The recommended arrangement is **separate Kalshi subaccounts**: keep manual trades in subaccount `0` and
+give the bot a different, funded subaccount by setting `KALSHI_SUBACCOUNT` to its number. Confirm that the
+API key can access that subaccount (a key restricted to another subaccount cannot), and verify its Crypto &
+Commodities shard balance before enabling the bot. Confirm that orders, fills and balance reads use that
+subaccount; an unset setting may show aggregate balances and is not isolation. Transferring funds, changing
+Railway variables and redeploying require operator approval.
+
+Manual activity in the bot's own subaccount is **not supported** by the current integrity checks: it can
+trigger `unowned_orders`, `unknown_fill` or `balance_mismatch`. Merely ignoring unmatched fills and account
+balance changes would allow the bot and a person to stack exposure on the same market, and would also conceal
+duplicate processes or unexplained cash movements. With isolated subaccounts the account-level balance check
+remains active within the bot's subaccount; transfers or other activity in that subaccount can still cause a
+halt. Isolation does not prevent you and the bot from holding positions in the same market across
+subaccounts; monitor your total exposure yourself. The existing per-order fill, settlement and balance
+guards are unchanged.
+
+A one-off repair for the 2026-12-27 `KXBTC15M-26DEC270715-15` incident is available in
+`repair_unknown_fill.py`. It assumes the exchange data has independently been verified: 5 NO at 62 cents,
+fee $0.0825 and final result NO. It checks the stored incident halt, order and fill totals in a single
+transaction, preserves an existing reconciliation timestamp, and never clears the halt. **Do not run it
+against production without separate approval**. First stop the worker and any other database writers,
+verify the target database/account and exchange evidence, and take a database backup. From a checkout that
+contains the script, with the intended Railway environment linked, preview with:
+
+    railway run python repair_unknown_fill.py
+
+Only after reviewing the preview and obtaining approval for the write, apply with:
+
+    railway run python repair_unknown_fill.py --confirm REPAIR-0715-15
+
+The script refuses mismatched evidence or an already repaired order; investigate rather than bypassing a
+refusal. It does not retrieve exchange data, verify the current account balance, or resolve any other order.
+Keep the worker stopped and obtain separate approval before clearing the halt. Verify the repaired row,
+account balance, open orders and subaccount configuration; then `railway run python trader.py status` to
+confirm the halt, followed by `railway run python trader.py resume`. Resume also resets the consecutive-loss
+count; it does not clear a kill switch. Check `status` again before restarting the worker. If trading should
+remain disabled, keep `TRADE_SIGNAL=off` or the kill switch on until separately approved.
+
 A live entry must pass every one of these, in this order. The first failure is logged as `trade skip | reason=...` and nothing is sent:
 1. Direction is `UP` or `DOWN`. Every price is a whole number of cents from 1 to 99 (`0.48` is refused; pass `48`).
 2. The YES book has a bid and an ask, is not crossed, and its spread is at most `MAX_SPREAD_CENTS`.
