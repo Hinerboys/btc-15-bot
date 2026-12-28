@@ -17,6 +17,7 @@ from collector import db, source
 LOG = logging.getLogger("collector")
 PRE, POST = 5, 120
 SLOT_GRACE = 1.75
+LOOP_WAIT = 0.15
 DB_BUFFER = 1000
 
 
@@ -59,10 +60,14 @@ class Settings:
         return cls(names, offsets, open_every, late_every, kalshi_gap)
 
 
+def can_capture(market, now):
+    return now < market.closed and not market.graded and market.status not in {"closed", "determined"}
+
+
 def slot(market, now, offset, settings):
-    elapsed = (now - market.opened).total_seconds()
-    if now >= market.closed or market.graded or market.status in {"closed", "determined"}:
+    if not can_capture(market, now):
         return None
+    elapsed = (now - market.opened).total_seconds()
     if elapsed < POST:
         kind, start, every = "open", offset - PRE, settings.open_every
     else:
@@ -74,6 +79,18 @@ def slot(market, now, offset, settings):
     if elapsed - scheduled >= SLOT_GRACE:
         return None
     return kind, index, market.opened + timedelta(seconds=scheduled)
+
+
+def late_slot_imminent(window, now, offset, cadence, lead):
+    market = window.market
+    if not can_capture(market, now):
+        return False
+    first = market.opened + timedelta(seconds=POST + offset)
+    index = max(0, math.ceil((now - first).total_seconds() / cadence))
+    if window.last_slot == ("late", index):
+        index += 1
+    due = first + timedelta(seconds=index * cadence)
+    return due < market.closed and (due - now).total_seconds() < lead
 
 
 @dataclass
@@ -105,14 +122,34 @@ class Collector:
         now, mono = self.clock.now(), self.monotonic()
         self.finish_windows(now)
         self.flush(mono)
+        now, mono = self.clock.now(), self.monotonic()
         if mono >= self.heartbeat_due:
-            LOG.info("heartbeat | active %d | pending snapshots %d | dropped %d | feed errors %d | "
+            counts = {series: 0 for series in self.settings.series}
+            for w in self.windows.values():
+                counts[w.market.series] += w.rows
+            LOG.info("heartbeat | active %d | rows %s | pending snapshots %d | dropped %d | feed errors %d | "
                      "kalshi 429s %d | coinbase 429s %d | kalshi pause %.0fs | db %s",
-                     len(self.windows), len(self.snapshots), self.dropped, self.feed_errors,
+                     len(self.windows), ",".join(f"{s}:{n}" for s, n in counts.items()),
+                     len(self.snapshots), self.dropped, self.feed_errors,
                      self.kalshi.throttles, self.coinbase.throttles, max(0, self.kalshi.cooldown_until - mono),
                      "connected" if self.conn is not None else "retrying")
             self.heartbeat_due = mono + 300
         if not self.kalshi.ready() or len(self.market_rows) >= 500:
+            return
+        eligible = []
+        for w in self.windows.values():
+            candidate = slot(w.market, now, self.offsets[w.market.series], self.settings)
+            if candidate is not None and candidate[:2] != w.last_slot:
+                eligible.append((candidate, w))
+        if eligible:
+            candidate, w = min(eligible, key=lambda item: item[0][2])
+            w.last_slot = candidate[:2]
+            self.capture(w, candidate)
+            return
+        # Discovery repeats at intervals that can align with the same late slot every cycle.
+        lead = max(self.settings.kalshi_gap, source.READ_TIMEOUT) + LOOP_WAIT
+        if any(late_slot_imminent(w, now, self.offsets[w.market.series], self.settings.late_every, lead)
+               for w in self.windows.values()):
             return
         key = min(self.discovery, key=self.discovery.get)
         if mono >= self.discovery[key]:
@@ -125,16 +162,7 @@ class Collector:
             strike.strike_due, strike.strike_tries = mono + 20, strike.strike_tries + 1
             self.refresh(strike.market.series, strike.market.ticker)
             return
-        eligible = []
-        for w in self.windows.values():
-            candidate = slot(w.market, now, self.offsets[w.market.series], self.settings)
-            if candidate is not None and candidate[:2] != w.last_slot:
-                eligible.append((candidate, w))
-        if eligible:
-            candidate, w = min(eligible, key=lambda item: item[0][2])
-            w.last_slot = candidate[:2]
-            self.capture(w, candidate)
-        elif self.pending_settlement is not None:
+        if self.pending_settlement is not None:
             series, ticker = self.pending_settlement
             self.pending_settlement = None
             self.refresh(series, ticker)
@@ -279,7 +307,7 @@ def main():
         try:
             while not stop.is_set():
                 worker.step()
-                stop.wait(0.15)
+                stop.wait(LOOP_WAIT)
         finally:
             worker.flush(time.monotonic(), force=True)
             if worker.conn is not None:

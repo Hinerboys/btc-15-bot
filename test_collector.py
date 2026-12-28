@@ -215,3 +215,38 @@ def test_capture_saves_spot_with_book_and_skips_an_expired_slot(monkeypatch):
     monkeypatch.setattr(source, "book_at", lambda *_: pytest.fail("stale slot fetched a book"))
     worker.capture(window, ("open", 0, OPEN))
     assert len(worker.snapshots) == 1
+
+
+@pytest.mark.parametrize("discovery_lead", [0, 0.25])
+def test_recurring_discovery_does_not_starve_phase_zero(monkeypatch, discovery_lead):
+    settings = Settings.from_env({})
+    elapsed = [149.5]
+    discovery_starts = []
+    now = lambda: OPEN + timedelta(seconds=elapsed[0])
+    clock = SimpleNamespace(now=now, sync_if_due=lambda: None, epoch=lambda: now().timestamp())
+
+    def http_get(url, **kwargs):
+        if url.endswith("/markets"):
+            discovery_starts.append(elapsed[0])
+            elapsed[0] += 2.2
+            payload = {"markets": []}
+        else:
+            payload = {"orderbook_fp": {"yes_dollars": [["0.4000", "1"]]}}
+        return SimpleNamespace(status_code=200, json=lambda: payload)
+
+    mono = lambda: elapsed[0]
+    reader = source.ReadBudget(source.KALSHI, settings.kalshi_gap, SimpleNamespace(get=http_get), monotonic=mono)
+    worker = Collector(settings, reader, SimpleNamespace(ready=lambda: False), clock, monotonic=mono)
+    worker.heartbeat_due = 1000
+    worker.discovery = dict.fromkeys(settings.series, 1000)
+    worker.discovery[ETH] = 150 - discovery_lead
+    monkeypatch.setattr(worker, "flush", lambda *_: None)
+    for series in settings.series:
+        worker.observe(replace(market(series), strike=Decimal(1)))
+    while elapsed[0] < 218:
+        worker.step()
+        elapsed[0] += 0.125
+
+    assert len(discovery_starts) == 3
+    assert {series: sum(row[0] == series for row in worker.snapshots)
+            for series in settings.series} == dict.fromkeys(settings.series, 3)

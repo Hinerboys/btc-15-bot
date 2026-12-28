@@ -11,6 +11,7 @@ import feeds
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com"
+READ_TIMEOUT = 2.5
 DEFAULT_SERIES = ("KXETH15M", "KXSOL15M", "KXXRP15M")
 PRODUCTS: dict[str, str | None] = {
     "KXETH15M": "ETH-USD", "KXSOL15M": "SOL-USD", "KXXRP15M": "XRP-USD",
@@ -36,7 +37,7 @@ class ReadBudget:
             raise RuntimeError("request attempted outside read budget")
         self.next_at = self.monotonic() + self.gap
         try:
-            response = self.session.get(self.base + path, params=params, timeout=2.5, allow_redirects=False)
+            response = self.session.get(self.base + path, params=params, timeout=READ_TIMEOUT, allow_redirects=False)
             if response.status_code == 429:
                 delay = retry_after(response.headers.get("Retry-After"), self.wall())
                 backoff = min(900, 60 * 2 ** min(self.failure_streak, 4))
