@@ -64,6 +64,20 @@ def _clean(value, limit=120):
     return str(value).replace("\n", " ").replace("|", "/")[:limit]
 
 
+def _lockout_max_cents(env, entry_cap):
+    text = env.get("LOCKOUT_MAX_CENTS")
+    if text is None:
+        return entry_cap
+    try:
+        cents = int(text)
+    except ValueError:
+        pass
+    else:
+        if 1 <= cents <= 99:
+            return cents
+    raise ValueError("LOCKOUT_MAX_CENTS must be a whole number from 1 to 99, got %r" % text)
+
+
 def _decimal(value):
     """A finite Decimal from an int, float or Decimal (not a bool, text or None), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
@@ -209,9 +223,10 @@ class Scan:
     """Consume the capture loop's observations; never trade after a missing or late check."""
 
     def __init__(self, ticker, opened, clock, min_distance, max_seconds, rules, config=(5, 60, 5, (60,)),
-                 submit=None):
+                 submit=None, *, lockout_max_cents=None):
         self.ticker, self.opened, self.clock = ticker, opened, clock
         self.min_distance, self.max_seconds, self.rules = min_distance, max_seconds, rules
+        self.lockout_max_cents = rules.max_entry_cents if lockout_max_cents is None else lockout_max_cents
         start, end, interval, self.marks = config
         self.lock_checks = set(range(start, end + 1, interval))
         self.events = sorted(self.lock_checks | set(self.marks))
@@ -253,9 +268,9 @@ class Scan:
         distance = spot - strike
         direction = "UP" if distance > 0 else "DOWN"
         price = ask if direction == "UP" else 1 - bid
-        if mark in self.lock_checks and price * 100 > self.rules.max_entry_cents:
+        if mark in self.lock_checks and price * 100 > self.lockout_max_cents:
             self._stop("scan_lockout", seconds=mark, side="yes" if direction == "UP" else "no",
-                       price_cents=price * 100)
+                       price_cents=price * 100, lockout_max_cents=self.lockout_max_cents)
             return
         self.index += 1
         if (mark in self.marks and abs(distance) >= self.min_distance
@@ -304,10 +319,12 @@ def new_scan(ticker, opened, clock, config):
     try:
         import risk
         rules = risk.Settings.from_env()
+        lockout_max_cents = _lockout_max_cents(os.environ, rules.max_entry_cents)
     except ValueError as exc:
-        LOG.error("trade hook | invalid scan settings: %s", _clean(exc))
+        LOG.error("trade hook | invalid scan settings: %s; trading stays off", _clean(exc))
         return None
-    return Scan(ticker, opened, clock, minimum, maximum, rules, config=config)
+    return Scan(ticker, opened, clock, minimum, maximum, rules, config=config,
+                lockout_max_cents=lockout_max_cents)
 
 
 def manage():
@@ -354,6 +371,13 @@ def startup():
             except ValueError as exc:
                 fields.append("mode=invalid_settings")
                 LOG.error("trade hook | %s: no order is placed until it is fixed", _clean(exc))
+        if mode == "scan":
+            try:
+                threshold = _lockout_max_cents(os.environ, rules.max_entry_cents if rules else None)
+            except ValueError as exc:
+                threshold = "invalid"
+                LOG.error("trade hook | %s; trading stays off", _clean(exc))
+            fields.append("LOCKOUT_MAX_CENTS=%s" % ("unavailable" if threshold is None else threshold))
         fields.append("kalshi_key=%s" % ("set" if os.environ.get("KALSHI_API_KEY_ID")
                                          and os.environ.get("KALSHI_PRIVATE_KEY") else "missing"))
         LOG.info("trade hook | %s", " | ".join(fields))
