@@ -170,6 +170,9 @@ def on_decision(decision, environ=None):
         env = os.environ if environ is None else environ
         if entry_mode(env) != "single":
             return None
+        if env.get("MANUAL_AUTO_SELL_ENABLED", "").strip().lower() in ("1", "true"):
+            with _trade_lock:
+                return _on_decision(decision, ticker, env)
         return _on_decision(decision, ticker, env)
     except Exception:
         LOG.exception("trade hook | failed | ticker=%s", _clean(ticker))
@@ -337,6 +340,42 @@ def manage():
     except Exception:
         LOG.exception("trade hook | manage failed")
         return None
+
+
+def start_manual_exits():
+    if os.environ.get("MANUAL_AUTO_SELL_ENABLED", "").strip().lower() not in ("1", "true"):
+        return
+    module = _load_trader()
+    if module is None:
+        return
+    try:
+        instance = module.get_trader()
+        if instance.manual is None or not instance.settings.live:
+            return
+        import feeds
+        import kalshi_client as kc
+        import manual_exit
+
+        with instance._db():
+            pass
+        signal, _, entry_deadline = settings()
+
+        def paused():
+            seconds_into_market = feeds.CLOCK.epoch() % 900
+            return _trade_lock.locked() or (signal != "off" and
+                                           (seconds_into_market <= float(entry_deadline) + 5 or
+                                            seconds_into_market >= 895))
+
+        rules = instance.settings
+        client = kc.KalshiClient.from_env(env=rules.env, exchange_index=rules.exchange_index,
+                                          subaccount=rules.subaccount, max_skew_s=rules.max_clock_skew_s,
+                                          timeout=(2, 3), read_retries=0,
+                                          request_gate=manual_exit.RequestBudget(paused))
+        worker = manual_exit.Worker(instance, client, paused)
+        threading.Thread(target=worker.run, name="manual-auto-sell", daemon=True).start()
+        LOG.info("manual exit | started | shard=%s | subaccount=%s", rules.exchange_index, rules.subaccount)
+    except Exception:
+        LOG.exception("manual exit | could not start; predictions and entry management continue")
 
 
 def startup():

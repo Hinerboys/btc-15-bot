@@ -54,7 +54,7 @@ not implemented here: no new database writes or trading-schema semantics are int
 
 Files: `kalshi_client.py` (signed Kalshi REST), `risk.py` (the rules), `trader.py` (entry, cancel, reconcile, plus a small CLI), `live_hook.py` (the bridge from `bot.py`: which signal is traded and when), `check_kalshi.py` (connection check). `fake_exchange.py` is a strict local stand-in for Kalshi that the trading tests use. `bot.py` calls the trader only through `live_hook.py`, described under "Calling it from bot.py".
 
-**Safety model.** Nothing is traded until you choose a signal: `TRADE_SIGNAL` is off by default, and with it off the bot never asks the trader for an order. With `TRADE_SIGNAL` set and `LIVE` unset the trader runs in paper mode: `trader.enter()` only records the intent in the database (`mode = 'paper'`) and makes no network call. A real order needs `TRADE_SIGNAL` set, `LIVE=1`, credentials, no kill switch and no halt, and every real order is sent from one function (`Trader._enter_live`) after its database row is written. One order per market (up to `CONTRACTS_PER_MARKET` contracts), one attempt per market, one market at a time. Orders are expiring, non-post-only limit orders at the chosen side's ask plus any configured buffer, capped at the entry maximum. Everything fails closed: an invalid setting, a missing field or an unexpected error means no order.
+**Safety model.** Automated entries require a signal: `TRADE_SIGNAL` is off by default. With a signal and without `LIVE`, the trader only records the intent in the database (`mode = 'paper'`). A live entry needs `LIVE=1`, credentials, no kill switch and no halt. It is sent from `Trader._enter_live` after the intent is written, at most once per market and one market at a time. Entries are expiring, non-post-only limit orders at the chosen side's ask plus any configured buffer, capped at the entry maximum. Separately, [manual trade auto-sell](#manual-trade-auto-sell) is opt-in. Missing or invalid data never authorizes a live write.
 
 ### The rules (environment variables)
 Unset means the default shown. An invalid value is an error that names the variable (`enter()` returns `error` and sends nothing, and `check_kalshi.py` stops; for the three variables read by `live_hook.py`, trading stays off and the error is logged); it never silently falls back to a default. With none of these set, a deploy behaves exactly like the paper predictor and places and records no order.
@@ -145,12 +145,31 @@ Paper first, then the connection check, then real money. Every step is a Railway
 
 ### Stopping it
 - `railway ssh -- python trader.py kill` sets a database kill flag. It is checked on every entry and every `manage()` call, which cancels what is resting. Undo with `python trader.py unkill`.
-- Set `TRADE_SIGNAL=off` and redeploy to stop asking for new orders. Orders already on Kalshi are still cancelled, refreshed and reconciled: `manage()` runs every cycle whatever `TRADE_SIGNAL` is.
+- Set `TRADE_SIGNAL=off` and redeploy to stop automated entries; set `MANUAL_AUTO_SELL_ENABLED=0` to stop the separate manual exit worker. Bot orders already on Kalshi are still cancelled, refreshed and reconciled.
 - Or set `KILL_SWITCH=1` (or `LIVE=0`) in the Railway variables and redeploy. The new process refuses entries and cancels leftover resting orders on its first `manage()` call.
 - Last resort: delete the API key in Kalshi. The bot can then neither send nor cancel anything, so also cancel whatever is resting in Kalshi.
 - Backstop: every live order carries an expiry on Kalshi's side (`ORDER_TTL_S`, and never later than `CANCEL_BEFORE_CLOSE_S` before the close), so a dead bot cannot leave an order resting into the close.
 
 `python trader.py status` prints the mode, settings (no secrets), kill and halt state, open orders, the last 10 orders and today's live P&L. `python trader.py halt "reason"` halts by hand and `python trader.py resume` clears a halt (and restarts the consecutive-loss count). `python trader.py manage` runs one `manage()` cycle.
+
+### Manual trade auto-sell
+
+Set `MANUAL_AUTO_SELL_ENABLED=1`, `LIVE=1`, and explicitly set `KALSHI_SUBACCOUNT` (`0` for primary). `TRADE_SIGNAL=off` allows manual exits without bot entries. Leave the feature flag unset or `0` to keep the original behavior. Run this service on one live worker per account and database.
+
+1. Place the trade yourself in Kalshi. In the deployed worker's account and database environment, run `python trader.py approve-manual <kalshi-order-id>` for each manual order that contributes fills, including manual reductions. Kalshi's documented API does not identify app or website orders, so a client ID alone is not approval. The worker logs unapproved order IDs during evaluation. Approval is not an order and does not clear a halt.
+2. The worker discovers positions approximately every 30 seconds, then evaluates eligible positions approximately every 5 seconds in the exit window. It won't sell while the market has unresolved or working orders, unknown fills, mismatched holdings, or possible bot exposure. Entry and existing order management have priority; rate limits and stale or missing inputs can cause the worker to miss an exit.
+3. In the final window, the held side's bid must first reach the arm threshold. After that, the bot holds only while BTC is strictly more than the configured gap beyond the strike in the held side's favor and the bid is at least the arm threshold. Otherwise it sends an immediate-or-cancel, reduce-only sell at the held side's bid. A bid below the floor at the exit trigger leaves the position to settlement; a position that never arms also settles normally.
+
+| Variable | Default |
+|---|---:|
+| `MANUAL_AUTO_SELL_ARM_CENTS` | 95 |
+| `MANUAL_AUTO_SELL_GAP_USD` | 100 |
+| `MANUAL_AUTO_SELL_WINDOW_S` | 300 |
+| `MANUAL_AUTO_SELL_FLOOR_CENTS` | 85 |
+
+`KILL_SWITCH`, database kill/halt flags, and `LIVE=0` block new exits. An ambiguous IOC is never resubmitted: its intent survives restarts, and a fresh IOC for residual size is possible only after matching the prior terminal order and fills. Check `python trader.py status` for pending exits and use the `manual exit` log to identify the order. A read-back that never establishes the outcome leaves auto-sell paused on that ticker.
+
+Approved manual fills are recorded separately and no longer treated as `unknown_fill`. Approval does not waive bot balance checks. Kalshi's documented balances do not identify a complete, exact sequence of cash movements between two reads; the bot does not guess an adjustment. A manual trade that changes available cash while a bot trade is reconciling can therefore still cause `balance_mismatch`. If that happens, inspect the account and logs before resuming; leaving automated entries off avoids overlapping bot balance reconciliation.
 
 ### Halts (always on)
 Trading stops, resting orders are cancelled and nothing new is sent until `python trader.py resume`. The reason is in the log (`trade halt | reason=...`) and in `trader.py status`.
@@ -158,7 +177,7 @@ Trading stops, resting orders are cancelled and nothing new is sent until `pytho
 - `MAX_API_ERRORS` unexplained errors or timeouts in a row from the same call (a success of a different call does not reset the count), or any API error it does not recognise.
 - Before every live entry it asks Kalshi for the orders on that market. An order there that is not cancelled-with-nothing-filled and that this bot's database did not write (a wiped database, another process) halts trading (`unowned_orders`).
 - An order whose side, price or size read back differently from what was sent (`order_mismatch`), an order status it does not know, or a cancel that will not take.
-- Reconcile, after every market, checks the fills and the balance against the books. It reads every fill on the account from just before the order was created (`MAX_CLOCK_SKEW_S` plus 5 s, so 15 s by default) onward, whatever the market, and any fill that belongs to another order id halts at once (`unknown_fill`), so a manual trade or a second process is caught. Also: fills that do not add up, a balance that stays off by more than the tolerance for 2 minutes (`balance_mismatch`), or a filled market still unsettled 10 minutes after the close. The 2-minute grace period is kept per kind of mismatch (`trader_orders.mismatch_kind`): it restarts when the kind changes and clears when the check passes. With `KALSHI_SUBACCOUNT` set, only that subaccount's fills are read.
+- Reconcile, after every market, checks the fills and the balance against the books. It reads every fill on the account from just before the order was created (`MAX_CLOCK_SKEW_S` plus 5 s, so 15 s by default) onward, whatever the market. A fill belonging to another order ID halts at once (`unknown_fill`) unless the manual exit feature is enabled and verifies its ownership. Other halts include fills that do not add up, a balance that stays off by more than the tolerance for 2 minutes (`balance_mismatch`), or a filled market still unsettled 10 minutes after the close. The 2-minute grace period is kept per mismatch kind (`trader_orders.mismatch_kind`). With `KALSHI_SUBACCOUNT` set, only that subaccount's fills are read.
 - Optional: `MAX_CONSECUTIVE_LOSSES`.
 
 An order whose outcome is unknown (timeout, 5xx) is never sent again. `manage()` looks it up by its `client_order_id` (`b15:<ticker>:<yes|no>`, the same every time for a market and side) and resolves it.

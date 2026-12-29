@@ -201,16 +201,24 @@ class FakeExchange:
         order["remaining_count_fp"] = money(remaining - n, 2)
         if remaining == n:
             order["status"] = "executed"
-        self.wallet(sub)[order["exchange_index"]] -= fee
+        wallet = self.wallet(sub)
+        shard = order["exchange_index"]
+        wallet[shard] -= fee
         self._seq += 1
         fill = {"fill_id": "fill-%d" % self._seq, "order_id": order_id, "ticker": order["ticker"],
                 "outcome_side": order["outcome_side"], "book_side": order["book_side"], "count_fp": money(n, 2),
                 "yes_price_dollars": order["yes_price_dollars"], "no_price_dollars": order["no_price_dollars"],
                 "is_taker": taker, "created_time": zulu(self.now), "fee_cost": money(fee),
-                "subaccount_number": sub}
+                "subaccount_number": sub, "exchange_index": shard}
         self.fills.append(fill)
         pos = self.holdings(sub).setdefault(order["ticker"], {"yes": D(0), "no": D(0)})
-        pos[order["outcome_side"]] += n
+        if order.get("_reduce"):
+            held_side = "yes" if order["book_side"] == "ask" else "no"
+            assert pos[held_side] - pos[order["outcome_side"]] >= n
+            pos[held_side] -= n
+            wallet[shard] += D(order[held_side + "_price_dollars"]) * n
+        else:
+            pos[order["outcome_side"]] += n
         return fill
 
     def close_market(self, ticker):
@@ -244,7 +252,8 @@ class FakeExchange:
     def _cancel(self, order):
         remaining = D(order["remaining_count_fp"])
         side_price = D(order["yes_price_dollars"]) if order["book_side"] == "bid" else D(order["no_price_dollars"])
-        self.wallet(order["_sub"])[order["exchange_index"]] += side_price * remaining
+        if not order.get("_reduce"):
+            self.wallet(order["_sub"])[order["exchange_index"]] += side_price * remaining
         order["status"] = "canceled"
         order["remaining_count_fp"] = "0.00"
         order["_stale"] = self.cancel_lag_reads
@@ -551,7 +560,16 @@ class FakeExchange:
 
         count = D(body["count"])
         bid = body["side"] == "bid"
-        cost = (yes_price if bid else 1 - yes_price) * count
+        reduce = body.get("reduce_only", False)
+        if reduce:
+            if body["time_in_force"] != "immediate_or_cancel":
+                return bad("reduce only needs immediate_or_cancel")
+            pos = self.holdings(sub).get(body["ticker"], {"yes": D(0), "no": D(0)})
+            held = pos["no"] - pos["yes"] if bid else pos["yes"] - pos["no"]
+            if held <= 0:
+                return bad("no position to reduce")
+            count = min(count, held)
+        cost = D(0) if reduce else (yes_price if bid else 1 - yes_price) * count
         shard = market["exchange_index"]
         funds = self.wallet(sub)
         if funds[shard] < cost:
@@ -579,7 +597,7 @@ class FakeExchange:
             side_price = yes_price if bid else 1 - yes_price
             fee = (D("0.07") * crossed * side_price * (1 - side_price)).quantize(D("0.01"),
                                                                                 rounding=ROUND_CEILING)
-            if funds[shard] < cost + fee:
+            if not reduce and funds[shard] < cost + fee:
                 return self._error(400, "insufficient_balance", "not enough balance for cost and fee")
         self._seq += 1
         order_id = "order-%d" % self._seq
@@ -591,12 +609,15 @@ class FakeExchange:
             "initial_count_fp": money(count, 2), "fill_count_fp": "0.00", "remaining_count_fp": money(count, 2),
             "taker_fees_dollars": "0.0000", "maker_fees_dollars": "0.0000",
             "expiration_time": zulu(expiry) if expiry else None, "created_time": zulu(self.now),
-            "last_update_time": zulu(self.now), "exchange_index": shard,
+            "last_update_time": zulu(self.now), "exchange_index": shard, "subaccount_number": sub,
             "_sub": sub, "_exp": expiry, "_lag": self.new_order_404_reads, "_stale": 0, "_stale_remaining": "0.00",
+            "_reduce": reduce,
         }
         if crossed:
             self.fill(order_id, crossed, taker=True, fee=fee)
         order = self.orders[order_id]
+        if order["status"] == "resting" and body["time_in_force"] == "immediate_or_cancel":
+            self._cancel(order)
         return self._resp(201, {"order_id": order_id, "client_order_id": cid, "fill_count": order["fill_count_fp"],
                                 "remaining_count": order["remaining_count_fp"], "ts_ms": int(self.now * 1000)})
 

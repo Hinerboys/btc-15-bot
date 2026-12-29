@@ -32,6 +32,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Optional
 
 import kalshi_client as kc
+import manual_exit
 import risk
 
 LOG = logging.getLogger("btc15.trader")
@@ -270,6 +271,12 @@ class EntryResult:
 class Trader:
     def __init__(self, settings=None, *, connect=None, client_factory=None, clock=time.time, sleep=time.sleep):
         self.settings = settings or risk.Settings.from_env()
+        try:
+            self.manual_settings = manual_exit.Settings.from_env()
+            self.manual = manual_exit.Ledger(self) if self.manual_settings else None
+        except ValueError as exc:
+            LOG.error("manual exit disabled | %s", exc)
+            self.manual_settings = self.manual = None
         self._connect = connect or _default_connect
         self._client_factory = client_factory or _default_client
         self._clock, self._sleep = clock, sleep
@@ -298,7 +305,7 @@ class Trader:
         try:
             db = _Db(conn)
             if not self._ready:
-                for ddl in SCHEMA:
+                for ddl in SCHEMA + (manual_exit.SCHEMA if self.manual else ()):
                     db.run(ddl)
                 db.add_missing_columns(COLUMNS_ADDED_LATER)
                 conn.commit()
@@ -340,7 +347,12 @@ class Trader:
         cols = list(row)
         sql = "INSERT INTO trader_orders (%s) VALUES (%s) ON CONFLICT DO NOTHING" % (
             ", ".join(cols), ", ".join(["%s"] * len(cols)))
-        return self._x(sql, [row[c] for c in cols]) == 1
+        if not self.manual or row["mode"] != "live" or row["status"] != "submitting":
+            return self._x(sql, [row[c] for c in cols]) == 1
+        with self._db() as db:
+            if not self.manual.entry_allowed(db, row["ticker"]):
+                return False
+            return db.run(sql, [row[c] for c in cols]).rowcount == 1
 
     def _set_row(self, row, **fields):
         """Update the order row and return the row dict with the same changes applied."""
@@ -629,6 +641,14 @@ class Trader:
         # process) means the market is not ours alone, so stop rather than stack a second order on it.
         unowned = [o for o in known if _has_exposure(o)]
         if unowned:
+            if self.manual:
+                try:
+                    with self._db() as db:
+                        approved = all(self.manual._owner(db, o) in ("manual", "exit") for o in unowned)
+                except manual_exit.EvidenceError:
+                    approved = False
+                if approved:
+                    return self._skip(ticker, "manual_position", "live")
             self.halt("unowned_orders", "Kalshi already shows %d order(s) on %s that this database does not know "
                       "about, e.g. %s" % (len(unowned), ticker, unowned[0].get("order_id")))
             return EntryResult("halted", "unowned_orders", ticker, cid, "", "live")
@@ -673,6 +693,10 @@ class Trader:
         if not self._insert(row):
             # the unique index also refuses a second open live order for another market
             same = self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s", (ticker,))
+            if self.manual and not same and self._q("SELECT 1 AS one FROM manual_positions "
+                                                    "WHERE scope = %s AND ticker = %s AND status <> 'entry'",
+                                                    (self.manual.scope, ticker)):
+                return self._skip(ticker, "manual_position", "live")
             return self._skip(ticker, "already_attempted" if same else "other_market_open", "live")
         _log(logging.INFO, "order", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
              observed_ask_cents=observed, price_cents=limit, yes_price_cents=row["yes_price_cents"],
@@ -1038,14 +1062,42 @@ class Trader:
         """Check fills, settlement and balance for a finished order. A mismatch halts trading and closes the row."""
         s, ticker = self.settings, row["ticker"]
         oid, filled = row["exchange_order_id"], num(row["filled"]) or Decimal(0)
-        ours, foreign = [], []
+        ours, foreign, pending_manual, verified_manual = [], [], None, 0
         for fill in self._fills_since_creation(client, row):
             (ours if oid and fill.get("order_id") == oid else foreign).append(fill)
+        if foreign and self.manual:
+            unexplained, orders = [], {}
+            for fill in foreign:
+                order_id = fill.get("order_id")
+                try:
+                    if not isinstance(order_id, str) or not order_id:
+                        raise manual_exit.EvidenceError("missing exchange order ID")
+                    if order_id not in orders:
+                        orders[order_id] = self._api(client.get_order, order_id, expect=(404,))
+                    owner = self.manual.classify_fill(fill, orders[order_id])
+                    verified_manual += 1
+                    _log(logging.INFO, "manual_fill", ticker=fill["ticker"], order_id=order_id, owner=owner)
+                except kc.KalshiAPIError as exc:
+                    if exc.status != 404:
+                        raise
+                    unexplained.append(fill)
+                except manual_exit.PendingExit as exc:
+                    pending_manual = str(exc)
+                except manual_exit.EvidenceError as exc:
+                    _log(logging.WARNING, "manual_fill", order_id=order_id, reason=exc)
+                    unexplained.append(fill)
+            foreign = unexplained
         if foreign:
             seen = sorted({"%s on %s" % (f.get("order_id") or "no order id", f.get("ticker")) for f in foreign})
             self.halt("unknown_fill", "%s: %d fill(s) since the order was created belong to other orders (%s); do "
                       "not trade this account by hand while the bot runs" % (ticker, len(foreign), "; ".join(seen[:3])))
             return self._finish(row, ours, summary, now, issue="unknown_fill")
+        if self.manual and pending_manual:
+            if self._mismatch(row, now, "manual_exit_unverified", pending_manual):
+                return self._finish(row, ours, summary, now, issue="manual_exit_unverified")
+            return
+        if self.manual:
+            self._clear_mismatch(row, "manual_exit_unverified")
         got = sum((kc.dec(f.get("count_fp")) for f in ours), Decimal(0))
         if got != filled:
             detail = "order shows %s filled but its fills sum to %s" % (filled, got)
@@ -1074,6 +1126,8 @@ class Trader:
             expected = before - cost - fees + payout
             if not risk.balance_matches(expected, balance, s, row["contracts"]):
                 detail = "expected $%s after settlement, balance is $%s" % (expected, balance)
+                if verified_manual:
+                    detail += "; %d verified manual fill(s), cash impact not provable from balance reads" % verified_manual
                 if not self._mismatch(row, now, "balance_mismatch", detail):
                     return
                 issue = "balance_mismatch"
@@ -1159,7 +1213,7 @@ class Trader:
                    "created_at, error")
         today = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
                         "AND reconciled_at >= %s", (iso(risk.et_day_start(now)),))
-        return {
+        status = {
             "mode": self._mode(),
             "settings": s.describe(),
             "kill_switch_env": s.kill_switch,
@@ -1170,6 +1224,9 @@ class Trader:
             "recent": self._q("SELECT %s FROM trader_orders ORDER BY created_at DESC LIMIT 10" % columns),
             "pnl_today_live": str(sum((num(r["pnl"]) for r in today), Decimal(0))),
         }
+        if self.manual:
+            status["manual_exit_pending"] = self.manual.pending()
+        return status
 
 
 # ---- module-level API used by bot.py --------------------------------------------------------------------
@@ -1220,7 +1277,7 @@ def manage(now=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Inspect and control the trader (database flags only).")
-    parser.add_argument("command", choices=["status", "manage", "kill", "unkill", "halt", "resume"])
+    parser.add_argument("command", choices=["status", "manage", "kill", "unkill", "halt", "resume", "approve-manual"])
     parser.add_argument("reason", nargs="?", default="manual", help="reason text for the halt command")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -1238,6 +1295,11 @@ def main(argv=None):
             print("database kill flag cleared. KILL_SWITCH env var, if set, still applies.")
         elif args.command == "halt":
             print("halted" if trader.halt("manual", args.reason) else "already halted")
+        elif args.command == "approve-manual":
+            if trader.manual is None or args.reason == "manual":
+                raise ValueError("approve-manual requires manual auto-sell enabled and an exchange order ID")
+            trader.manual.approve(trader._get_client().get_order(args.reason), args.reason, iso(trader._now()))
+            print("Manual order approved. Existing halts were not changed.")
         else:
             trader.resume()
             print("halt cleared. Entries are allowed again if the kill switch is off.")

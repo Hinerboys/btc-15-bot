@@ -298,6 +298,7 @@ def main():
     elif live_hook.entry_mode() == "scan":
         LOG.error("trade hook | ENTRY_MODE=scan requires capture; trading stays off")
     live_hook.startup()
+    live_hook.start_manual_exits()
     settlement = SettlementRefresh()
     while True:
         try:

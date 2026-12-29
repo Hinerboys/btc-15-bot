@@ -54,6 +54,7 @@ class KalshiAPIError(KalshiError):
     def __init__(self, status, code=None, message=None, details=None, method="", path=""):
         self.status, self.code, self.message, self.details = status, code, message, details
         self.method, self.path = method, path
+        self.retry_after_s = None
         tail = " (%s)" % details if details else ""
         super().__init__("%s %s -> HTTP %s %s: %s%s" % (method, path, status, code or "?", message or "", tail))
 
@@ -309,7 +310,16 @@ def _api_error(resp, method, endpoint):
         code, message, details = err.get("code"), err.get("message"), err.get("details")
     if message is None:
         message = getattr(resp, "reason", None) or "no error message"
-    return KalshiAPIError(resp.status_code, _clip(code), _clip(message), _clip(details), method, endpoint)
+    error = KalshiAPIError(resp.status_code, _clip(code), _clip(message), _clip(details), method, endpoint)
+    if error.status == 429:
+        try:
+            delay = float(resp.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            pass
+        else:
+            if 0 <= delay < float("inf"):
+                error.retry_after_s = delay
+    return error
 
 
 def _server_time(headers):
@@ -339,7 +349,7 @@ class KalshiClient:
 
     def __init__(self, key_id, private_key, env="prod", *, exchange_index=2, subaccount=None, session=None,
                  clock=time.time, sleep=time.sleep, timeout=(5, 15), max_skew_s=10.0, read_retries=2,
-                 balance_gap_s=1.1, balance_ttl_s=5.0):
+                 balance_gap_s=1.1, balance_ttl_s=5.0, request_gate=None):
         if env not in HOSTS:
             raise KalshiConfigError("KALSHI_ENV must be 'prod' or 'demo', got %r" % (env,))
         self.env = env
@@ -357,6 +367,7 @@ class KalshiClient:
             keys = (ed25519.Ed25519PrivateKey, rsa.RSAPrivateKey)
             self._key = private_key if isinstance(private_key, keys) else load_private_key(private_key)
         self._session = session or requests.Session()
+        self._request_gate = request_gate
         self._clock, self._sleep, self._timeout = clock, sleep, timeout
         self._max_skew, self._read_retries = max_skew_s, read_retries
         self._skew, self._clock_ok_until = None, 0.0
@@ -427,7 +438,7 @@ class KalshiClient:
 
     # ---- transport
 
-    def _send(self, method, endpoint, *, params=None, body=None, auth=True):
+    def _send(self, method, endpoint, *, params=None, body=None, auth=True, before_send=None):
         if auth and self._key is None:
             raise KalshiConfigError("KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY are not set, so %s %s cannot be signed"
                                     % (method, endpoint))
@@ -441,6 +452,10 @@ class KalshiClient:
         attempts = 1 if write else 1 + self._read_retries
         last = None
         for attempt in range(attempts):
+            if self._request_gate is not None:
+                self._request_gate()
+            if before_send is not None:
+                before_send()
             headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
             if payload is not None:
                 headers["Content-Type"] = "application/json"
@@ -498,8 +513,8 @@ class KalshiClient:
                 pass
         self._sleep(delay)
 
-    def _request(self, method, endpoint, *, params=None, body=None, auth=True):
-        resp = self._send(method, endpoint, params=params, body=body, auth=auth)
+    def _request(self, method, endpoint, *, params=None, body=None, auth=True, before_send=None):
+        resp = self._send(method, endpoint, params=params, body=body, auth=auth, before_send=before_send)
         try:
             data = resp.json() if resp.content else {}
         except ValueError:
@@ -618,6 +633,21 @@ class KalshiClient:
                           exchange_index=self.exchange_index, expiration_ts=expiration_ts, post_only=post_only,
                           subaccount=self.subaccount)
         return self._request("POST", "/portfolio/events/orders", body=body)
+
+    def sell_reduce_only(self, ticker, held_side, bid, count, client_order_id, *, before_send=None):
+        if (held_side not in ("yes", "no") or not 0 < bid < 1 or not count > 0 or
+                bid != bid.quantize(Decimal("0.0001")) or count != count.quantize(Decimal("0.01")) or
+                not CLIENT_ORDER_ID_RE.fullmatch(client_order_id) or self.subaccount is None):
+            raise ValueError("invalid reduce-only IOC parameters")
+        yes_price = bid if held_side == "yes" else 1 - bid
+        return self._request("POST", "/portfolio/events/orders", body={
+            "ticker": ticker, "client_order_id": client_order_id,
+            "side": "ask" if held_side == "yes" else "bid",
+            "price": format(yes_price, ".4f"), "count": format(count, ".2f"),
+            "time_in_force": "immediate_or_cancel", "reduce_only": True,
+            "self_trade_prevention_type": "taker_at_cross", "cancel_order_on_pause": True,
+            "exchange_index": self.exchange_index, "subaccount": self.subaccount,
+        }, before_send=before_send)
 
     def cancel_order(self, order_id, ticker):
         """Cancel a resting order. market_ticker lets Kalshi route the cancel to the right shard."""
