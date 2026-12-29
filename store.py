@@ -256,7 +256,7 @@ def log_skip(conn, ticker, reason, detail, at):
                     (ticker, reason, detail, at, at))
 
 
-def save_shadow_verdict(conn, ticker, at, mark, eligible, direction, fired, unavailable,
+def save_shadow_verdict(conn, ticker, at, mark, eligible, direction, would_skip, fired, unavailable,
                         streak, source, range_pct, trend):
     with conn, conn.cursor() as cur:
         cur.execute("""INSERT INTO skip_filter_shadow
@@ -264,7 +264,7 @@ def save_shadow_verdict(conn, ticker, at, mark, eligible, direction, fired, unav
                         streak, streak_source, range_pct, trend_1h_usd)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT (ticker, decided_at) DO NOTHING""",
-                    (ticker, at, mark, eligible, direction, bool(fired), fired, unavailable,
+                    (ticker, at, mark, eligible, direction, would_skip, fired, unavailable,
                      streak, source, range_pct, trend))
 
 

@@ -229,7 +229,7 @@ def allow(decision, direction, rules, inputs=None, *, mark=None, eligible=True):
               % (direction, streak, source, range_pct, trend, fired,
                  " | skip_filter_missing=%s" % ",".join(missing) if missing else "",
                  " | would_skip=%s | buy_mark_s=%s | entry_eligible=%s" % (
-                     str(bool(fired)).lower(), mark, str(eligible).lower()) if shadow else "",
+                     str(bool(reasons)).lower(), mark, str(eligible).lower()) if shadow else "",
                  rules.mode, action))
     LOG.info("trade filter | %s | %s", ticker, detail)
     if action == "skip":
@@ -237,5 +237,5 @@ def allow(decision, direction, rules, inputs=None, *, mark=None, eligible=True):
                   detail, at or feeds.CLOCK.now())
     elif shadow:
         _db_write("skip-filter-shadow", store.save_shadow_verdict, ticker, at or feeds.CLOCK.now(),
-                  mark, eligible, direction, fired, missing, streak, source, range_pct, trend)
+                  mark, eligible, direction, bool(reasons), fired, missing, streak, source, range_pct, trend)
     return action == "trade"

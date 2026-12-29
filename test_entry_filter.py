@@ -139,6 +139,10 @@ def test_missing_skip_is_logged_and_shadow_never_blocks(skips, caplog):
     assert sf.allow(decision(), "UP", sf.settings(dict(SKIP_FILTER="shadow", SKIP_FILTER_MISSING="skip")), sf.Inputs())
     assert len(skips) == 1
     assert "skip_filter_missing=streak,range,trend" in caplog.text
+    assert "would_skip=true" in caplog.text
+    caplog.clear()
+    assert sf.allow(decision(), "UP", sf.settings(dict(SKIP_FILTER="shadow")), sf.Inputs())
+    assert "skip_filter_missing=streak,range,trend" in caplog.text
     assert "would_skip=false" in caplog.text
 
 
@@ -206,7 +210,7 @@ def test_enforced_skip_records_all_firing_rules_in_skip_log(conn, monkeypatch):
         assert cur.fetchall() == [(TICKER, "skip_filter:streak,range,trend", AT)]
 
 
-def test_shadow_records_each_reached_mark_and_never_counts_missing_as_a_hit(conn, monkeypatch, caplog):
+def test_shadow_records_each_reached_mark_with_the_enforced_verdict(conn, monkeypatch, caplog):
     store.init(conn)
     caplog.set_level(logging.INFO, logger="btc15.live_hook")
     for key, value in dict(TRADE_SIGNAL="spot_vs_strike", SKIP_FILTER="shadow",
@@ -232,7 +236,7 @@ def test_shadow_records_each_reached_mark_and_never_counts_missing_as_a_hit(conn
         cur.execute("""SELECT ticker, buy_mark_s, entry_eligible, direction, would_skip, fired, unavailable,
                               streak, streak_source FROM skip_filter_shadow ORDER BY buy_mark_s""")
         assert cur.fetchall() == [
-            (TICKER, 60, False, "UP", False, [], ["streak", "range", "trend"], None, "unknown"),
+            (TICKER, 60, False, "UP", True, [], ["streak", "range", "trend"], None, "unknown"),
             (TICKER, 90, True, "UP", True, ["streak"], ["range", "trend"], 1, "official"),
         ]
         cur.execute("SELECT count(*) FROM skip_log")
