@@ -86,6 +86,19 @@ def _positive(name, env, default):
     return value
 
 
+def _lockout_max_cents(default):
+    text = os.environ.get("LOCKOUT_MAX_CENTS")
+    if text is None:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError("LOCKOUT_MAX_CENTS must be a whole number from 1 to 99") from None
+    if not 1 <= value <= 99:
+        raise ValueError("LOCKOUT_MAX_CENTS must be a whole number from 1 to 99")
+    return value
+
+
 def settings(environ=None):
     """(signal, min_distance, max_seconds). A value that cannot be used turns trading off and is logged as an error
     naming the variable; it never falls back to a default. Never raises."""
@@ -209,9 +222,10 @@ class Scan:
     """Consume the capture loop's observations; never trade after a missing or late check."""
 
     def __init__(self, ticker, opened, clock, min_distance, max_seconds, rules, config=(5, 60, 5, (60,)),
-                 submit=None):
+                 submit=None, *, lockout_max_cents=None):
         self.ticker, self.opened, self.clock = ticker, opened, clock
         self.min_distance, self.max_seconds, self.rules = min_distance, max_seconds, rules
+        self.lockout_max_cents = rules.max_entry_cents if lockout_max_cents is None else lockout_max_cents
         start, end, interval, self.marks = config
         self.lock_checks = set(range(start, end + 1, interval))
         self.events = sorted(self.lock_checks | set(self.marks))
@@ -253,9 +267,9 @@ class Scan:
         distance = spot - strike
         direction = "UP" if distance > 0 else "DOWN"
         price = ask if direction == "UP" else 1 - bid
-        if mark in self.lock_checks and price * 100 > self.rules.max_entry_cents:
+        if mark in self.lock_checks and price * 100 > self.lockout_max_cents:
             self._stop("scan_lockout", seconds=mark, side="yes" if direction == "UP" else "no",
-                       price_cents=price * 100)
+                       price_cents=price * 100, lockout_max_cents=self.lockout_max_cents)
             return
         self.index += 1
         if (mark in self.marks and abs(distance) >= self.min_distance
@@ -304,10 +318,11 @@ def new_scan(ticker, opened, clock, config):
     try:
         import risk
         rules = risk.Settings.from_env()
+        lockout_max_cents = _lockout_max_cents(rules.max_entry_cents)
     except ValueError as exc:
-        LOG.error("trade hook | invalid scan settings: %s", _clean(exc))
+        LOG.error("trade hook | invalid scan settings: %s; trading stays off", _clean(exc))
         return None
-    return Scan(ticker, opened, clock, minimum, maximum, rules, config=config)
+    return Scan(ticker, opened, clock, minimum, maximum, rules, config=config, lockout_max_cents=lockout_max_cents)
 
 
 def manage():
@@ -350,6 +365,8 @@ def startup():
                 with _trade_lock:
                     instance = trader.get_trader()
                 rules = instance.settings
+                if mode == "scan":
+                    fields.append("LOCKOUT_MAX_CENTS=%s" % _lockout_max_cents(rules.max_entry_cents))
                 fields.append("mode=%s" % ("live" if rules.live else "paper"))
             except ValueError as exc:
                 fields.append("mode=invalid_settings")

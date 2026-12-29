@@ -13,7 +13,7 @@ import trader as tr
 from fake_exchange import NEXT_TICKER, TICKER
 from test_trader import ENV_NAMES, Rig, _drop_postgres_schemas, decision, refuse_dns  # noqa: F401
 
-HOOK_ENV = ("TRADE_SIGNAL", "SPOT_STRIKE_MIN_DISTANCE", "MAX_SECONDS_SINCE_OPEN", "ENTRY_MODE")
+HOOK_ENV = ("TRADE_SIGNAL", "SPOT_STRIKE_MIN_DISTANCE", "MAX_SECONDS_SINCE_OPEN", "ENTRY_MODE", "LOCKOUT_MAX_CENTS")
 
 
 @pytest.fixture(autouse=True)
@@ -292,7 +292,8 @@ def test_scan_mark_reaches_existing_taker_order_path(tmp_path, monkeypatch):
     assert rig.order()["status"] == "filled"
 
 
-def test_scan_startup_reports_active_schedule(monkeypatch, caplog):
+@pytest.mark.parametrize("lockout", [None, "70"])
+def test_scan_startup_reports_active_schedule(monkeypatch, caplog, lockout):
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     monkeypatch.setenv("ENTRY_MODE", "scan")
@@ -300,9 +301,13 @@ def test_scan_startup_reports_active_schedule(monkeypatch, caplog):
     monkeypatch.setenv("LOCKOUT_END_S", "55")
     monkeypatch.setenv("LOCKOUT_INTERVAL_S", "15")
     monkeypatch.setenv("BUY_MARKS_S", "60")
+    monkeypatch.setenv("MAX_ENTRY_CENTS", "80")
+    if lockout is not None:
+        monkeypatch.setenv("LOCKOUT_MAX_CENTS", lockout)
     live_hook.startup()
     assert ("ENTRY_MODE=scan | LOCKOUT_START_S=10 | LOCKOUT_END_S=55 | LOCKOUT_INTERVAL_S=15 "
             "| BUY_MARKS_S=60") in caplog.text
+    assert "LOCKOUT_MAX_CENTS=%s" % (lockout or "80") in caplog.text
 
 
 def test_the_result_is_logged_in_one_line(monkeypatch, fake, caplog):

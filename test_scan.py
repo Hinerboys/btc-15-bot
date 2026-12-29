@@ -192,6 +192,39 @@ def test_buy_mark_outside_lockout_still_checks_price_band():
     assert [mark for _, mark in entries] == [30]
 
 
+@pytest.mark.parametrize(("lockout", "check_ask", "buys"), [
+    (None, "0.72", True),
+    ("70", "0.72", False),
+    ("70", "0.70", True),
+])
+def test_lockout_threshold_is_independent_of_entry_cap(monkeypatch, caplog, lockout, check_ask, buys):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    monkeypatch.setenv("MAX_ENTRY_CENTS", "80")
+    monkeypatch.delenv("LOCKOUT_MAX_CENTS", raising=False)
+    if lockout is not None:
+        monkeypatch.setenv("LOCKOUT_MAX_CENTS", lockout)
+    clock = Clock()
+    scan = live_hook.new_scan("KXBTC15M-TEST", OPEN, clock, (5, 10, 5, (15,)))
+    assert scan.lockout_max_cents == (80 if lockout is None else 70)
+    entries = []
+    scan.submit = lambda d, mark: entries.append((d["yes_ask"], mark))
+    check(scan, clock, 5, bid="0.68", ask=check_ask)
+    check(scan, clock, 10)
+    check(scan, clock, 15, bid="0.70", ask="0.72")
+    assert entries == ([(Decimal("0.72"), 15)] if buys else [])
+    if not buys:
+        assert "reason=scan_lockout" in caplog.text and "lockout_max_cents=70" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["", "0", "100", "70.5", "invalid"])
+def test_invalid_lockout_threshold_disables_scan(monkeypatch, caplog, value):
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    monkeypatch.setenv("LOCKOUT_MAX_CENTS", value)
+    assert live_hook.new_scan("KXBTC15M-TEST", OPEN, Clock(), (5, 10, 5, (15,))) is None
+    assert "LOCKOUT_MAX_CENTS" in caplog.text and "trading stays off" in caplog.text
+
+
 def test_scan_mode_disables_normal_prediction_hook(monkeypatch):
     monkeypatch.setenv("ENTRY_MODE", "scan")
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
