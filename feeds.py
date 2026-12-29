@@ -292,15 +292,47 @@ def check_spot(spot, at, max_age=cfg.SPOT_MAX_AGE_S):
     return None
 
 
+def _minute_buckets(start, end, timeout):
+    params = {"granularity": 60, "start": iso_z(start), "end": iso_z(end)}
+    data = coinbase_get("/products/%s/candles" % cfg.PRODUCT, params, timeout, code="candles_unavailable")
+    if not isinstance(data, list):
+        raise FeedError("candles_unavailable", "unexpected candles payload")
+    return data
+
+
+@dataclass(frozen=True)
+class Candle:
+    low: Decimal
+    high: Decimal
+    close: Decimal
+
+
+def minute_candles(now, minutes, timeout):
+    """Fetch at most 300 BTC-USD candles, preserving intraminute highs and lows."""
+    minute = now.replace(second=0, microsecond=0)
+    start = minute - timedelta(minutes=minutes)
+    candles = {}
+    for row in _minute_buckets(start, now, timeout):
+        try:
+            at = datetime.fromtimestamp(row[0], timezone.utc)
+            low, high, close = (to_decimal(row[i]) for i in (1, 2, 4))
+        except (IndexError, KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if (start <= at <= minute and at.second == at.microsecond == 0
+                and None not in (low, high, close) and 0 < low <= close <= high):
+            candles[at] = Candle(low, high, close)
+    if not candles:
+        raise FeedError("candles_unavailable", "no usable candle buckets")
+    return candles
+
+
 def minute_closes(timeout=15, now=None, minutes=cfg.CANDLE_MINUTES):
     """{minute_start_utc: close_price} for the last `minutes` one-minute candles, including the one in progress.
     The explicit start/end window matters: without it Coinbase serves a cached response that is 5+ minutes old."""
     now = now or CLOCK.now()
     start = now.replace(second=0, microsecond=0) - timedelta(minutes=minutes)
-    params = {"granularity": 60, "start": iso_z(start), "end": iso_z(now + timedelta(minutes=1))}
-    data = coinbase_get("/products/%s/candles" % cfg.PRODUCT, params, timeout, code="candles_unavailable")
-    if not isinstance(data, list):
-        raise FeedError("candles_unavailable", "unexpected candles payload")
+    end = now + timedelta(minutes=1)
+    data = _minute_buckets(start, end, timeout)
     closes = {}
     for c in data:
         try:
@@ -308,7 +340,7 @@ def minute_closes(timeout=15, now=None, minutes=cfg.CANDLE_MINUTES):
         except (IndexError, TypeError, ValueError):
             continue
     if not closes:
-        raise FeedError("candles_unavailable", "no candles between %s and %s" % (params["start"], params["end"]))
+        raise FeedError("candles_unavailable", "no candles between %s and %s" % (iso_z(start), iso_z(end)))
     age = (now - max(closes)).total_seconds()
     if age > cfg.CANDLES_MAX_AGE_S:
         raise FeedError("candles_stale", "newest candle starts %.0fs ago (limit %.0fs)" % (age, cfg.CANDLES_MAX_AGE_S))

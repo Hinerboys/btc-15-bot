@@ -12,6 +12,8 @@ import psycopg2
 from psycopg2.errors import DeadlockDetected, LockNotAvailable
 from psycopg2.extras import Json, execute_batch, execute_values
 
+import capture_config as cfg
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS markets (
     ticker TEXT PRIMARY KEY,
@@ -72,6 +74,21 @@ CREATE TABLE IF NOT EXISTS skip_log (
     last_at TIMESTAMPTZ NOT NULL,
     n INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (ticker, reason)
+);
+CREATE TABLE IF NOT EXISTS skip_filter_shadow (
+    ticker TEXT NOT NULL,
+    decided_at TIMESTAMPTZ NOT NULL,
+    buy_mark_s INTEGER,
+    entry_eligible BOOLEAN NOT NULL,
+    direction TEXT NOT NULL,
+    would_skip BOOLEAN NOT NULL,
+    fired TEXT[] NOT NULL,
+    unavailable TEXT[] NOT NULL,
+    streak INTEGER,
+    streak_source TEXT NOT NULL,
+    range_pct NUMERIC,
+    trend_1h_usd NUMERIC,
+    PRIMARY KEY (ticker, decided_at)
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id BIGSERIAL PRIMARY KEY,
@@ -221,13 +238,34 @@ def latest_settled_close(conn):
         return cur.fetchone()[0]
 
 
+def entry_filter_markets(conn, opened, limit):
+    """Past KXBTC15M rows, including the just-closed market before it settles."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT close_time, result, target_price FROM markets
+                       WHERE ticker LIKE %s AND close_time <= %s
+                       ORDER BY close_time DESC LIMIT %s""", (cfg.SERIES + "-%", opened, limit))
+        return {closed: (result, strike) for closed, result, strike in cur.fetchall()}
+
+
 def log_skip(conn, ticker, reason, detail, at):
-    """Record why a market got no prediction (or no snapshots). One row per (market, reason); repeats bump n."""
+    """Record a prediction, snapshot or entry skip. One row per (market, reason); repeats bump n."""
     with conn, conn.cursor() as cur:
         cur.execute("""INSERT INTO skip_log (ticker, reason, detail, first_at, last_at) VALUES (%s,%s,%s,%s,%s)
                        ON CONFLICT (ticker, reason) DO UPDATE
                        SET detail = EXCLUDED.detail, last_at = EXCLUDED.last_at, n = skip_log.n + 1""",
                     (ticker, reason, detail, at, at))
+
+
+def save_shadow_verdict(conn, ticker, at, mark, eligible, direction, fired, unavailable,
+                        streak, source, range_pct, trend):
+    with conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO skip_filter_shadow
+                       (ticker, decided_at, buy_mark_s, entry_eligible, direction, would_skip, fired, unavailable,
+                        streak, streak_source, range_pct, trend_1h_usd)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (ticker, decided_at) DO NOTHING""",
+                    (ticker, at, mark, eligible, direction, bool(fired), fired, unavailable,
+                     streak, source, range_pct, trend))
 
 
 def save_snapshots(conn, rows):

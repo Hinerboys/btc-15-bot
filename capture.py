@@ -12,6 +12,7 @@ from collections import deque
 from datetime import datetime, timezone
 
 import capture_config as cfg
+import entry_filter
 import feeds
 import live_hook
 import store
@@ -83,6 +84,7 @@ class _Window:
         self.first_book_s = None
         self.strike_seen_s = None
         self.scan = None
+        self.filter_inputs = None
 
 
 class Capture:
@@ -121,15 +123,21 @@ class Capture:
     def run_window(self, opened):
         """Capture one market. `opened` is its open time in epoch seconds."""
         start, end = opened - cfg.CAPTURE_PRE_OPEN_S, opened + cfg.CAPTURE_POST_OPEN_S
-        scan_settings = live_hook.scan_config() if live_hook.entry_mode() == "scan" else None
+        mode = live_hook.entry_mode()
+        scan_settings = live_hook.scan_config() if mode == "scan" else None
         if scan_settings is not None:
             end = max(end, opened + max(scan_settings[1], max(scan_settings[3])) + 1.0)
         if not self._wait_until(start - cfg.CAPTURE_RESOLVE_LEAD_S):
             return
+        filter_inputs = None
+        if (mode == "single" or scan_settings is not None) and live_hook.settings()[0] != "off":
+            first_mark = min(scan_settings[3]) if scan_settings is not None else entry_filter.SINGLE_MARK_S
+            filter_inputs = entry_filter.prepare(utc(opened), first_mark, entry_filter.settings(), self.clock)
         market = self._resolve(opened, end)
         if market is None:
             return
         st = _Window(market["ticker"], opened, start, end, feeds.to_decimal(market.get("floor_strike")))
+        st.filter_inputs = filter_inputs
         st.scan = live_hook.new_scan(st.ticker, opened, self.clock, scan_settings)
         try:
             self._db_call(lambda conn: None)  # connect now, not in the middle of the burst around the open
@@ -232,6 +240,8 @@ class Capture:
             except feeds.FeedError as exc:
                 problems.append("spot: %s" % exc)
                 st.next_spot = began + 5.0  # keep the last spot (its age keeps growing in the rows)
+        if st.filter_inputs is not None:
+            st.filter_inputs.observe_close(st.spot, utc(st.opened))
         book = None
         try:
             book = self.fetch_book(st.ticker, timeout=cfg.CAPTURE_HTTP_TIMEOUT_S)

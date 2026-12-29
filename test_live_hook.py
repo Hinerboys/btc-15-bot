@@ -406,6 +406,8 @@ def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(ca
     caplog.set_level(logging.INFO)
     live_hook.startup()
     assert "trade hook | TRADE_SIGNAL=off | mode=paper | kalshi_key=missing" in caplog.text
+    assert ("SKIP_FILTER=off | SKIP_FILTER_MISSING=trade | SKIP_STREAK_MIN=3 | "
+            "SKIP_RANGE_HOURS=3 | SKIP_RANGE_PCT=20 | SKIP_TREND_USD=150") in caplog.text
 
 
 def test_startup_says_so_when_the_trading_settings_are_invalid(monkeypatch, caplog):

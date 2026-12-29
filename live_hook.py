@@ -21,6 +21,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
+import entry_filter
+
 LOG = logging.getLogger("btc15.live_hook")
 SIGNALS = ("off", "scorer", "spot_vs_strike")
 DEFAULT_MIN_DISTANCE = Decimal(15)
@@ -176,7 +178,7 @@ def on_decision(decision, environ=None):
         return None
 
 
-def _on_decision(decision, ticker, environ):
+def _on_decision(decision, ticker, environ, *, shadow_observed=False):
     signal, min_distance, max_seconds = settings(environ)
     if signal == "off":
         return None
@@ -197,6 +199,8 @@ def _on_decision(decision, ticker, environ):
         if "strike_distance" not in detail:
             detail["strike_distance"] = decision.get("strike_distance")
         _skip(reason, ticker, signal, **detail, direction=direction, **context)
+        return None
+    if not shadow_observed and not entry_filter.allow(decision, direction, entry_filter.settings(environ)):
         return None
     trader = _load_trader()
     if trader is None:
@@ -232,6 +236,7 @@ class Scan:
         self.events = sorted(self.lock_checks | set(self.marks))
         self.index, self.done = 0, False
         self.submit = submit or self._submit
+        self.filter_rules = entry_filter.settings()
 
     def _stop(self, reason, **fields):
         self.done = True
@@ -268,22 +273,29 @@ class Scan:
         distance = spot - strike
         direction = "UP" if distance > 0 else "DOWN"
         price = ask if direction == "UP" else 1 - bid
-        if mark in self.lock_checks and price * 100 > self.lockout_max_cents:
+        lockout = mark in self.lock_checks and price * 100 > self.lockout_max_cents
+        eligible = (not lockout and abs(distance) >= self.min_distance
+                    and self.rules.min_entry_cents <= price * 100 <= self.rules.max_entry_cents)
+        if mark in self.marks and (eligible or self.filter_rules.mode == "shadow"):
+            opened = datetime.fromtimestamp(self.opened, timezone.utc)
+            decision = dict(ticker=self.ticker, decision=direction, spot=spot, strike=strike,
+                            strike_distance=distance, yes_bid=bid, yes_ask=ask, book_at=captured,
+                            spot_time=spot_at, seconds_since_open=seconds, decided_at=now,
+                            open_time=opened, close_time=opened + timedelta(minutes=15))
+            if eligible:
+                self.done = True
+                decision["scan_deadline"] = self.opened + mark + allowance
+                self.submit(dict(decision) if self.filter_rules.mode == "shadow" else decision, mark)
+            if self.filter_rules.mode == "shadow":
+                entry_filter.allow(decision, direction, self.filter_rules, mark=mark, eligible=eligible)
+            if eligible:
+                return
+        if lockout:
             self._stop("scan_lockout", seconds=mark, side="yes" if direction == "UP" else "no",
                        price_cents=price * 100, lockout_max_cents=self.lockout_max_cents)
             return
         self.index += 1
-        if (mark in self.marks and abs(distance) >= self.min_distance
-                and self.rules.min_entry_cents <= price * 100 <= self.rules.max_entry_cents):
-            self.done = True
-            decision = dict(ticker=self.ticker, decision=direction, spot=spot, strike=strike,
-                            strike_distance=distance, yes_bid=bid, yes_ask=ask, book_at=captured,
-                            spot_time=spot_at, seconds_since_open=seconds, decided_at=now,
-                            close_time=datetime.fromtimestamp(self.opened, timezone.utc)
-                            + timedelta(minutes=15))
-            decision["scan_deadline"] = self.opened + mark + allowance
-            self.submit(decision, mark)
-        elif self.index == len(self.events):
+        if self.index == len(self.events):
             self._stop("scan_no_qualifying_entry", seconds=mark)
 
     def _submit(self, decision, mark):
@@ -298,7 +310,7 @@ class Scan:
                     decision["decided_at"] = now
                     decision["seconds_since_open"] = seconds
                     decision["spot_age_s"] = (now - decision["spot_time"]).total_seconds()
-                    _on_decision(decision, self.ticker, os.environ)
+                    _on_decision(decision, self.ticker, os.environ, shadow_observed=self.filter_rules.mode == "shadow")
             except Exception:
                 LOG.exception("trade hook | scan entry failed | ticker=%s", _clean(self.ticker))
         threading.Thread(target=place, name="scan-entry", daemon=True).start()
@@ -380,6 +392,7 @@ def startup():
             fields.append("LOCKOUT_MAX_CENTS=%s" % ("unavailable" if threshold is None else threshold))
         fields.append("kalshi_key=%s" % ("set" if os.environ.get("KALSHI_API_KEY_ID")
                                          and os.environ.get("KALSHI_PRIVATE_KEY") else "missing"))
+        fields.extend("%s=%s" % item for item in entry_filter.settings().describe().items())
         LOG.info("trade hook | %s", " | ".join(fields))
         if rules is not None:
             LOG.info("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe().items()))

@@ -16,13 +16,14 @@ from datetime import datetime, timedelta, timezone
 
 import capture
 import capture_config as cfg
+import entry_filter
 import feeds
 import live_hook
 import scoring
 import store
 
 LOG = logging.getLogger("btc15")
-DECIDE_AFTER_OPEN = timedelta(minutes=1)  # predict this long after a market opens
+DECIDE_AFTER_OPEN = timedelta(seconds=entry_filter.SINGLE_MARK_S)
 POLL_SECONDS = 20
 MODEL_LABEL = "mastermind-v1"
 BOOK_TIMEOUT_S = 5.0
@@ -234,6 +235,11 @@ def predict_and_grade(conn, now=None, settlement=None):
         def clock():
             return now
     markets = [feeds.normalize(m) for m in feeds.kalshi_markets("open")]
+    rules = entry_filter.settings()
+    if rules.mode in ("on", "shadow") and live_hook.entry_mode() == "single" and live_hook.settings()[0] != "off":
+        for market in markets:
+            if market["status"] in ("active", "open") and market["open_time"] <= now < market["close_time"]:
+                entry_filter.prepare(market["open_time"], entry_filter.SINGLE_MARK_S, rules)
     due_markets = [m for m in markets if m["status"] in ("active", "open") and due(m, now)]
     done = store.predicted_tickers(conn, [m["ticker"] for m in due_markets])
     pending = [m for m in due_markets if m["ticker"] not in done]
