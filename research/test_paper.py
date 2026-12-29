@@ -140,6 +140,63 @@ class PaperTests(unittest.TestCase):
         self.assertEqual(got["early15_lockout_gap50_cap70"]["skip_reason"], "no_trigger")
         self.assertEqual(got["scan_lockout_gap50_cap70"]["trigger"]["second"], 90)
 
+    def test_skip_filter_and_fade(self):
+        from research.paper import skip_filter, streak
+        def history(*results):
+            return [(f"KXBTC15M-P{k}", OPEN - timedelta(minutes=15 * k), r) for k, r in enumerate(results, 1)]
+        def hours(last=50000.0, hour_ago=50000.0, low=49800.0, high=50200.0):
+            """3h of candles finished by +60s: flat 50000 within [low, high], `hour_ago` an hour before."""
+            rows = []
+            for start in range(OPEN_TS + 60 - 3 * 3600, OPEN_TS + 1, 60):
+                close = hour_ago if start == OPEN_TS + 60 - 3600 else last if start == OPEN_TS else 50000.0
+                rows.append((start, close, min(low, close), max(high, close)))
+            return rows + [(OPEN_TS + 60, 99999.0, 1.0, 99999.0)]  # finishes after the decision: ignored
+        prior = streak(history("yes", "yes", "yes"), OPEN_TS)
+        self.assertEqual(prior["value"], "yes")
+        self.assertIsNone(streak(history("yes", "no", "yes"), OPEN_TS)["value"])
+        self.assertFalse(streak(history("yes", "yes", None), OPEN_TS)["known"])
+        self.assertFalse(streak(history("yes", "yes"), OPEN_TS)["known"])
+        mixed = streak(history("no", "yes", "no"), OPEN_TS)
+        # Streak matches only the same side.
+        self.assertEqual(skip_filter("yes", 50000, hours(), prior, OPEN_TS)["fired"], ["streak3_same_side"])
+        self.assertEqual(skip_filter("no", 50000, hours(), prior, OPEN_TS)["fired"], [])
+        # Range: spot included; 50170 is at 92.5% of [49800, 50200] -> blocks YES only.
+        top = skip_filter("yes", 50170, hours(hour_ago=50100), mixed, OPEN_TS)
+        self.assertEqual((top["fired"], round(top["range_position"], 3)), (["range_3h_extreme"], .925))
+        self.assertEqual(skip_filter("no", 50170, hours(hour_ago=50100), mixed, OPEN_TS)["fired"], [])
+        self.assertEqual(skip_filter("no", 49820, hours(hour_ago=49900), mixed, OPEN_TS)["fired"], ["range_3h_extreme"])
+        self.assertEqual(skip_filter("yes", 50300, hours(), mixed, OPEN_TS)["range_position"], 1)
+        # 1-hour move: strictly more than $150 in the entry direction.
+        rows = hours(hour_ago=49840, low=49000, high=51000)
+        self.assertEqual(skip_filter("yes", 50000, rows, mixed, OPEN_TS)["fired"], ["move_1h_with_entry"])
+        self.assertEqual(skip_filter("no", 50000, rows, mixed, OPEN_TS)["fired"], [])
+        self.assertEqual(skip_filter("yes", 49990, rows, mixed, OPEN_TS)["fired"], [])  # $150 exactly
+        missing = skip_filter("yes", 50000, None, streak([], OPEN_TS), OPEN_TS)
+        self.assertEqual((missing["fired"], len(missing["unavailable"])), ([], 3))
+
+        def snaps(spot=50060, bid=.58, ask=.60):
+            return [(second + .3, bid, ask, 5, 5, spot, 50000, True) for second in range(120)]
+        def arms(results, **kwargs):
+            return observation(row(), vol("calm"), hours(), snapshots=snaps(**kwargs),
+                               history=history(*results))["strategies"]
+        got = arms(("yes", "yes", "yes"))
+        self.assertEqual(got["early5_lockout_gap35_cap65"]["simulated_entry"], .6)
+        blocked = got["early5_lockout_gap35_cap65_skipf"]
+        self.assertEqual((blocked["skip_reason"], blocked["simulated_entry"], blocked["skip_filter"]["fired"]),
+                         ("skip_filter", None, ["streak3_same_side"]))
+        self.assertEqual((got["fade_streak3"]["direction"], got["fade_streak3"]["simulated_entry"]), ("no", .42))
+        got = arms(("no", "yes", "yes"))
+        self.assertEqual(got["early5_lockout_gap35_cap75_skipf"]["simulated_entry"], .6)
+        self.assertEqual(got["fade_streak3"]["skip_reason"], "no_streak")
+        # 72c: locks out the 65c arm, buys under the 75c cap; the fade side (1 - .70) is in 5-95c.
+        got = arms(("no", "no", "no"), bid=.70, ask=.72)
+        self.assertEqual(got["early5_lockout_gap35_cap65"]["skip_reason"], "locked_out")
+        self.assertEqual(got["early5_lockout_gap35_cap75"]["simulated_entry"], .72)
+        self.assertEqual(got["early5_lockout_gap35_cap75_skipf"]["simulated_entry"], .72)
+        self.assertEqual((got["fade_streak3"]["direction"], got["fade_streak3"]["simulated_entry"]), ("yes", .72))
+        self.assertEqual(arms(("no", "no", "no"), bid=.96, ask=.97)["fade_streak3"]["skip_reason"], "above_cap")
+        self.assertEqual(arms(("yes", "yes", None))["fade_streak3"]["skip_reason"], "missing_history")
+
     def test_minute3_quote_uses_candle_ending_at_180s(self):
         from unittest import mock
         from research import paper

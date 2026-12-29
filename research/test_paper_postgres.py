@@ -57,6 +57,10 @@ class PaperPostgresTests(unittest.TestCase):
                                     ("KXBTC15M-TEST", opened, opened + timedelta(minutes=15)))
                         cur.execute("INSERT INTO public.markets VALUES (%s,%s,%s,'yes')",
                                     ("KXBTC15M-OLD", opened - timedelta(minutes=15), opened))
+                        for k in (2, 3):  # previous 3 results: yes, yes, yes
+                            cur.execute("INSERT INTO public.markets VALUES (%s,%s,%s,'yes')",
+                                        (f"KXBTC15M-OLD{k}", opened - timedelta(minutes=15 * k),
+                                         opened - timedelta(minutes=15 * (k - 1))))
                         cur.execute("""INSERT INTO public.snapshots VALUES
                             (%s,'open',%s,50060,%s,50000,NULL,NULL,NULL,NULL),
                             (%s,'open',%s,NULL,NULL,50000,.48,.52,3,4)""",
@@ -83,6 +87,14 @@ class PaperPostgresTests(unittest.TestCase):
                     self.assertEqual(initial["experiment"], EXPERIMENT)
                     self.assertIn("normal_vol_gap50_cap70", initial["strategies"])
                     self.assertEqual(initial["strategies"]["scan_lockout_gap50_cap65"]["simulated_entries"], 1)
+                    # Three YES results: the skip filter blocks the YES entry; the fade buys NO at 1 - .58.
+                    self.assertEqual(initial["strategies"]["early5_lockout_gap35_cap65_skipf"]["skip_reasons"],
+                                     {"skip_filter": 1})
+                    with conn, conn.cursor() as cur:
+                        cur.execute("""SELECT payload->'strategies'->'fade_streak3'->>'direction',
+                                              payload->'strategies'->'fade_streak3'->>'simulated_entry'
+                                       FROM research.paper_observations WHERE ticker='KXBTC15M-TEST'""")
+                        self.assertEqual(cur.fetchone(), ("no", "0.42"))
                     with conn, conn.cursor() as cur:
                         cur.execute("""SELECT payload->'strategies'->'scan_lockout_gap50_cap65'->'trigger'->>'second'
                                        FROM research.paper_observations WHERE ticker='KXBTC15M-TEST'""")
@@ -124,7 +136,7 @@ class PaperPostgresTests(unittest.TestCase):
                         return candles(opened_ts)
                     self.assertEqual(collect(conn, counted, blackout, quote), 0)
                     self.assertEqual(calls, [])  # no request inside the open blackout
-                    quiet_after = int(later.timestamp()) // 900 * 900 + 900 + 400
+                    quiet_after = (int(later.timestamp()) + 3600) // 900 * 900 + 900 + 400  # past the deadline: GAP has no prior results
                     self.assertEqual(collect(conn, counted, quiet_after, quote), 1)
                     self.assertTrue(calls)
                     with conn, conn.cursor() as cur:

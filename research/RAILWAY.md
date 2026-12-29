@@ -115,6 +115,29 @@ could be checked). Each scan arm stores `lockout`
 spot, strike, gap, side, price and size) and `missing_checks`; each single-60
 arm stores its `check`.
 
+`early5_lockout_gap35_cap75` is the same early lockout arm with 75c lockout and
+entry cap (the live settings at the time it was added). Each of
+`early5_lockout_gap35_cap65` and `..._cap75` also runs as a `_skipf` copy that
+does not buy (`skip_filter`) when any of these fires for the entry side at 60 s:
+
+- `streak3_same_side`: the 3 markets that opened 15, 30 and 45 minutes earlier
+  all settled the same way as the entry side (from `public.markets`).
+- `range_3h_extreme`: spot (the 60 s snapshot's) is in the top 20% (YES) or
+  bottom 20% (NO) of the range of Coinbase 1-minute candle lows/highs that
+  finished in the 3 hours before the decision, with spot included.
+- `move_1h_with_entry`: spot minus the close of the candle finishing one hour
+  before the decision exceeds $150 (YES), or is below -$150 (NO).
+
+Each `_skipf` arm stores `skip_filter` (rules `fired`, rules `unavailable`,
+streak, range low/high/position and 1-hour move). `fade_streak3` buys the
+opposite side at 60 s when those 3 previous results all match, at the 60 s
+snapshot's ask for that side (YES ask or 1 - YES bid), only between 5c and 95c,
+with no gap or lockout condition; it stores the streak and the 60 s check.
+Every observation stores `prior_results`. The worker waits (up to the one-hour
+deadline) for all 3 previous results to be settled before recording. The
+3-hour candles come in the same single Coinbase request as before, after the
+blackout; no Kalshi request is added.
+
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
 not the completed one-minute candle used in the historical research**, so
