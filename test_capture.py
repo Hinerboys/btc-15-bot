@@ -1,6 +1,9 @@
 """capture.py driven by a fake clock, so a whole 125-second window runs instantly and deterministically."""
 from datetime import datetime, timezone
 from decimal import Decimal
+import threading
+
+import pytest
 
 import capture
 import capture_config as cfg
@@ -190,6 +193,88 @@ def test_scan_window_longer_than_capture_reaches_final_mark(monkeypatch):
     w.capture.run_window(OPEN)
     assert w.db.rows[-1]["seconds_from_open"] >= 180
     assert w.calls["book"] == len(w.db.rows)
+
+
+def test_late_capture_preserves_extended_scan_window_before_starting(monkeypatch):
+    monkeypatch.setenv("CAPTURE_LATE_INTERVAL_S", "5")
+    monkeypatch.setenv("ENTRY_MODE", "scan")
+    monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
+    monkeypatch.setenv("SPOT_STRIKE_MIN_DISTANCE", "1000")
+    monkeypatch.setenv("LOCKOUT_END_S", "180")
+    monkeypatch.setenv("BUY_MARKS_S", "180")
+    started = []
+
+    class Thread:
+        def __init__(self, *, target, args, name, daemon):
+            self.args = args
+
+        def start(self):
+            started.append(self.args[0])
+
+    monkeypatch.setattr(capture.threading, "Thread", Thread)
+    w = World(OPEN - 60)
+    w.capture.run_window(OPEN)
+    assert 180 <= w.db.rows[-1]["seconds_from_open"] < 181
+    assert len(started) == 1 and started[0].end == OPEN + 181
+
+
+@pytest.mark.parametrize("value,expected", [("", None), ("0", None), ("5", 5), ("60", 60),
+                                             ("1", None), ("bad", None), ("901", None)])
+def test_late_interval_is_off_by_default_and_validated(monkeypatch, value, expected):
+    monkeypatch.setenv("CAPTURE_LATE_INTERVAL_S", value)
+    assert capture.late_interval() == expected
+
+
+def test_late_window_captures_to_close_without_scan_and_logs_count(monkeypatch, caplog):
+    monkeypatch.setenv("CAPTURE_LATE_INTERVAL_S", "5")
+    w = World(OPEN + 120)
+    monkeypatch.setattr(feeds, "fetch_orderbook",
+                        lambda ticker, timeout, skip_throttled: w.fetch_book(ticker, timeout))
+    early = capture._Window(TICKER, OPEN, OPEN - 5, OPEN + 120, Decimal("49900"))
+    with caplog.at_level("INFO", logger="btc15.capture"):
+        w.capture._late_window(early)
+    seconds = [r["seconds_from_open"] for r in w.db.rows]
+    assert len(seconds) == 156
+    assert 120 <= seconds[0] < 121 and 895 <= seconds[-1] < 896
+    assert all(4.9 <= b - a <= 5.1 for a, b in zip(seconds, seconds[1:]))
+    assert all(r["kind"] == "open" and r["strike"] == Decimal("49900") for r in w.db.rows)
+    assert "late rows 156" in caplog.text
+
+
+def test_late_capture_skips_missed_slots_without_bursting(monkeypatch):
+    monkeypatch.setenv("CAPTURE_LATE_INTERVAL_S", "5")
+    w = World(OPEN + 120, latency=3)
+    monkeypatch.setattr(feeds, "fetch_orderbook",
+                        lambda ticker, timeout, skip_throttled: w.fetch_book(ticker, timeout))
+    early = capture._Window(TICKER, OPEN, OPEN - 5, OPEN + 120, Decimal("49900"))
+    w.capture._late_window(early)
+    seconds = [r["seconds_from_open"] for r in w.db.rows]
+    assert all(b - a >= 5 for a, b in zip(seconds, seconds[1:]))
+
+
+def test_slow_late_read_does_not_block_the_next_preopen_resolution(monkeypatch):
+    monkeypatch.setenv("CAPTURE_LATE_INTERVAL_S", "5")
+    w = World(OPEN + 120)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_book(ticker, timeout, skip_throttled):
+        entered.set()
+        assert release.wait(5)
+        return w.fetch_book(ticker, timeout)
+
+    monkeypatch.setattr(feeds, "fetch_orderbook", blocked_book)
+    early = capture._Window(TICKER, OPEN, OPEN - 5, OPEN + 120, Decimal("49900"))
+    thread = threading.Thread(target=w.capture._late_window, args=(early,))
+    thread.start()
+    try:
+        assert entered.wait(5)
+        assert w.capture._wait_until(OPEN + 865)
+        assert w.capture._resolve(OPEN + 900, OPEN + 1020)["ticker"] == TICKER
+    finally:
+        w.capture.stop()
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
 
 
 def test_strike_is_polled_until_it_shows_then_filled_into_earlier_rows():

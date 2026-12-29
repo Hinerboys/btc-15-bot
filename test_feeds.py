@@ -228,6 +228,27 @@ def test_all_rate_limited_hosts_are_tried_earliest_first_without_sleep(monkeypat
     assert feeds.HOSTS.order()[0] == hosts.PRIMARY
 
 
+def test_optional_late_read_skips_throttled_hosts_without_changing_normal_reads(monkeypatch, hosts):
+    feeds.HOSTS.rate_limit(hosts.PRIMARY)
+    feeds.HOSTS.rate_limit(hosts.LEGACY)
+    s = install(monkeypatch, lambda url, params: FakeResponse(200, {"ok": True}))
+    with pytest.raises(feeds.FeedError, match="rate-limited"):
+        feeds.kalshi_get("/markets/T/orderbook", skip_throttled=True)
+    assert s.urls == []
+    assert feeds.kalshi_get("/markets/T/orderbook") == {"ok": True}
+    assert len(s.urls) == 1
+
+
+def test_late_reads_do_not_retry_hosts_during_429_backoff(monkeypatch, hosts):
+    s = install(monkeypatch, lambda url, params: FakeResponse(429))
+    with pytest.raises(feeds.FeedError):
+        feeds.kalshi_get("/markets/T/orderbook", skip_throttled=True)
+    assert len(s.urls) == 2
+    with pytest.raises(feeds.FeedError):
+        feeds.kalshi_get("/markets/T/orderbook", skip_throttled=True)
+    assert len(s.urls) == 2
+
+
 @pytest.mark.parametrize("header, expected", [(None, 120), ("180", 180), ("9999", 300)])
 def test_rate_limit_backoff_cap(monkeypatch, hosts, header, expected):
     for _ in range(10):

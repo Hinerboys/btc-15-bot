@@ -6,6 +6,7 @@ own database connection. Optional scan mode uses these observations to trigger t
 """
 import logging
 import math
+import os
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -16,6 +17,20 @@ import live_hook
 import store
 
 LOG = logging.getLogger("btc15.capture")
+
+
+def late_interval():
+    text = os.getenv("CAPTURE_LATE_INTERVAL_S", "").strip()
+    if not text or text == "0":
+        return None
+    try:
+        interval = int(text)
+        if not 5 <= interval <= 900:
+            raise ValueError
+    except ValueError:
+        LOG.error("capture | invalid CAPTURE_LATE_INTERVAL_S=%r; late capture disabled (use 0 or 5..900)", text)
+        return None
+    return interval
 
 
 def utc(epoch):
@@ -63,6 +78,7 @@ class _Window:
         self.next_spot = 0.0
         self.next_strike = 0.0
         self.rows = 0
+        self.late_rows = 0
         self.book_errors = 0
         self.first_book_s = None
         self.strike_seen_s = None
@@ -83,6 +99,9 @@ class Capture:
         self._buffer = deque(maxlen=cfg.CAPTURE_BUFFER_MAX)
         self._last_flush = 0.0
         self._retry_at = 0.0
+        self.late_interval = late_interval()
+        self._late_worker = None
+        self._late_lock = threading.Lock()
 
     def stop(self):
         self._stop.set()
@@ -121,6 +140,44 @@ class Capture:
             self._tick_loop(st)
         finally:
             self._finish(st)
+        if self.late_interval and not self._stop.is_set() and self.clock.epoch() < opened + cfg.MARKET_MINUTES * 60:
+            threading.Thread(target=self._late_window, args=(st,), name="capture-late", daemon=True).start()
+
+    def _late_window(self, early):
+        """Use an independent worker so late polling cannot hold up the next pre-open window."""
+        if not self._late_lock.acquire(blocking=False):
+            LOG.warning("capture | %s | late window skipped: previous late worker still active", early.ticker)
+            return
+        try:
+            if self._late_worker is None:
+                self._late_worker = Capture(clock=self.clock, sleep=self.sleep, resolve=self.resolve,
+                                            fetch_book=lambda ticker, timeout: feeds.fetch_orderbook(
+                                                ticker, timeout=timeout, skip_throttled=True),
+                                            fetch_spot=self.fetch_spot,
+                                            fetch_market=lambda ticker, timeout: feeds.kalshi_market(
+                                                ticker, timeout=timeout, skip_throttled=True), db=self.db)
+                self._late_worker._stop = self._stop
+            worker = self._late_worker
+            late = _Window(early.ticker, early.opened, early.end, early.opened + cfg.MARKET_MINUTES * 60, early.strike)
+            try:
+                t = late.start
+                now = self.clock.epoch()
+                if t < now:
+                    t += math.ceil((now - t) / self.late_interval) * self.late_interval
+                while t < late.end and worker._wait_until(t):
+                    try:
+                        worker._tick(late)
+                        late.late_rows += 1
+                    except Exception:
+                        LOG.exception("late capture tick failed | %s", late.ticker)
+                    now = self.clock.epoch()
+                    t += self.late_interval
+                    if t <= now:
+                        t += (math.floor((now - t) / self.late_interval) + 1) * self.late_interval
+            finally:
+                worker._finish(late)
+        finally:
+            self._late_lock.release()
 
     def _resolve(self, opened, end):
         """The market that opens at `opened`, verified to exist. Retries until the window is over, then logs a skip."""
@@ -239,8 +296,8 @@ class Capture:
                 LOG.warning("strike backfill failed | %s | %s: %s", st.ticker, type(exc).__name__, exc)
         unsaved = len(self._buffer)
         self._drop_conn()  # one connection per window: nothing sits idle for the 13 minutes in between
-        LOG.info("capture | %s | rows %d | book errors %d | first book %s | strike seen %s | unsaved %d",
-                 st.ticker, st.rows, st.book_errors,
+        LOG.info("capture | %s | rows %d | late rows %d | book errors %d | first book %s | strike seen %s | unsaved %d",
+                 st.ticker, st.rows, st.late_rows, st.book_errors,
                  "never" if st.first_book_s is None else "%+.1fs" % st.first_book_s,
                  "never" if st.strike_seen_s is None else "%+.1fs" % st.strike_seen_s, unsaved)
 

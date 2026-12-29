@@ -105,7 +105,7 @@ class HostRotation:
         self._rate_delay = {}
         self._lock = threading.Lock()
 
-    def order(self):
+    def order(self, *, skip_throttled=False):
         now = self._clock()
         with self._lock:
             available = [b for b in self.bases if self._rate_until.get(b, 0) <= now]
@@ -113,7 +113,7 @@ class HostRotation:
             bad = [b for b in available if b not in good]
             throttled = sorted((b for b in self.bases if b not in available),
                                key=lambda b: self._rate_until[b])
-        return good + bad + throttled
+        return good + bad + ([] if skip_throttled else throttled)
 
     def fail(self, base):
         with self._lock:
@@ -144,12 +144,12 @@ class HostRotation:
 HOSTS = HostRotation(cfg.KALSHI_READ_BASES, cfg.HOST_COOLOFF_S)
 
 
-def kalshi_get(path, params=None, timeout=15):
+def kalshi_get(path, params=None, timeout=15, *, skip_throttled=False):
     """GET a Kalshi market-data path and return the parsed JSON object.
     Network errors, any non-200 answer (429, 5xx, a CDN refusing this address, ...) and unparsable bodies fall through
     to the next read host; 404 is final and raises NotFound."""
     problems = []
-    for base in HOSTS.order():
+    for base in HOSTS.order(skip_throttled=True) if skip_throttled else HOSTS.order():
         host = urlparse(base).netloc
         try:
             r = _session().get(base + path, params=params, timeout=timeout)
@@ -346,9 +346,12 @@ def kalshi_markets(status, limit=100, timeout=15):
     return kalshi_markets_page({"series_ticker": SERIES, "status": status, "limit": limit}, timeout)[0]
 
 
-def kalshi_market(ticker, timeout=15):
+def kalshi_market(ticker, timeout=15, *, skip_throttled=False):
     """One market by ticker. Works before it opens (status 'initialized', no strike yet); raises NotFound if unknown."""
-    market = kalshi_get("/markets/%s" % ticker, timeout=timeout).get("market")
+    if skip_throttled:
+        market = kalshi_get("/markets/%s" % ticker, timeout=timeout, skip_throttled=True).get("market")
+    else:
+        market = kalshi_get("/markets/%s" % ticker, timeout=timeout).get("market")
     if not isinstance(market, dict):
         raise FeedError("kalshi_format", "no market in /markets/%s response" % ticker)
     return market
@@ -477,10 +480,13 @@ def parse_orderbook(payload, ticker=None, captured_at=None, latency_ms=None):
                 _levels(book.get("yes_dollars"), "yes"), _levels(book.get("no_dollars"), "no"))
 
 
-def fetch_orderbook(ticker, timeout=cfg.CAPTURE_HTTP_TIMEOUT_S):
+def fetch_orderbook(ticker, timeout=cfg.CAPTURE_HTTP_TIMEOUT_S, *, skip_throttled=False):
     """Uncached order book (the market object and list are CDN-cached for 5-15 s; the order book is not)."""
     sent = CLOCK.epoch()
     started = time.perf_counter()
-    payload = kalshi_get("/markets/%s/orderbook" % ticker, timeout=timeout)
+    if skip_throttled:
+        payload = kalshi_get("/markets/%s/orderbook" % ticker, timeout=timeout, skip_throttled=True)
+    else:
+        payload = kalshi_get("/markets/%s/orderbook" % ticker, timeout=timeout)
     latency = time.perf_counter() - started
     return parse_orderbook(payload, ticker, datetime.fromtimestamp(sent + latency / 2, timezone.utc), latency * 1000)
