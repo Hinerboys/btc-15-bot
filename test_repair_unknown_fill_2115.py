@@ -126,12 +126,22 @@ def _other_client_id(ex):
     ex.orders[repair.ORDER_ID]["client_order_id"] = "someone-else"
 
 
+def _yes_leg(ex):
+    ex.fills[1]["outcome_side"] = "yes"
+
+
+def _prices_disagree(ex):
+    ex.fills[1]["yes_price_dollars"] = "0.3000"
+
+
 @pytest.mark.parametrize("tamper,reason", [
     (_short_fill, "sum to 49"),
     (_wrong_ticker, "fill .* expected"),
     (_unsettled, "finalized"),
     (_no_fee, "fee_cost is missing"),
     (_other_client_id, "client_order_id"),
+    (_yes_leg, "NO leg"),
+    (_prices_disagree, "do not add up"),
 ])
 def test_mismatched_exchange_data_refuses(incident, exchange, tamper, reason):
     ex, client = exchange
@@ -171,3 +181,26 @@ def test_a_losing_settlement_is_computed_not_assumed(incident, exchange):
     incident.commit()
     out = repair.repair(incident, client)
     assert (out["payout"], out["pnl"]) == (Decimal(0), D("-37.68"))
+
+
+REAL_FILL = {"fill_id": "07284199-5ef9-8705-c7f9-9898bef47b0f", "order_id": repair.ORDER_ID, "ticker": repair.TICKER,
+             "side": "no", "action": "sell", "count_fp": "50.00", "no_price_dollars": "0.7300",
+             "yes_price_dollars": "0.2700", "fee_cost": "0.689900", "is_taker": True,
+             "created_time": "2026-12-29T02:01:01.212495Z"}
+
+
+@pytest.mark.parametrize("side,action,accepted", [("no", "sell", True), ("no", "buy", True), ("yes", "sell", False)])
+def test_production_fill_shape_of_a_down_entry(incident, exchange, side, action, accepted):
+    ex, client = exchange
+    ex.fills = [dict(REAL_FILL, side=side, action=action)]
+    with incident.cursor() as cur:
+        cur.execute("DELETE FROM trader_fills")
+    incident.commit()
+    if not accepted:
+        with pytest.raises(ValueError, match="NO leg"):
+            repair.repair(incident, client, apply=True)
+        assert fetch(incident) == UNREPAIRED
+        return
+    expected = ("no", D("36.50"), D("0.689900"), D(50), D("12.810100"), repair.REPAIRED_ERROR)
+    repair.repair(incident, client, apply=True)
+    assert fetch(incident) == expected

@@ -70,12 +70,19 @@ def exchange_evidence(client):
         if fill.get("order_id") != ORDER_ID or fill.get("ticker") != TICKER:
             raise ValueError("fill %s is for order %r on %r, expected %s on %s"
                              % (fid, fill.get("order_id"), fill.get("ticker"), ORDER_ID, TICKER))
-        side = fill.get("outcome_side", fill.get("side"))
-        if side not in (None, "", OUTCOME, "ask") or fill.get("action") not in (None, "", "buy"):
-            raise ValueError("fill %s is not a NO purchase (side %r, action %r)" % (fid, side, fill.get("action")))
+        # Like trader._reconcile, a fill is ours by order id (the order's NO/ask leg was verified above) and is costed
+        # at no_price_dollars. Kalshi labels the fills of these book_side='ask' orders side='no', action='sell', so
+        # action says nothing about the leg; only a fill that names the other leg is refused.
+        legs = {"outcome_side": fill.get("outcome_side"), "side": fill.get("side"), "book_side": fill.get("book_side")}
+        if legs["outcome_side"] not in (None, "", OUTCOME) or legs["side"] not in (None, "", OUTCOME) or \
+                legs["book_side"] not in (None, "", "ask"):
+            raise ValueError("fill %s is not on the order's NO leg (%s)" % (fid, legs))
         n = _dec(fill.get("count_fp"), "fill %s count_fp" % fid)
         price = _dec(fill.get("no_price_dollars"), "fill %s no_price_dollars" % fid)
         fee = _dec(fill.get("fee_cost"), "fill %s fee_cost" % fid)
+        if fill.get("yes_price_dollars") not in (None, "") and \
+                price + _dec(fill["yes_price_dollars"], "fill %s yes_price_dollars" % fid) != 1:
+            raise ValueError("fill %s prices do not add up: NO %s, YES %s" % (fid, price, fill["yes_price_dollars"]))
         if n <= 0 or not 0 < price <= limit or fee < 0:
             raise ValueError("fill %s has count %s, NO price %s, fee %s" % (fid, n, price, fee))
         count += n
