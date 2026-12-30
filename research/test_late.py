@@ -1,0 +1,134 @@
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from research.late import (LATE_SINCE, collect_late, coverage, initialize_late, late_lines,
+                           late_observation, report_late)
+
+OPEN = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+CLOSE = OPEN + timedelta(minutes=15)
+
+
+def snaps(points, strike=50000, start=0, end=896, step=5, known=True):
+    """points: {second: (spot, yes_bid, yes_ask)} held until the next point; one row every `step` s."""
+    keys, rows = sorted(points), []
+    for second in range(start, end, step):
+        key = max((k for k in keys if k <= second), default=None)
+        if key is not None:
+            spot, bid, ask = points[key]
+            rows.append((second + .4, bid, ask, spot, strike, known))
+    return rows
+
+
+def arms(points, **kwargs):
+    return late_observation("KXBTC15M-LATE", OPEN, CLOSE, snaps(points, **kwargs))["strategies"]
+
+
+class LateArmTests(unittest.TestCase):
+    def test_leader_first_snapshot_in_window(self):
+        # Leader YES at 85c from the start; the window opens at 600 s (300 s left).
+        got = arms({0: (50030, .83, .85)})
+        leader = got["late_leader_80_90"]
+        self.assertEqual((leader["direction"], leader["simulated_entry"]), ("yes", .85))
+        self.assertEqual((leader["entry"]["second"], leader["entry"]["seconds_left"]), (600.4, 299.6))
+        self.assertEqual(got["late_leader_80_90_calm"]["entry"]["range_3m"], 0)
+        self.assertEqual(got["late_leader_70_80_calm"]["skip_reason"], "no_trigger")
+        # NO leader: ask = 1 - YES bid; 78c only from 700 s, calm.
+        got = arms({0: (49970, .35, .37), 700: (49970, .22, .24)})
+        self.assertEqual((got["late_leader_70_80_calm"]["direction"], got["late_leader_70_80_calm"]["simulated_entry"],
+                          got["late_leader_70_80_calm"]["entry"]["second"]), ("no", .78, 700.4))
+        # A price only after 780 s (120 s left) is outside the window.
+        self.assertEqual(arms({0: (50030, .60, .62), 785: (50030, .83, .85)})["late_leader_80_90"]["skip_reason"],
+                         "no_trigger")
+
+    def test_calm_range_uses_prior_180s(self):
+        # A $60 swing at 500 s: still inside the 3-min range at 600 s, out of it from 685 s.
+        points = {0: (50030, .83, .85), 500: (50090, .83, .85), 505: (50030, .83, .85)}
+        got = arms(points)
+        self.assertEqual(got["late_leader_80_90"]["entry"]["second"], 600.4)
+        calm = got["late_leader_80_90_calm"]
+        self.assertEqual(calm["entry"]["second"], 685.4)
+        self.assertEqual(calm["entry"]["range_3m"], 0)
+        # Without the rows before the window, the range is unknown: never assumed calm.
+        got = arms({0: (50030, .83, .85)}, start=650)
+        self.assertEqual(got["late_leader_80_90_calm"]["skip_reason"], "missing_range")
+        self.assertEqual(got["late_leader_80_90"]["simulated_entry"], .85)
+
+    def test_trailer_and_sniper_points(self):
+        # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.
+        got = arms({0: (50030, .62, .64)})
+        trailer = got["late_trailer_30_45_3min"]
+        self.assertEqual((trailer["direction"], trailer["simulated_entry"]), ("no", .38))
+        self.assertAlmostEqual(trailer["entry"]["seconds_left"], 179.6)
+        self.assertEqual(arms({0: (50030, .50, .52)})["late_trailer_30_45_3min"]["skip_reason"], "out_of_range")
+        # Sniper at 60 s left (840 s): $15 gap, leader ask 70c.
+        got = arms({0: (50015, .68, .70)})
+        self.assertEqual((got["late_sniper_gap20_60s"]["direction"], got["late_sniper_gap20_60s"]["simulated_entry"]),
+                         ("yes", .70))
+        self.assertEqual(arms({0: (50020, .68, .70)})["late_sniper_gap20_60s"]["skip_reason"], "gap_too_wide")
+        self.assertEqual(arms({0: (49985, .30, .52)})["late_sniper_gap20_60s"]["simulated_entry"], .70)
+        self.assertEqual(arms({0: (50015, .96, .97)})["late_sniper_gap20_60s"]["skip_reason"], "out_of_range")
+        # Empty side of the book and missing snapshots are recorded, never assumed.
+        self.assertEqual(arms({0: (50015, .68, None)})["late_sniper_gap20_60s"]["skip_reason"], "missing_quote")
+        got = arms({0: (50030, .83, .85)}, end=700)
+        self.assertEqual(got["late_sniper_gap20_60s"]["skip_reason"], "missing_snapshot")
+        self.assertEqual(got["late_trailer_30_45_3min"]["skip_reason"], "missing_snapshot")
+        self.assertEqual(arms({0: (50030, .83, .85)}, end=590)["late_leader_80_90"]["skip_reason"],
+                         "missing_snapshots")
+        self.assertEqual(arms({0: (50030, .83, .85)}, known=False)["late_leader_80_90"]["skip_reason"],
+                         "missing_strike")
+
+
+try:
+    import pgserver
+    import psycopg2
+except ImportError:
+    pgserver = None
+
+
+@unittest.skipIf(pgserver is None, "requires pgserver and psycopg2")
+class LatePostgresTests(unittest.TestCase):
+    def test_backfill_settled_markets_with_late_rows(self):
+        from research.paper import initialize
+        with tempfile.TemporaryDirectory(prefix="late-pg-") as directory:
+            server = pgserver.get_server(directory, cleanup_mode="stop")
+            try:
+                conn = psycopg2.connect(server.get_uri())
+                try:
+                    with conn, conn.cursor() as cur:
+                        cur.execute("""CREATE TABLE public.markets
+                            (ticker text PRIMARY KEY, open_time timestamptz, close_time timestamptz, result text)""")
+                        cur.execute("""CREATE TABLE public.snapshots
+                            (ticker text, kind text, captured_at timestamptz, spot numeric,
+                             spot_time timestamptz, strike numeric, yes_bid numeric, yes_ask numeric,
+                             yes_bid_size numeric, yes_ask_size numeric, seconds_from_open numeric,
+                             strike_known boolean)""")
+                        markets = [("KXBTC15M-A", OPEN, "yes"), ("KXBTC15M-B", OPEN + timedelta(minutes=15), "no"),
+                                   ("KXBTC15M-PENDING", OPEN + timedelta(minutes=30), None),
+                                   ("KXBTC15M-NOLATE", OPEN + timedelta(minutes=45), "yes"),
+                                   ("KXBTC15M-OLD", LATE_SINCE - timedelta(minutes=15), "yes")]
+                        for ticker, opened, result in markets:
+                            cur.execute("INSERT INTO public.markets VALUES (%s,%s,%s,%s)",
+                                        (ticker, opened, opened + timedelta(minutes=15), result))
+                            end = 120 if ticker == "KXBTC15M-NOLATE" else 896
+                            for second, bid, ask, spot, strike, known in snaps({0: (50030, .83, .85)}, end=end):
+                                cur.execute("""INSERT INTO public.snapshots(ticker,kind,captured_at,spot,strike,
+                                                   yes_bid,yes_ask,seconds_from_open,strike_known)
+                                               VALUES (%s,'open',%s,%s,%s,%s,%s,%s,%s)""",
+                                            (ticker, opened + timedelta(seconds=second), spot, strike, bid, ask,
+                                             second, known))
+                    initialize(conn)
+                    initialize_late(conn)
+                    self.assertEqual(collect_late(conn), 2)
+                    self.assertEqual(collect_late(conn), 0)
+                    self.assertEqual(coverage(conn), {"settled": 3, "with_late_rows": 2, "recorded": 2})
+                    stats = report_late(conn)["strategies"]["late_leader_80_90"]
+                    self.assertEqual((stats["settled"], stats["wins"]), (2, 1))
+                    self.assertAlmostEqual(stats["total_net"], (1 - .85 - .01) + (-.85 - .01))
+                    lines = late_lines(conn)
+                    self.assertIn("with_late_rows=2 recorded=2", lines[1])
+                    self.assertTrue(any(line.startswith("PAPER late_sniper_gap20_60s:") for line in lines))
+                finally:
+                    conn.close()
+            finally:
+                server.cleanup()

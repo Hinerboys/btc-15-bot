@@ -494,21 +494,21 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
     return result
 
 
-def summarize(rows, started_at, experiment=EXPERIMENT):
+def summarize(rows, started_at, experiment=EXPERIMENT, names=STRATEGIES):
     output = {"experiment": experiment, "started_at": started_at.isoformat(),
               "observed_markets": len(rows), "strategies": {}, "days_utc": {}}
-    output["strategies"] = strategy_summary(rows)
+    output["strategies"] = strategy_summary(rows, names)
     for day in sorted({payload["open_time"][:10] for payload, _ in rows}):
         subset = [(payload, result) for payload, result in rows if payload["open_time"][:10] == day]
         output["days_utc"][day] = {"observed_markets": len(subset),
-                                    "strategies": strategy_summary(subset)}
+                                    "strategies": strategy_summary(subset, names)}
     return output
 
 
-def strategy_summary(rows):
+def strategy_summary(rows, names=STRATEGIES):
     output = {}
     # Older experiments lack newer arms; report only arms they actually recorded.
-    names = [name for name in STRATEGIES
+    names = [name for name in names
              if not rows or any(name in payload["strategies"] for payload, _ in rows)]
     for name in names:
         selected = [(payload["strategies"][name], outcome) for payload, outcome in rows
@@ -648,6 +648,8 @@ def main():
     try:
         if not args.report:
             start = initialize(conn)
+            from research.late import initialize_late
+            initialize_late(conn)
             logging.info("PAPER START experiment=%s prospective_start=%s; no orders", EXPERIMENT, start)
         if args.report:
             print(json.dumps(report(conn, args.experiment), indent=2), flush=True)
@@ -655,8 +657,15 @@ def main():
         interval = int(os.getenv("PAPER_SUMMARY_SECONDS", "3600"))
         last, last_logged = None, None
         while True:
+            from research.late import collect_late, late_lines
             collect(conn)
-            lines = report_lines(report(conn))
+            try:
+                collect_late(conn)  # database reads only: settled markets' stored late snapshots
+                late = late_lines(conn)
+            except Exception as exc:  # the open-time arms keep running
+                logging.warning("PAPER LATE unavailable: %s", exc)
+                late = []
+            lines = report_lines(report(conn)) + late
             # Changed summaries are logged at most once per interval to fit Railway log exports.
             if lines != last and (last_logged is None or args.once
                                   or time.monotonic()-last_logged >= interval):

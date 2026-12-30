@@ -138,6 +138,32 @@ deadline) for all 3 previous results to be settled before recording. The
 3-hour candles come in the same single Coinbase request as before, after the
 blackout; no Kalshi request is added.
 
+Late-entry arms (`research/late.py`) use the live bot's late snapshots
+(`CAPTURE_LATE_INTERVAL_S`, about every 5 s to close; deployed 2026-12-29 03:30
+UTC). After a market settles, the worker evaluates them once from
+`public.snapshots` and records them in `research.paper_late_observations`
+(experiment `delayed_gap_v4`). It reads only the database, with no requests.
+Every settled market since 03:30 UTC that has late rows is backfilled. Entry =
+the chosen side's ask (YES ask, or 1 - YES bid), taker fee, one per market per
+arm. Leader = the side spot is on versus strike. 3-min range = max - min
+snapshot spot over the prior 180 s, needing >= 20 spots, the oldest within 10 s
+of the window start (else `missing_range`; never assumed calm).
+
+| Arm | Rule |
+|---|---|
+| `late_leader_80_90` | first snapshot with 300-120 s left where the leader ask is 80-90c |
+| `late_leader_80_90_calm` | first such snapshot where also the 3-min range < $53 |
+| `late_leader_70_80_calm` | same with leader ask 70-80c |
+| `late_trailer_30_45_3min` | snapshot nearest 180 s left (+-6 s): trailing side if ask 30-45c |
+| `late_sniper_gap20_60s` | snapshot nearest 60 s left (+-6 s): leader if abs(gap) < $20 and ask 50-95c |
+
+Price bounds are inclusive. Skip reasons include `missing_snapshot(s)`,
+`missing_quote` (that side of the book was empty), `missing_strike`,
+`no_trigger`, `out_of_range`, `gap_too_wide`. The worker logs
+`PAPER LATE COVERAGE` (settled markets since 03:30 UTC, those with late rows,
+recorded) and one `PAPER late_*` line per arm with the summary. To backfill and
+print them on demand: `python -m research.late` (add `--json` for details).
+
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
 not the completed one-minute candle used in the historical research**, so
