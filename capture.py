@@ -31,7 +31,7 @@ def late_interval():
         if not 5 <= interval <= 900:
             raise ValueError
     except ValueError:
-        LOG.error("capture | invalid CAPTURE_LATE_INTERVAL_S=%r; late capture disabled (use 0 or 5..900)", text)
+        LOG.error("capture | invalid BTC_CAPTURE_LATE_INTERVAL_S=%r; late capture disabled (use 0 or 5..900)", text)
         return None
     return interval
 

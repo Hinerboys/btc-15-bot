@@ -14,12 +14,33 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 import kalshi_client as kc
-from settings_env import Environment
+from settings_env import ALIASES, Environment
 
 ET = ZoneInfo("America/New_York")
 _TRUE = {"1"}          # only the literal 1 turns real-money trading on
 _FALSE = {"", "0", "false", "no", "off"}
 _OFF = {"", "0", "off", "none", "no", "false"}
+_ENV_FIELDS = {
+    "live": "LIVE",
+    "kill_switch": "KILL_SWITCH",
+    "env": "KALSHI_ENV",
+    "exchange_index": "KALSHI_EXCHANGE_INDEX",
+    "contracts": "CONTRACTS_PER_MARKET",
+    "min_entry_cents": "MIN_ENTRY_CENTS",
+    "max_entry_cents": "MAX_ENTRY_CENTS",
+    "entry_buffer_cents": "ENTRY_BUFFER_CENTS",
+    "max_spread_cents": "MAX_SPREAD_CENTS",
+    "max_spot_age_s": "MAX_SPOT_AGE_S",
+    "max_quote_age_s": "MAX_QUOTE_AGE_S",
+    "order_ttl_s": "ORDER_TTL_S",
+    "cancel_before_close_s": "CANCEL_BEFORE_CLOSE_S",
+    "daily_loss_limit": "DAILY_LOSS_LIMIT",
+    "max_consecutive_losses": "MAX_CONSECUTIVE_LOSSES",
+    "balance_tolerance_cents": "BALANCE_TOLERANCE_CENTS",
+    "max_api_errors": "MAX_API_ERRORS",
+    "max_clock_skew_s": "MAX_CLOCK_SKEW_S",
+    "subaccount": "KALSHI_SUBACCOUNT",
+}
 
 
 @dataclass(frozen=True)
@@ -122,10 +143,13 @@ class Settings:
                              % (settings.min_entry_cents, settings.max_entry_cents))
         return settings
 
-    def describe(self):
+    def describe(self, *, canonical=False):
         """Plain dict for status output (contains no secrets)."""
         out = {k: getattr(self, k) for k in self.__dataclass_fields__}
         out["daily_loss_limit"] = None if self.daily_loss_limit is None else str(self.daily_loss_limit)
+        if canonical:
+            return {ALIASES[_ENV_FIELDS[k]]: ("1" if v else "0") if k == "live" else
+                    ("on" if v else "off") if k == "kill_switch" else v for k, v in out.items()}
         return out
 
 

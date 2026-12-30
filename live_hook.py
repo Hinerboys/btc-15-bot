@@ -16,13 +16,14 @@ Exception, so a missing package or a bug in trading code cannot stop predictions
 """
 import logging
 import os
-from settings_env import Environment
+from settings_env import ALIASES, Environment
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import entry_filter
+import late_entry
 
 LOG = logging.getLogger("btc15.live_hook")
 SIGNALS = ("off", "scorer", "spot_vs_strike")
@@ -363,33 +364,31 @@ def startup():
     """Log once at boot what trading is set up to do, so the Railway log shows it. Never raises."""
     try:
         signal, min_distance, max_seconds = settings()
-        fields = ["TRADE_SIGNAL=%s" % signal]
+        fields = {"TRADE_SIGNAL": signal}
         mode = entry_mode()
-        if mode != "single":
-            fields.append("ENTRY_MODE=%s" % mode)
+        fields["ENTRY_MODE"] = mode
         if mode == "scan":
             config = scan_config()
             if config is not None:
                 start, end, interval, marks = config
-                fields.extend(("LOCKOUT_START_S=%s" % start, "LOCKOUT_END_S=%s" % end,
-                               "LOCKOUT_INTERVAL_S=%s" % interval,
-                               "BUY_MARKS_S=%s" % ",".join(str(mark) for mark in marks)))
+                fields.update(LOCKOUT_START_S=start, LOCKOUT_END_S=end, LOCKOUT_INTERVAL_S=interval,
+                              BUY_MARKS_S=",".join(str(mark) for mark in marks))
         if signal != "off":
-            fields.append("MAX_SECONDS_SINCE_OPEN=%s" % max_seconds)
+            fields["MAX_SECONDS_SINCE_OPEN"] = max_seconds
         if signal == "spot_vs_strike":
-            fields.append("SPOT_STRIKE_MIN_DISTANCE=%s" % min_distance)
+            fields["SPOT_STRIKE_MIN_DISTANCE"] = min_distance
         rules = None
         trader = _load_trader()
         if trader is None:
-            fields.append("mode=trader_unavailable")
+            fields["mode"] = "trader_unavailable"
         else:
             try:
                 with _trade_lock:
                     instance = trader.get_trader()
                 rules = instance.settings
-                fields.append("mode=%s" % ("live" if rules.live else "paper"))
+                fields["mode"] = "live" if rules.live else "paper"
             except ValueError as exc:
-                fields.append("mode=invalid_settings")
+                fields["mode"] = "invalid_settings"
                 LOG.error("trade hook | %s: no order is placed until it is fixed", _clean(exc))
         if mode == "scan":
             try:
@@ -397,13 +396,19 @@ def startup():
             except ValueError as exc:
                 threshold = "invalid"
                 LOG.error("trade hook | %s; trading stays off", _clean(exc))
-            fields.append("LOCKOUT_MAX_CENTS=%s" % ("unavailable" if threshold is None else threshold))
-        fields.append("kalshi_key=%s" % ("set" if os.environ.get("KALSHI_API_KEY_ID")
-                                         and os.environ.get("KALSHI_PRIVATE_KEY") else "missing"))
-        fields.extend("%s=%s" % item for item in entry_filter.settings().describe().items())
-        LOG.info("trade hook | %s", " | ".join(fields))
+            fields["LOCKOUT_MAX_CENTS"] = "unavailable" if threshold is None else threshold
+        fields["kalshi_key"] = ("set" if os.environ.get("KALSHI_API_KEY_ID")
+                                and os.environ.get("KALSHI_PRIVATE_KEY") else "missing")
+        fields.update(entry_filter.settings().describe())
+        LOG.info("trade hook | %s", " | ".join(f"{ALIASES.get(key, key)}={value}" for key, value in fields.items()))
+        try:
+            late = late_entry.Settings.from_env()
+        except ValueError as exc:
+            LOG.error("trade late rules | invalid settings: %s; late entry disabled", _clean(exc))
+        else:
+            LOG.info("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
-            LOG.info("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe().items()))
+            LOG.info("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe(canonical=True).items()))
             instance.log_totals()
     except Exception:
         LOG.exception("trade hook | startup report failed")

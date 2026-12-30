@@ -305,9 +305,9 @@ def test_scan_startup_reports_active_schedule(monkeypatch, caplog, threshold, ex
     if threshold is not None:
         monkeypatch.setenv("LOCKOUT_MAX_CENTS", threshold)
     live_hook.startup()
-    assert ("ENTRY_MODE=scan | LOCKOUT_START_S=10 | LOCKOUT_END_S=55 | LOCKOUT_INTERVAL_S=15 "
-            "| BUY_MARKS_S=60") in caplog.text
-    assert any(line.startswith("trade hook | TRADE_SIGNAL=") and "LOCKOUT_MAX_CENTS=%s |" % expected in line
+    assert ("BTC_ENTRY_MODE=scan | BTC_LOCKOUT_START_S=10 | BTC_LOCKOUT_END_S=55 | BTC_LOCKOUT_INTERVAL_S=15 "
+            "| BTC_ENTRY_BUY_MARKS_S=60") in caplog.text
+    assert any(line.startswith("trade hook | BTC_ENTRY_SIGNAL=") and "BTC_LOCKOUT_MAX_PRICE_CENTS=%s |" % expected in line
                for line in caplog.messages)
 
 
@@ -394,20 +394,53 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog, buffe
     monkeypatch.setenv("KALSHI_API_KEY_ID", "key-id-9f3a7c")
     monkeypatch.setenv("KALSHI_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----\nsecretsecret\n-----END PRIVATE KEY-----")
     live_hook.startup()
-    assert ("trade hook | TRADE_SIGNAL=spot_vs_strike | MAX_SECONDS_SINCE_OPEN=180 | SPOT_STRIKE_MIN_DISTANCE=15 "
+    assert ("trade hook | BTC_ENTRY_SIGNAL=spot_vs_strike | BTC_ENTRY_MODE=single | "
+            "BTC_ENTRY_MAX_SECONDS_SINCE_OPEN=180 | BTC_ENTRY_MIN_STRIKE_GAP_USD=15 "
             "| mode=paper | kalshi_key=set") in caplog.text
-    assert "trade rules | live=False | kill_switch=False" in caplog.text
-    assert "trade rules |" in caplog.text and "max_entry_cents=60" in caplog.text
-    assert "entry_buffer_cents=%s" % buffer in caplog.text
+    assert "trade rules | BTC_SAFETY_LIVE=0 | BTC_SAFETY_KILL_SWITCH=off" in caplog.text
+    assert "trade rules |" in caplog.text and "BTC_ENTRY_MAX_PRICE_CENTS=60" in caplog.text
+    assert "BTC_EXECUTION_PRICE_BUFFER_CENTS=%s" % buffer in caplog.text
     assert "key-id-9f3a7c" not in caplog.text and "secretsecret" not in caplog.text
 
 
 def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(caplog):
     caplog.set_level(logging.INFO)
     live_hook.startup()
-    assert "trade hook | TRADE_SIGNAL=off | mode=paper | kalshi_key=missing" in caplog.text
-    assert ("SKIP_FILTER=off | SKIP_FILTER_MISSING=trade | SKIP_STREAK_MIN=3 | "
-            "SKIP_RANGE_HOURS=3 | SKIP_RANGE_PCT=20 | SKIP_TREND_USD=150") in caplog.text
+    assert "trade hook | BTC_ENTRY_SIGNAL=off | BTC_ENTRY_MODE=single | mode=paper | kalshi_key=missing" in caplog.text
+    assert ("BTC_SKIP_MODE=off | BTC_SKIP_MISSING_DATA=trade | BTC_SKIP_STREAK_MIN=3 | "
+            "BTC_SKIP_RANGE_HOURS=3 | BTC_SKIP_RANGE_PCT=20 | BTC_SKIP_TREND_USD=150") in caplog.text
+    assert "trade late rules | BTC_LATE_MODE=off" in caplog.text
+
+
+def test_startup_logs_effective_late_settings(monkeypatch, caplog):
+    settings = {
+        "BTC_LATE_MODE": "on", "BTC_LATE_CONTRACTS": "12", "BTC_LATE_MIN_REST_S": "7",
+        "BTC_LATE_LEADER_ENABLED": "0", "BTC_LATE_LEADER_START_S_TO_CLOSE": "280",
+        "BTC_LATE_LEADER_END_S_TO_CLOSE": "130", "BTC_LATE_LEADER_MIN_PRICE_CENTS": "78",
+        "BTC_LATE_LEADER_MAX_PRICE_CENTS": "91", "BTC_LATE_LEADER_RANGE_WINDOW_S": "175",
+        "BTC_LATE_LEADER_MAX_RANGE_USD": "51", "BTC_LATE_LEADER_RANGE_MIN_SPOTS": "22",
+        "BTC_LATE_LEADER_RANGE_MAX_START_GAP_S": "11", "BTC_LATE_SNIPER_ENABLED": "1",
+        "BTC_LATE_SNIPER_TARGET_S_TO_CLOSE": "65", "BTC_LATE_SNIPER_TOLERANCE_S": "7",
+        "BTC_LATE_SNIPER_MAX_STRIKE_GAP_USD": "21", "BTC_LATE_SNIPER_MIN_PRICE_CENTS": "52",
+        "BTC_LATE_SNIPER_MAX_PRICE_CENTS": "94",
+    }
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    with caplog.at_level(logging.INFO):
+        live_hook.startup()
+    [line] = [message for message in caplog.messages if message.startswith("trade late rules |")]
+    assert dict(field.split("=", 1) for field in line.split(" | ")[1:]) == dict(
+        settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on")
+
+
+def test_startup_does_not_report_invalid_late_settings_as_armed(monkeypatch, caplog):
+    monkeypatch.setenv("BTC_LATE_MODE", "on")
+    monkeypatch.setenv("BTC_LATE_CONTRACTS", "0")
+    with caplog.at_level(logging.INFO):
+        live_hook.startup()
+    assert "BTC_LATE_CONTRACTS must be between" in caplog.text
+    assert "late entry disabled" in caplog.text
+    assert "BTC_LATE_MODE=on" not in caplog.text
 
 
 def test_startup_says_so_when_the_trading_settings_are_invalid(monkeypatch, caplog):

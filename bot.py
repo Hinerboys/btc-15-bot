@@ -21,6 +21,7 @@ import feeds
 import live_hook
 import scoring
 import store
+from log_config import configure_logging
 from settings_env import Environment
 
 LOG = logging.getLogger("btc15")
@@ -288,7 +289,7 @@ def _recover(conn):
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    configure_logging()
     Environment().validate(LOG)
     conn = store.connect()
     store.init(conn)
@@ -304,7 +305,7 @@ def main():
         except Exception:
             LOG.exception("snapshot capture could not start; predictions continue without it")
     elif live_hook.entry_mode() == "scan":
-        LOG.error("trade hook | ENTRY_MODE=scan requires capture; trading stays off")
+        LOG.error("trade hook | BTC_ENTRY_MODE=scan requires BTC_CAPTURE_ENABLED; opening entry disabled")
     if not cfg.CAPTURE_ENABLED and Environment().get("BTC_LATE_MODE", "off").strip().lower() in ("shadow", "on"):
         LOG.error("capture | late entry requires BTC_CAPTURE_ENABLED; late entry inactive")
     live_hook.startup()

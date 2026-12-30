@@ -40,6 +40,28 @@ class Settings:
     sniper_tolerance: int
     sniper_gap: Decimal
 
+    def describe(self):
+        return {
+            "BTC_LATE_MODE": self.mode,
+            "BTC_LATE_CONTRACTS": self.contracts,
+            "BTC_LATE_MIN_REST_S": self.min_rest,
+            "BTC_LATE_LEADER_ENABLED": "on" if self.leader.enabled else "off",
+            "BTC_LATE_LEADER_START_S_TO_CLOSE": self.leader_start,
+            "BTC_LATE_LEADER_END_S_TO_CLOSE": self.leader_end,
+            "BTC_LATE_LEADER_MIN_PRICE_CENTS": self.leader.low,
+            "BTC_LATE_LEADER_MAX_PRICE_CENTS": self.leader.high,
+            "BTC_LATE_LEADER_RANGE_WINDOW_S": self.range_window,
+            "BTC_LATE_LEADER_MAX_RANGE_USD": self.range_max,
+            "BTC_LATE_LEADER_RANGE_MIN_SPOTS": self.range_spots,
+            "BTC_LATE_LEADER_RANGE_MAX_START_GAP_S": self.range_gap,
+            "BTC_LATE_SNIPER_ENABLED": "on" if self.sniper.enabled else "off",
+            "BTC_LATE_SNIPER_TARGET_S_TO_CLOSE": self.sniper_target,
+            "BTC_LATE_SNIPER_TOLERANCE_S": self.sniper_tolerance,
+            "BTC_LATE_SNIPER_MAX_STRIKE_GAP_USD": self.sniper_gap,
+            "BTC_LATE_SNIPER_MIN_PRICE_CENTS": self.sniper.low,
+            "BTC_LATE_SNIPER_MAX_PRICE_CENTS": self.sniper.high,
+        }
+
     @classmethod
     def from_env(cls, environ=None):
         env = os.environ if environ is None else environ

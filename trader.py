@@ -33,6 +33,7 @@ from typing import Optional
 
 import kalshi_client as kc
 import risk
+from log_config import configure_logging
 from settings_env import Environment
 
 LOG = logging.getLogger("btc15.trader")
@@ -1420,7 +1421,7 @@ def main(argv=None):
     parser.add_argument("command", choices=["status", "manage", "kill", "unkill", "halt", "resume"])
     parser.add_argument("reason", nargs="?", default="manual", help="reason text for the halt command")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    configure_logging()
     Environment().validate(LOG)
     try:
         trader = Trader()
