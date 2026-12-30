@@ -1,6 +1,5 @@
 """Non-blocking inputs and entry decisions for the optional skip filter."""
 import logging
-import os
 import threading
 import time
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from functools import lru_cache
 import capture_config as cfg
 import feeds
 import store
+from settings_env import Environment
 
 LOG = logging.getLogger("btc15.live_hook")
 MINUTE = timedelta(minutes=1)
@@ -47,7 +47,7 @@ class Settings:
 
 
 def settings(environ=None):
-    env = os.environ if environ is None else environ
+    env = Environment(environ)
     return _settings(tuple((env.get(k) or "").strip().lower() or default for k, default in ENV.items()))
 
 

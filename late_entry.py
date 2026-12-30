@@ -1,0 +1,208 @@
+"""Paper-compatible late signals evaluated on the capture stream."""
+import logging
+import os
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+
+
+LOG = logging.getLogger("btc15.late")
+
+
+def _decimal(value):
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return result if result.is_finite() else None
+
+
+@dataclass(frozen=True)
+class Rule:
+    enabled: bool
+    low: int
+    high: int
+
+
+@dataclass(frozen=True)
+class Settings:
+    mode: str
+    contracts: int
+    min_rest: int
+    leader: Rule
+    leader_start: int
+    leader_end: int
+    range_window: int
+    range_max: Decimal
+    range_spots: int
+    range_gap: int
+    sniper: Rule
+    sniper_target: int
+    sniper_tolerance: int
+    sniper_gap: Decimal
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+
+        def raw(name, default):
+            return (env.get("BTC_LATE_" + name) or "").strip().lower() or str(default)
+
+        def number(name, default, low, high, kind=int):
+            try:
+                n = kind(raw(name, default))
+                if low <= n <= high:
+                    return n
+            except (ValueError, InvalidOperation):
+                pass
+            raise ValueError(f"BTC_LATE_{name} must be between {low} and {high}")
+
+        def rule(name, low, high):
+            value = raw(name + "_ENABLED", "1")
+            if value not in ("1", "on", "true", "yes", "0", "off", "false", "no"):
+                raise ValueError(f"BTC_LATE_{name}_ENABLED must be on or off")
+            low = number(name + "_MIN_PRICE_CENTS", low, 1, 99)
+            high = number(name + "_MAX_PRICE_CENTS", high, low, 99)
+            return Rule(value in ("1", "on", "true", "yes"), low, high)
+
+        mode = raw("MODE", "off")
+        if mode not in ("off", "shadow", "on"):
+            raise ValueError("BTC_LATE_MODE must be off, shadow, or on")
+        start = number("LEADER_START_S_TO_CLOSE", 300, 1, 900)
+        window = number("LEADER_RANGE_WINDOW_S", 180, 1, 900)
+        target = number("SNIPER_TARGET_S_TO_CLOSE", 60, 1, 899)
+        return cls(mode, number("CONTRACTS", 10, 1, 2147483647), number("MIN_REST_S", 5, 1, 600),
+                   rule("LEADER", 80, 90), start, number("LEADER_END_S_TO_CLOSE", 120, 0, start - 1),
+                   window, number("LEADER_MAX_RANGE_USD", 53, Decimal("0.0001"), 1000000, Decimal),
+                   number("LEADER_RANGE_MIN_SPOTS", 20, 2, 10000),
+                   number("LEADER_RANGE_MAX_START_GAP_S", 10, 0, window),
+                   rule("SNIPER", 50, 95), target,
+                   number("SNIPER_TOLERANCE_S", 6, 0, min(target, 900 - target)),
+                   number("SNIPER_MAX_STRIKE_GAP_USD", 20, Decimal("0.0001"), 1000000, Decimal))
+
+
+@dataclass(frozen=True)
+class Verdict:
+    rule: str
+    reason: str
+    row: dict | None = None
+    direction: str | None = None
+    ask: Decimal | None = None
+    strike: Decimal | None = None
+    width: Decimal | None = None
+
+
+class Evaluator:
+    def __init__(self, settings, duration=900):
+        self.settings = settings
+        self.duration = duration
+        self.strike = None
+        self.rows = []
+        self.done = set()
+
+    def observe(self, row):
+        if self.settings.mode == "off":
+            return []
+        at, spot, strike = (_decimal(row.get(k)) for k in ("seconds_from_open", "spot", "strike"))
+        if self.strike is None and row.get("strike_known") and strike is not None and strike > 0:
+            self.strike = strike
+        if at is None or not 0 <= at <= self.duration:
+            return []
+        if spot is not None and spot > 0:
+            self.rows.append((at, spot, row))
+        return self.advance(at)
+
+    def _quote(self, spot, row):
+        direction = "UP" if spot > self.strike else "DOWN"
+        price = _decimal(row.get("yes_ask" if direction == "UP" else "yes_bid"))
+        if price is None or not 0 < price < 1:
+            return direction, None
+        return direction, price if direction == "UP" else round(1 - price, 6)
+
+    def _leader(self, now):
+        s = self.settings
+        start = self.duration - s.leader_start
+        end = self.duration - s.leader_end
+        window = [(at, spot, row) for at, spot, row in self.rows if start <= at <= end]
+        missing_range = False
+        if self.strike is not None:
+            for at, spot, row in window:
+                if spot == self.strike:
+                    continue
+                direction, ask = self._quote(spot, row)
+                if not _in_band(ask, s.leader):
+                    continue
+                oldest = at - s.range_window
+                points = [(t, value) for t, value, _ in self.rows if oldest <= t <= at]
+                if len(points) < s.range_spots or points[0][0] > oldest + s.range_gap:
+                    missing_range = True
+                    continue
+                width = max(v for _, v in points) - min(v for _, v in points)
+                if width < s.range_max:
+                    return Verdict("leader", "trigger", row, direction, ask, self.strike, width)
+        if now > end or now >= self.duration:
+            reason = ("missing_strike" if self.strike is None else "missing_snapshots" if not window else
+                      "missing_range" if missing_range else "no_trigger")
+            return Verdict("leader", reason, strike=self.strike)
+        return None
+
+    def _sniper(self, now):
+        s = self.settings
+        target = self.duration - s.sniper_target
+        points = [(at, spot, row) for at, spot, row in self.rows if abs(at - target) <= s.sniper_tolerance]
+        best = min(points, key=lambda p: (abs(p[0] - target), p[0])) if points else None
+        if now < target or (now < target + s.sniper_tolerance and
+                            (best is None or now - target < abs(best[0] - target) or self.strike is None)):
+            return None
+        if self.strike is None:
+            return Verdict("sniper", "missing_strike")
+        if best is None:
+            return Verdict("sniper", "missing_snapshot", strike=self.strike)
+        _, spot, row = best
+        if spot == self.strike:
+            return Verdict("sniper", "no_leader", row, strike=self.strike)
+        direction, ask = self._quote(spot, row)
+        reason = ("gap_too_wide" if abs(spot - self.strike) >= s.sniper_gap else
+                  "missing_quote" if ask is None else "trigger" if _in_band(ask, s.sniper) else "out_of_range")
+        return Verdict("sniper", reason, row, direction, ask, self.strike)
+
+    def advance(self, now):
+        verdicts = []
+        if self.settings.mode == "off":
+            return verdicts
+        for rule, evaluate in (("leader", self._leader), ("sniper", self._sniper)):
+            if rule not in self.done and getattr(self.settings, rule).enabled:
+                verdict = evaluate(now)
+                if verdict is not None:
+                    self.done.add(rule)
+                    verdicts.append(verdict)
+        return verdicts
+
+
+def _in_band(ask, rule):
+    tolerance = Decimal("0.000000001")
+    return ask is not None and rule.low - 100 * tolerance <= ask * 100 <= rule.high + 100 * tolerance
+
+
+def record(ticker, close, settings, verdicts):
+    if settings.mode == "off":
+        return
+    import live_hook
+    import store
+
+    for v in verdicts:
+        row = v.row or {}
+        LOG.info("late verdict | %s | mode=%s rule=%s reason=%s side=%s ask=%s", ticker,
+                 settings.mode, v.rule, v.reason, v.direction, v.ask)
+        conn = None
+        try:
+            conn = store.connect(connect_timeout=3, statement_timeout_ms=5000)
+            inserted = store.save_late_verdict(conn, ticker, settings.mode, v, row)
+            if not inserted or v.reason != "trigger" or settings.mode != "on":
+                continue
+            result = live_hook.enter_late(ticker, close, v, settings)
+            store.save_late_execution(conn, ticker, settings.mode, v.rule, result.status, result.reason)
+        except Exception:
+            LOG.exception("late verdict processing failed | %s | rule=%s", ticker, v.rule)
+        finally:
+            if conn is not None:
+                conn.close()

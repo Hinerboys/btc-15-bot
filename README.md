@@ -54,70 +54,105 @@ not implemented here: no new database writes or trading-schema semantics are int
 
 Files: `kalshi_client.py` (signed Kalshi REST), `risk.py` (the rules), `trader.py` (entry, cancel, reconcile, plus a small CLI), `live_hook.py` (the bridge from `bot.py`: which signal is traded and when), `check_kalshi.py` (connection check). `fake_exchange.py` is a strict local stand-in for Kalshi that the trading tests use. `bot.py` calls the trader only through `live_hook.py`, described under "Calling it from bot.py".
 
-**Safety model.** Nothing is traded until you choose a signal: `TRADE_SIGNAL` is off by default, and with it off the bot never asks the trader for an order. With `TRADE_SIGNAL` set and `LIVE` unset the trader runs in paper mode: `trader.enter()` only records the intent in the database (`mode = 'paper'`) and makes no network call. A real order needs `TRADE_SIGNAL` set, `LIVE=1`, credentials, no kill switch and no halt, and every real order is sent from one function (`Trader._enter_live`) after its database row is written. One order per market (up to `CONTRACTS_PER_MARKET` contracts), one attempt per market, one market at a time. Orders are expiring, non-post-only limit orders at the chosen side's ask plus any configured buffer, capped at the entry maximum. Everything fails closed: an invalid setting, a missing field or an unexpected error means no order.
+**Safety model.** Opening and late entry are off by default. Without `BTC_SAFETY_LIVE=1`, enabled entry paths record paper intent without order API calls. Live entry also needs credentials, no kill switch and no halt. `Trader._enter_live` writes the order row before sending. The bot allows one opening order and one late order per ticker, and manages one live ticker at a time. Both paths use expiring taker limit orders capped at the applicable price ceiling.
 
-### The rules (environment variables)
-Unset means the default shown. An invalid value is an error that names the variable (`enter()` returns `error` and sends nothing, and `check_kalshi.py` stops; for the three variables read by `live_hook.py`, trading stays off and the error is logged); it never silently falls back to a default. With none of these set, a deploy behaves exactly like the paper predictor and places and records no order.
+### Settings guide
 
-| Variable | Default | What it does |
-|---|---|---|
-| `TRADE_SIGNAL` | `off` | Which direction is traded (read by `live_hook.py`). `off`: the trader is never asked for an order. `scorer`: the bot's own UP, DOWN or STAY decision, unchanged. `spot_vs_strike`: UP when BTC is above the market's strike, DOWN when below, and no trade when the strike is unknown or BTC is within `SPOT_STRIKE_MIN_DISTANCE` of it. Case and spaces are ignored; any other value counts as `off` and is logged as an error naming `TRADE_SIGNAL`. STAY never reaches the trader. |
-| `ENTRY_MODE` | `single` | `single` keeps the existing prediction-driven entry. `scan` uses capture observations and requires `TRADE_SIGNAL=spot_vs_strike` and `CAPTURE_ENABLED`; the prediction no longer triggers an order. Invalid modes disable entries. |
-| `LOCKOUT_START_S`, `LOCKOUT_END_S` | `5`, `60` | In scan mode, monitor from start through end in whole seconds after open. Start must be at least 0 and less than end; end is at most 840. |
-| `LOCKOUT_INTERVAL_S` | `5` | Whole seconds between lockout checks, at least 1. Checks begin at `LOCKOUT_START_S` and repeat through the last interval at or before `LOCKOUT_END_S`. |
-| `LOCKOUT_MAX_CENTS` | `MAX_ENTRY_CENTS` | Whole cents from 1 to 99. In scan mode, an ask above this threshold at a scheduled lockout check skips the market. Leave unset to use the entry cap; an invalid value disables scan entries. Does not change the entry price band. |
-| `SKIP_FILTER` | `off` | `off` leaves entries unchanged; `shadow` logs filter decisions without blocking entries; `on` blocks entries when a rule fires. Applies to single and scan entries. |
-| `SKIP_FILTER_MISSING` | `trade` | `trade` ignores rules with unavailable inputs (logged as `skip_filter_missing`); `skip` treats any unavailable enabled rule as a skip. Shadow mode applies the same policy to `would_skip` but never blocks the entry. |
-| `SKIP_STREAK_MIN` | `3` | Skip when at least this many consecutive immediately preceding KXBTC15M results match the entry direction. Uses official results where available and a provisional Coinbase spot-versus-strike result only for the latest close. `0` disables. |
-| `SKIP_RANGE_HOURS` | `3` | Trailing Coinbase 1-minute candle high/low window (rounded to minutes; maximum 299 minutes). `0` disables the range rule. |
-| `SKIP_RANGE_PCT` | `20` | Skip UP in the top this percent of the trailing range or DOWN in the bottom this percent, including the decision spot in the range. `0` disables the range rule. |
-| `SKIP_TREND_USD` | `150` | Skip when spot has moved more than this many dollars in the entry direction versus the Coinbase candle close at or just before one hour ago. `0` disables. |
-| `BUY_MARKS_S` | `60` | Comma-separated, increasing whole seconds after open at which an entry may be attempted, each at most 840 and `MAX_SECONDS_SINCE_OPEN`. Marks need not coincide with lockout checks. An invalid schedule disables entries. |
-| `SPOT_STRIKE_MIN_DISTANCE` | `15` | Dollars, a number above 0. With `spot_vs_strike`, a gap smaller than this (BTC minus strike, either sign) is not traded; exactly this much is. A value that is not a number above 0 turns trading off and is logged as an error naming the variable. |
-| `MAX_SECONDS_SINCE_OPEN` | `180` | Seconds, a number above 0. A decision made later than this after the market opened (or without a known age) is skipped: `trade skip \| reason=late_decision \| ticker=...`. This stops a restart or an outage from trading a market that opened long ago. An invalid value turns trading off, logged as above. |
-| `LIVE` | off | Exactly `1` places real orders. Unset, empty or `0` is paper. Anything else (including `true`, `yes`, `on`) is an error and the trader refuses to run, so a typo never trades. |
-| `KILL_SWITCH` | off | Any value except empty, `0`, `false`, `no` or `off` blocks entries and cancels resting orders. |
-| `KALSHI_ENV` | `prod` | `prod` or `demo`. Demo and prod keys and money are separate. |
-| `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY` | unset | The API key, with read and write permission. The private key is the PEM text (real line breaks, or written as `\n`, with or without quotes). Never a file in the repo, never logged. Ed25519 and RSA keys both work. |
-| `KALSHI_EXCHANGE_INDEX` | `2` | Exchange shard of `KXBTC15M` (Crypto & Commodities). The money must be on this shard; API orders do not move funds between shards. |
-| `KALSHI_SUBACCOUNT` | unset | Only if the account uses subaccounts. Unset sends no `subaccount` field on any request (the primary account, or the one a restricted key is locked to). A whole number from 0 to 63 is sent on every balance, order, fill and position read, on each new order and on each cancel, so the funds check, the order, its fills and its payout are all in that one subaccount (`0` is the primary one, named explicitly). Plain digits only; anything else is an error naming the variable. Kalshi sums every subaccount when a balance read leaves the field out, so money in a non-primary subaccount can look available while the order goes to the primary. A key locked to one subaccount must leave this unset or name its own: naming another is a 403 and halts trading as `subaccount_restricted`. |
-| `CONTRACTS_PER_MARKET` | `1` | Requested contracts per order for either signal, a whole number from 1 to 2,147,483,647 (the database integer limit). The former 3-contract request and 50-contract setting limit are removed. A balance too small for the requested size reduces the order to what it can cover, including the taker fee; below 1 contract it halts as `insufficient_funds`. Kalshi may impose its own limits. |
-| `MIN_ENTRY_CENTS`, `MAX_ENTRY_CENTS` | `40`, `60` | Inclusive price band for every entry, in the price of the contract being bought. Legacy `MAX_ENTRY_CENTS_STRONG` and `STRONG_TAKER` variables are ignored. |
-| `ENTRY_BUFFER_CENTS` | `0` | Whole cents from 0 to 99 added to an eligible observed ask, capped at `MAX_ENTRY_CENTS`, to set the taker limit. With `2`, for example, an eligible 64-cent ask uses a limit of 66 cents, or the cap if lower. This can increase the actual paid price and does not guarantee a fill. |
-| `MAX_SPREAD_CENTS` | `2` | Widest YES-book spread (ask minus bid) it will trade. |
-| `MAX_SPOT_AGE_S`, `MAX_QUOTE_AGE_S` | `15`, `5` | Oldest BTC price and Kalshi quote, in seconds, it will act on. An age that is not passed in is refused. |
-| `ORDER_TTL_S` | `45` | Cancel an unfilled order after this long. The same expiry is sent to Kalshi, so the order dies even if this process does. |
-| `CANCEL_BEFORE_CLOSE_S` | `30` | No order rests within this many seconds of the close, and no entry is made with less than this plus 30 s left. |
-| `DAILY_LOSS_LIMIT` | off | Optional, in dollars. No new entries for the rest of the US Eastern day once the day's realised live P&L is at or below minus this. |
-| `MAX_CONSECUTIVE_LOSSES` | off | Optional. Halts after this many losing trades in a row, until `python trader.py resume`. |
-| `BALANCE_TOLERANCE_CENTS` | `5` | Reconcile: how far the balance may differ from the books (plus 1 cent per contract for rounding). |
-| `MAX_API_ERRORS` | `3` | Unexplained API errors or timeouts in a row before a halt. |
-| `MAX_CLOCK_SKEW_S` | `10` | Refuse to send signed requests when this machine's clock is further than this from Kalshi's (Kalshi's own limit is 30 s). |
-| `DATABASE_URL` | (existing) | Postgres for the `trader_*` tables. |
+Also available as [SETTINGS.md](SETTINGS.md).
 
-There is no loss-based halt unless you set `DAILY_LOSS_LIMIT` or `MAX_CONSECUTIVE_LOSSES`. The integrity halts below are always on.
+Set the canonical name in Railway. An old name still works on its own and is logged once at worker startup. If both are set, their values must be identical after trimming surrounding whitespace; a conflict stops startup without logging either value. Leaving existing settings alone does not turn on late trading or change opening behavior. Current values below are from the supplied production startup settings, not live Railway reads. `Unknown` means not verified; `not yet deployed` means this setting is new.
 
-A live entry must pass every one of these, in this order. The first failure is logged as `trade skip | reason=...` and nothing is sent:
-1. Direction is `UP` or `DOWN`. Every price is a whole number of cents from 1 to 99 (`0.48` is refused; pass `48`).
-2. The YES book has a bid and an ask, is not crossed, and its spread is at most `MAX_SPREAD_CENTS`.
-3. The ask price is inside the `MIN_ENTRY_CENTS`–`MAX_ENTRY_CENTS` band.
-4. The BTC price age and the Kalshi quote age are given and fresh enough.
-5. The ticker is a `KXBTC15M` market with enough time left; no kill switch or halt; no earlier attempt on this market; no other live market still open or unreconciled; the optional loss limits.
-6. Checked against Kalshi just before sending: the market is `active`, on the configured shard and closes in time, and the shard balance covers the cost. The balance check reserves the limit-price cost plus `ceil(0.07 * contracts * price * (1 - price))` dollars rounded up to a cent. Actual fill fees are read during reconciliation.
+#### Opening entry and lockout
 
-Eligibility uses the observed ask, not the buffered limit. The order log reports `observed_ask_cents` and `price_cents` (the submitted limit); fills and settlement use actual exchange fill prices and fees.
+| Setting | Old name | Default | Known current | What it does |
+|---|---|---|---|---|
+| `BTC_ENTRY_SIGNAL` | `TRADE_SIGNAL` | `off` | `spot_vs_strike` | Opening signal: `off`, `scorer`, or `spot_vs_strike`. |
+| `BTC_ENTRY_MODE` | `ENTRY_MODE` | `single` | `scan` | Prediction driven (`single`) or captured spot-vs-strike scans (`scan`). Scan needs capture and the spot-vs-strike signal. |
+| `BTC_ENTRY_BUY_MARKS_S` | `BUY_MARKS_S` | `60` | `60` | Increasing scan buy marks, comma-separated seconds after open. |
+| `BTC_ENTRY_MAX_SECONDS_SINCE_OPEN` | `MAX_SECONDS_SINCE_OPEN` | `180` | `180` | Reject opening decisions older than this many seconds. |
+| `BTC_ENTRY_MIN_STRIKE_GAP_USD` | `SPOT_STRIKE_MIN_DISTANCE` | `15` | `35` | Minimum absolute spot-to-strike distance for the opening spot-vs-strike signal. |
+| `BTC_ENTRY_MIN_PRICE_CENTS` | `MIN_ENTRY_CENTS` | `40` | `40` | Inclusive opening ask floor. |
+| `BTC_ENTRY_MAX_PRICE_CENTS` | `MAX_ENTRY_CENTS` | `60` | `70` | Inclusive opening ask ceiling and taker limit cap. |
+| `BTC_ENTRY_CONTRACTS` | `CONTRACTS_PER_MARKET` | `1` | `50` | Requested opening contracts; reduced to what the balance covers. |
+| `BTC_LOCKOUT_START_S` | `LOCKOUT_START_S` | `5` | `5` | First lockout check, seconds after open. |
+| `BTC_LOCKOUT_END_S` | `LOCKOUT_END_S` | `60` | `60` | Last allowed lockout check, seconds after open. |
+| `BTC_LOCKOUT_INTERVAL_S` | `LOCKOUT_INTERVAL_S` | `5` | `2` | Seconds between lockout checks. |
+| `BTC_LOCKOUT_MAX_PRICE_CENTS` | `LOCKOUT_MAX_CENTS` | Opening price cap | `70` | An ask above this cap at a scheduled lockout check skips the opening entry. |
 
-For `price_out_of_band`, the skip log also shows the outcome, taker entry, checked contract price, YES bid and ask, applicable minimum and cap in cents, and whether the price was `below_min` or `above_cap`.
+`MAX_ENTRY_CENTS_STRONG` and `STRONG_TAKER` are obsolete and still ignored.
 
-In `ENTRY_MODE=scan`, each scheduled lockout check and buy mark reuses the capture loop's book and spot. If the selected side's ask exceeds `LOCKOUT_MAX_CENTS` at a lockout check, `scan_lockout` skips the market permanently. At the first configured buy mark with a sufficiently large gap and a price within the `MIN_ENTRY_CENTS`–`MAX_ENTRY_CENTS` band, the bot makes one entry attempt through the existing trader and its guards. A buy mark before the first lockout check can trade without prior lockout checks; a mark after the lockout end is still subject to the normal entry band. If no mark qualifies, it logs `scan_no_qualifying_entry`. A missed or late check, missing or stale data, or a late entry attempt skips the market instead of assuming no lockout occurred. In particular, restarting after the first scheduled check or mark skips that market. No extra per-check Kalshi reads are added; capture may run longer if the lockout window or a buy mark exceeds 120 seconds.
+#### Opening skip filter
 
-For example, `ENTRY_MODE=scan`, `LOCKOUT_START_S=15`, `LOCKOUT_END_S=60`, `LOCKOUT_INTERVAL_S=15`, and `BUY_MARKS_S=60` check at 15, 30, 45, and 60 seconds and only attempt an entry at 60 seconds. These rules do not guarantee a profitable outcome.
+| Setting | Old name | Default | Known current | What it does |
+|---|---|---|---|---|
+| `BTC_SKIP_MODE` | `SKIP_FILTER` | `off` | `on` | `off` bypasses, `shadow` records without blocking, `on` blocks when a rule fires. |
+| `BTC_SKIP_MISSING_DATA` | `SKIP_FILTER_MISSING` | `trade` | `trade` | When any enabled rule lacks inputs, `trade` ignores that rule, `skip` blocks the entry. Shadow records what would happen. |
+| `BTC_SKIP_STREAK_MIN` | `SKIP_STREAK_MIN` | `3` | `4` | Block after this many consecutive same-direction market results; `0` disables. |
+| `BTC_SKIP_RANGE_HOURS` | `SKIP_RANGE_HOURS` | `3` | `3` | Trailing Coinbase candle range, rounded to minutes (max 299); `0` disables. |
+| `BTC_SKIP_RANGE_PCT` | `SKIP_RANGE_PCT` | `20` | `20` | Block UP in the top or DOWN in the bottom this percent of the range; `0` disables. |
+| `BTC_SKIP_TREND_USD` | `SKIP_TREND_USD` | `150` | `360` | Block when price moved more than this in the entry direction over one hour; `0` disables. |
 
-The skip filter makes one background Coinbase candles request per market, before the first buy mark (or the 60-second single-entry mark), separate from the existing prediction feed. It adds no Kalshi reads and never waits at entry. Later scan marks may have missing data if their range extends beyond the cached candles. For a provisional result, the filter prefers a fresh capture spot at or just before the previous close; if unavailable it uses Coinbase's last trade from the minute ending at that close, fetched after the boundary. Filter decisions appear on `trade filter` lines, including `skip_filter_missing` where applicable. Enforced skips also go to `skip_log` with a `skip_filter:` reason.
+#### Late entry
 
-Shadow mode logs and saves a verdict for each reached scan buy mark with a valid observation, including marks outside the entry price band, or once at a single-entry decision. It does not change order submission. To compare outcomes, join `skip_filter_shadow.ticker` to `markets.ticker`, restrict to `entry_eligible` rows, and group by `would_skip`. The verdict includes the direction, rules that fired, and unavailable inputs. `entry_eligible` refers to the hook's checks, not an actual fill or the trader's final risk checks.
+These are new settings with no old names and are not yet deployed. Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` attempts at most one late order in addition to the opening order on the same ticker. `BTC_SAFETY_LIVE=1` is still required to send orders. Enable capture and use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required to evaluate the rules. Orders still use the usual live preflight.
 
-The fee reserve assumes a 0.07 multiplier and the order's limit price; actual exchange fees and rounding may differ, including on partial or better-priced fills. The exchange may reject an order if its required funds exceed the estimate. Verify the current market's fee schedule before enabling live entries.
+| Setting | Old name | Default | Known current | What it does |
+|---|---|---|---|---|
+| `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
+| `BTC_LATE_CONTRACTS` | None | `10` | Not yet deployed | Requested late contracts, reduced to what the balance covers. |
+| `BTC_LATE_MIN_REST_S` | None | `5` | Not yet deployed | Minimum usable seconds before actual exchange expiry at send time. |
+| `BTC_LATE_LEADER_ENABLED` | None | On | Not yet deployed | Evaluate the first qualifying leader quote in the configured window. |
+| `BTC_LATE_LEADER_START_S_TO_CLOSE` | None | `300` | Not yet deployed | Inclusive start, seconds before close. |
+| `BTC_LATE_LEADER_END_S_TO_CLOSE` | None | `120` | Not yet deployed | Inclusive end, seconds before close. |
+| `BTC_LATE_LEADER_MIN_PRICE_CENTS` | None | `80` | Not yet deployed | Inclusive leader ask floor. |
+| `BTC_LATE_LEADER_MAX_PRICE_CENTS` | None | `90` | Not yet deployed | Inclusive leader ask ceiling and taker limit cap. |
+| `BTC_LATE_LEADER_RANGE_WINDOW_S` | None | `180` | Not yet deployed | Lookback in seconds for the captured BTC spot range. |
+| `BTC_LATE_LEADER_MAX_RANGE_USD` | None | `53` | Not yet deployed | BTC spot range must be strictly below this amount. |
+| `BTC_LATE_LEADER_RANGE_MIN_SPOTS` | None | `20` | Not yet deployed | Minimum number of captured spots in the lookback. |
+| `BTC_LATE_LEADER_RANGE_MAX_START_GAP_S` | None | `10` | Not yet deployed | Maximum seconds from the lookback start to its first usable spot. |
+| `BTC_LATE_SNIPER_ENABLED` | None | On | Not yet deployed | Evaluate one snapshot nearest the target. |
+| `BTC_LATE_SNIPER_TARGET_S_TO_CLOSE` | None | `60` | Not yet deployed | Target seconds remaining. |
+| `BTC_LATE_SNIPER_TOLERANCE_S` | None | `6` | Not yet deployed | Inclusive window on either side; ties select the earlier snapshot. |
+| `BTC_LATE_SNIPER_MAX_STRIKE_GAP_USD` | None | `20` | Not yet deployed | Absolute spot-to-strike distance must be strictly below this amount. |
+| `BTC_LATE_SNIPER_MIN_PRICE_CENTS` | None | `50` | Not yet deployed | Inclusive sniper ask floor. |
+| `BTC_LATE_SNIPER_MAX_PRICE_CENTS` | None | `95` | Not yet deployed | Inclusive sniper ask ceiling and taker limit cap. |
+
+Both rules pick the side favored by BTC spot versus strike. An exact tie has no leader. Incomplete range coverage is never treated as calm. A selected sniper snapshot can become too old during evaluation or live preflight; it is skipped rather than replaced. With the current `30s` cancel buffer, a sniper sent at `60s` remaining has about `30s` before expiry, even with a `45s` TTL. A late submission without enough time before expiry is skipped as `late_too_late`. The opening entry still requires the cancel buffer plus `30s`.
+
+#### Execution and safety
+
+| Setting | Old name | Default | Known current | What it does |
+|---|---|---|---|---|
+| `BTC_EXECUTION_PRICE_BUFFER_CENTS` | `ENTRY_BUFFER_CENTS` | `0` | `0` | Add to the selected ask for the taker limit, capped by the opening or late rule ceiling. |
+| `BTC_SAFETY_LIVE` | `LIVE` | Off | `1` | Only literal `1` permits real orders; otherwise paper or a config error. |
+| `BTC_SAFETY_KILL_SWITCH` | `KILL_SWITCH` | Off | Default | Blocks entries and cancels outstanding orders when enabled. |
+| `BTC_SAFETY_MAX_SPREAD_CENTS` | `MAX_SPREAD_CENTS` | `2` | `2` | Maximum YES book spread for entry. |
+| `BTC_SAFETY_MAX_SPOT_AGE_S` | `MAX_SPOT_AGE_S` | `15` | Default | Maximum BTC spot age, in seconds. |
+| `BTC_SAFETY_MAX_QUOTE_AGE_S` | `MAX_QUOTE_AGE_S` | `5` | Default | Maximum book quote age, in seconds. |
+| `BTC_SAFETY_ORDER_TTL_S` | `ORDER_TTL_S` | `45` | `45` | Maximum order lifetime, enforced by exchange expiry and cancellation. |
+| `BTC_SAFETY_CANCEL_BEFORE_CLOSE_S` | `CANCEL_BEFORE_CLOSE_S` | `30` | `30` | End resting orders by this many seconds before close. |
+| `BTC_SAFETY_DAILY_LOSS_LIMIT_USD` | `DAILY_LOSS_LIMIT` | Off | Default | Stop new entries once realized live loss reaches this amount in the US Eastern day. |
+| `BTC_SAFETY_MAX_CONSECUTIVE_LOSSES` | `MAX_CONSECUTIVE_LOSSES` | Off | Default | Halt after this many sequential losing live trades until resumed. |
+| `BTC_SAFETY_BALANCE_TOLERANCE_CENTS` | `BALANCE_TOLERANCE_CENTS` | `5` | Default | Account balance reconciliation tolerance, plus one cent per requested contract for rounding. |
+| `BTC_SAFETY_MAX_API_ERRORS` | `MAX_API_ERRORS` | `3` | Default | Halt after this many successive unexplained failures of an operation. |
+| `BTC_SAFETY_MAX_CLOCK_SKEW_S` | `MAX_CLOCK_SKEW_S` | `10` | Default | Refuse signed requests if measured skew exceeds this many seconds. |
+
+#### Capture, exchange and integrations
+
+| Setting | Old name | Default | Known current | What it does |
+|---|---|---|---|---|
+| `BTC_CAPTURE_ENABLED` | `CAPTURE_ENABLED` | On | On (scan/late capture running) | Toggles background capture; predictions continue without it. |
+| `BTC_CAPTURE_LATE_INTERVAL_S` | `CAPTURE_LATE_INTERVAL_S` | `0` (off) | `5` | Late capture interval in seconds (`5` to `900` when enabled). |
+| `BTC_CAPTURE_KALSHI_READ_BASES` | `KALSHI_READ_BASES` | Kalshi read host, then legacy elections host | Unknown | Comma-separated public read base URLs; defaults to `https://external-api-read.kalshi.com/trade-api/v2` then `https://api.elections.kalshi.com/trade-api/v2`. |
+| `BTC_KALSHI_ENV` | `KALSHI_ENV` | `prod` | Unknown | Kalshi signed API environment (`prod` or `demo`). |
+| `BTC_KALSHI_EXCHANGE_INDEX` | `KALSHI_EXCHANGE_INDEX` | `2` | `2` | Exchange shard; funds and orders must use the same shard. |
+| `BTC_KALSHI_SUBACCOUNT` | `KALSHI_SUBACCOUNT` | Unset | Unknown | Optional account `0` through `63` used consistently for orders, fills and balances. |
+| `KALSHI_API_KEY_ID` | Unchanged | Unset | Not disclosed | API key ID with appropriate account permissions. |
+| `KALSHI_PRIVATE_KEY` | Unchanged | Unset | Not disclosed | Signing key PEM; never log it or store it in the repo. |
+| `DATABASE_URL` | Unchanged | Unset | Not disclosed | PostgreSQL connection for capture, orders and reporting. |
+| `TEST_DATABASE_URL` | Unchanged | Unset | Unknown | Test-only PostgreSQL connection; see README for local testing. |
+
+`prod` and `demo` credentials and balances are separate. A key restricted to one subaccount must leave the subaccount setting unset or name its own. If an unrestricted key uses a non-primary subaccount, set the subaccount explicitly: Kalshi can return a combined balance if the field is omitted even though orders go to the primary account.
 
 ### UP and DOWN on the wire
 Kalshi's order API (`POST /portfolio/events/orders`) always describes the YES leg: `bid` buys YES at `price`; `ask` sells YES at `price`, which is the same as buying NO at 1 minus `price`.
@@ -150,12 +185,12 @@ Paper first, then the connection check, then real money. Every step is a Railway
 2. Railway, worker service, Variables: set `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY` (the whole PEM, BEGIN and END lines included). Leave `LIVE` unset. If the Kalshi account uses subaccounts, see `KALSHI_SUBACCOUNT` above.
 3. Choose the signal: set `TRADE_SIGNAL` to `scorer` or `spot_vs_strike` (with `spot_vs_strike`, also `SPOT_STRIKE_MIN_DISTANCE` if 15 dollars is not what you want). Leave `LIVE` unset and redeploy. This is the paper shadow run: for each market the log shows `trade signal | ... | result=paper` (or `trade skip | reason=...` saying why not), `trader_orders` gets a row with `mode = 'paper'`, and nothing is sent to Kalshi. The deploy log shows `trade hook | TRADE_SIGNAL=scorer | MAX_SECONDS_SINCE_OPEN=180 | mode=paper | kalshi_key=set` and the full list of rules (`trade rules | ...`). Watch a few markets that way and read the rows (see "What is stored and logged").
 4. Run the connection check on Railway (see "Check the Kalshi connection"): first read-only, then `--place-test-orders`. Fix every `[FAIL]` first.
-5. Set `LIVE=1` and redeploy. The default size is 1 contract, every entry is limited to 40–60 cents, and there is one order per market. The log line `trade hook | ... | mode=live` confirms the setup. A real order still needs every guard to pass.
+5. Set `LIVE=1` and redeploy. By default the opening entry requests 1 contract at 40–60 cents, and late entry is off. The log line `trade hook | ... | mode=live` confirms the setup. A real order still needs every guard to pass.
 6. Watch the first market in the logs: `trade signal`, `trade order`, `trade fill`, `trade cancel`, `trade reconcile`. Both signals request `CONTRACTS_PER_MARKET` contracts regardless of gap; the fee-aware balance check may reduce that count.
 
 ### Stopping it
 - `railway ssh -- python trader.py kill` sets a database kill flag. It is checked on every entry and every `manage()` call, which cancels what is resting. Undo with `python trader.py unkill`.
-- Set `TRADE_SIGNAL=off` and redeploy to stop asking for new orders. Orders already on Kalshi are still cancelled, refreshed and reconciled: `manage()` runs every cycle whatever `TRADE_SIGNAL` is.
+- Set `BTC_ENTRY_SIGNAL=off` and `BTC_LATE_MODE=off` to stop both entry paths, removing or updating any legacy aliases to match. The kill switch can suspend entries and cancel resting orders without changing either strategy. Orders already on Kalshi are still cancelled, refreshed and reconciled: `manage()` runs every cycle whatever `TRADE_SIGNAL` is.
 - Or set `KILL_SWITCH=1` (or `LIVE=0`) in the Railway variables and redeploy. The new process refuses entries and cancels leftover resting orders on its first `manage()` call.
 - Last resort: delete the API key in Kalshi. The bot can then neither send nor cancel anything, so also cancel whatever is resting in Kalshi.
 - Backstop: every live order carries an expiry on Kalshi's side (`ORDER_TTL_S`, and never later than `CANCEL_BEFORE_CLOSE_S` before the close), so a dead bot cannot leave an order resting into the close.
@@ -179,7 +214,7 @@ The wiring is in place; nothing in `bot.py` needs editing. Two calls reach the t
 - `bot.hand_to_trader(decision)` runs once per newly saved prediction (UP, DOWN or STAY), at open+60..80 s, after the prediction and its decision snapshot are stored, and calls `live_hook.on_decision(decision)` with the hook's dict (documented in `bot.hand_to_trader`: `ticker`, `decision`, `seconds_since_open`, the book, `spot`, `strike`, `strike_distance` = spot minus strike, the scorer's inputs and so on). `on_decision` checks, in this order: `TRADE_SIGNAL` is not `off`; `seconds_since_open` is known and at most `MAX_SECONDS_SINCE_OPEN` (else `trade skip | reason=late_decision | ticker=...`); the signal gives UP or DOWN (else `trade skip | reason=stay`, `no_strike` or `near_strike`; STAY never reaches the trader). Then it calls `trader.enter_decision` with a copy of the dict whose `decision` is the chosen direction, so the hook's own dict is never changed, and logs one line: `trade signal | ticker=... | signal=... | direction=... | contracts_requested=default | entry=taker | cap=60 | spot=... | strike=... | strike_distance=... | result=<status>`. `default` means `CONTRACTS_PER_MARKET`; the submitted size appears in the order log. Everything after that (the book, the ages, the price band, the spread, the balance, the kill switch) is the trader's and `risk.py`'s call.
 - `bot.cycle` runs the predict and grade pass and then `live_hook.manage()`, which calls `trader.manage()` exactly once per cycle (every 20 s), every cycle, whatever `TRADE_SIGNAL` is, so orders already on Kalshi keep being cancelled, refreshed and reconciled after the signal is switched off. It runs even if the predict and grade pass raised. `bot.main()` calls `live_hook.startup()` once, which logs the signal, the mode (`paper`, `live`, `invalid_settings` or `trader_unavailable`), whether the Kalshi key variables are set (never their values) and the rules.
 
-`trader` is imported lazily inside a `try`, and every `live_hook` entry point catches `Exception`, so a missing package or a bug in trading code is logged (the import error at once, then every 15 minutes) and predictions, grading and capture carry on. With `TRADE_SIGNAL` off, `manage()` makes no network call; on its first call it creates the empty `trader_*` tables. The hook runs inside the 20 s cycle, so a live entry (a handful of HTTP calls, each limited to 5 s to connect and 15 s to answer, reads retried twice) delays predictions and grading while it runs, and a Kalshi outage can delay a cycle; the expiry sent with each order still protects it.
+`trader` is imported lazily inside a `try`, and every `live_hook` entry point catches `Exception`, so a missing package or a bug in trading code is logged (the import error at once, then every 15 minutes) and predictions, grading and capture carry on. When there are no outstanding live orders, `manage()` makes no network call; on its first call it creates the empty `trader_*` tables. The hook runs inside the 20 s cycle, so a live entry (a handful of HTTP calls, each limited to 5 s to connect and 15 s to answer, reads retried twice) delays predictions and grading while it runs, and a Kalshi outage can delay a cycle; the expiry sent with each order still protects it.
 
 `enter_decision` reads only these keys. Everything else in the dict (`spot`, `strike`, the sizes, `spread`, the scores) is ignored.
 
@@ -203,7 +238,7 @@ If the caller already has whole-cent numbers it can call `trader.enter(ticker, d
 - Paper mode doubles as a shadow run: with `LIVE` unset every `enter_decision` call writes a `trader_orders` row (`mode = 'paper'`) or logs why it skipped, and no request is made. Run it that way on Railway first and read the rows and `trade skip` lines before setting `LIVE=1`.
 
 ### What is stored and logged
-Created on first use (`manage()` runs every cycle, so the first cycle after a deploy creates them, empty, even with `TRADE_SIGNAL` off): `trader_orders` (one row per market: intent, status, fills, result, cost, fees, payout, P&L, errors, the reconcile clock), `trader_fills` (one row per Kalshi fill) and `trader_state` (the halt and kill flags). An existing `trader_orders` table gains the `mismatch_kind` column on first use; the upgrade is idempotent and safe to run any number of times.
+Created on first use (`manage()` runs every cycle, so the first cycle after a deploy creates them, empty, even with `TRADE_SIGNAL` off): `trader_orders` (one row per ticker and entry kind, with intent, status, fills, result, cost, fees, payout, P&L, errors and reconciliation state), `trader_fills` (one row per Kalshi fill) and `trader_state` (the halt and kill flags). The first-run migration preserves old order IDs, classifies existing orders as opening and changes the uniqueness rules to allow a separate `b15L:` order. Do not run older and newer trader workers against the same account and database during rollout. Startup totals and `status` split late P&L from opening P&L.
 
     SELECT ticker, direction, mode, status, price_cents, filled, result, pnl, error
     FROM trader_orders ORDER BY created_at DESC LIMIT 20;

@@ -2,16 +2,16 @@
 
 Kalshi order placement uses a different host (https://external-api.kalshi.com/trade-api/v2) and belongs to the trading module.
 """
-import os
+from settings_env import Environment
 
 
 def _bases(name, default):
-    items = tuple(p.strip().rstrip("/") for p in os.getenv(name, "").split(",") if p.strip())
+    items = tuple(p.strip().rstrip("/") for p in Environment().get(name, "").split(",") if p.strip())
     return items or default
 
 
 def _flag(name, default=True):
-    value = os.getenv(name)
+    value = Environment().get(name)
     if value is None or not value.strip():
         return default
     return value.strip().lower() not in ("0", "false", "no", "off")

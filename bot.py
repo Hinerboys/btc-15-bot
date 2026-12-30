@@ -1,5 +1,5 @@
 """BTC 15 Bot main loop. Records one Mastermind prediction per Kalshi 15-minute market and grades it. Paper only unless
-TRADE_SIGNAL and LIVE are both set (see live_hook.py and the README's Trading section).
+an entry path and live trading are both enabled (see the README's Trading section).
 
 Each prediction is stored with what is needed to measure edge later: the Kalshi order book at decision time, Coinbase
 spot and its age, the distance to the strike and the model version (see store.py). A market that gets no prediction is
@@ -21,6 +21,7 @@ import feeds
 import live_hook
 import scoring
 import store
+from settings_env import Environment
 
 LOG = logging.getLogger("btc15")
 DECIDE_AFTER_OPEN = timedelta(seconds=entry_filter.SINGLE_MARK_S)
@@ -288,6 +289,7 @@ def _recover(conn):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    Environment().validate(LOG)
     conn = store.connect()
     store.init(conn)
     store.register_model_version(conn, MODEL_VERSION, MODEL_LABEL, model_params())
@@ -303,6 +305,8 @@ def main():
             LOG.exception("snapshot capture could not start; predictions continue without it")
     elif live_hook.entry_mode() == "scan":
         LOG.error("trade hook | ENTRY_MODE=scan requires capture; trading stays off")
+    if not cfg.CAPTURE_ENABLED and Environment().get("BTC_LATE_MODE", "off").strip().lower() in ("shadow", "on"):
+        LOG.error("capture | late entry requires BTC_CAPTURE_ENABLED; late entry inactive")
     live_hook.startup()
     settlement = SettlementRefresh()
     while True:

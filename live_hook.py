@@ -16,6 +16,7 @@ Exception, so a missing package or a bug in trading code cannot stop predictions
 """
 import logging
 import os
+from settings_env import Environment
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -34,7 +35,7 @@ _trade_lock = threading.Lock()
 
 
 def entry_mode(environ=None):
-    env = os.environ if environ is None else environ
+    env = Environment(environ)
     mode = (env.get("ENTRY_MODE") or "").strip().lower() or "single"
     if mode not in ("single", "scan"):
         LOG.error("trade hook | invalid ENTRY_MODE=%s: trading stays off", _clean(mode))
@@ -43,7 +44,7 @@ def entry_mode(environ=None):
 
 
 def scan_config(environ=None):
-    env = os.environ if environ is None else environ
+    env = Environment(environ)
     try:
         start = int((env.get("LOCKOUT_START_S") or "5").strip())
         end = int((env.get("LOCKOUT_END_S") or "60").strip())
@@ -67,7 +68,7 @@ def _clean(value, limit=120):
 
 
 def _lockout_max_cents(env, entry_cap):
-    text = env.get("LOCKOUT_MAX_CENTS")
+    text = Environment(env).get("LOCKOUT_MAX_CENTS")
     if text is None:
         return entry_cap
     try:
@@ -105,7 +106,7 @@ def _positive(name, env, default):
 def settings(environ=None):
     """(signal, min_distance, max_seconds). A value that cannot be used turns trading off and is logged as an error
     naming the variable; it never falls back to a default. Never raises."""
-    env = os.environ if environ is None else environ
+    env = Environment(environ)
     signal = (env.get("TRADE_SIGNAL") or "").strip().lower() or "off"
     if signal not in SIGNALS:
         LOG.error("trade hook | TRADE_SIGNAL=%s is not one of %s: trading stays off", _clean(signal),
@@ -337,6 +338,13 @@ def new_scan(ticker, opened, clock, config):
         return None
     return Scan(ticker, opened, clock, minimum, maximum, rules, config=config,
                 lockout_max_cents=lockout_max_cents)
+
+
+def enter_late(ticker, close, verdict, settings):
+    with _trade_lock:
+        import feeds
+        import trader
+        return trader.get_trader().enter_late(ticker, close, verdict, settings, capture_now=feeds.CLOCK.epoch())
 
 
 def manage():

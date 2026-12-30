@@ -16,6 +16,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from urllib.parse import quote, urlsplit
 
 import requests
+from settings_env import Environment
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
@@ -369,7 +370,7 @@ class KalshiClient:
         process with neither key variable set gets a public-only client (it can read the clock and market data)."""
         key_id = os.getenv("KALSHI_API_KEY_ID", "").strip()
         pem = os.getenv("KALSHI_PRIVATE_KEY", "")
-        env = env or os.getenv("KALSHI_ENV", "prod").strip().lower() or "prod"
+        env = env or Environment().get("KALSHI_ENV", "prod").strip().lower() or "prod"
         missing = [n for n, v in (("KALSHI_API_KEY_ID", key_id), ("KALSHI_PRIVATE_KEY", pem.strip())) if not v]
         if len(missing) == 2 and not require_key:
             return cls(None, None, env=env, **kw)
@@ -427,7 +428,7 @@ class KalshiClient:
 
     # ---- transport
 
-    def _send(self, method, endpoint, *, params=None, body=None, auth=True):
+    def _send(self, method, endpoint, *, params=None, body=None, auth=True, before_send=None):
         if auth and self._key is None:
             raise KalshiConfigError("KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY are not set, so %s %s cannot be signed"
                                     % (method, endpoint))
@@ -447,6 +448,8 @@ class KalshiClient:
             sent = self._clock()
             if auth:
                 headers.update(auth_headers(self._key_id, self._key, method, signed_path, sent * 1000))
+            if before_send is not None:
+                before_send()
             try:
                 resp = self._session.request(method, url, params=params, data=payload, headers=headers,
                                              timeout=self._timeout, allow_redirects=False)
@@ -498,8 +501,8 @@ class KalshiClient:
                 pass
         self._sleep(delay)
 
-    def _request(self, method, endpoint, *, params=None, body=None, auth=True):
-        resp = self._send(method, endpoint, params=params, body=body, auth=auth)
+    def _request(self, method, endpoint, *, params=None, body=None, auth=True, before_send=None):
+        resp = self._send(method, endpoint, params=params, body=body, auth=auth, before_send=before_send)
         try:
             data = resp.json() if resp.content else {}
         except ValueError:
@@ -612,12 +615,12 @@ class KalshiClient:
     # ---- writes (never retried)
 
     def create_order(self, ticker, outcome, price_cents, count, client_order_id, *, expiration_ts=None,
-                     post_only=True):
+                     post_only=True, before_send=None):
         """Place a resting limit order. 201 means accepted, not resting: check remaining_count."""
         body = order_body(ticker, outcome, price_cents, count, client_order_id,
                           exchange_index=self.exchange_index, expiration_ts=expiration_ts, post_only=post_only,
                           subaccount=self.subaccount)
-        return self._request("POST", "/portfolio/events/orders", body=body)
+        return self._request("POST", "/portfolio/events/orders", body=body, before_send=before_send)
 
     def cancel_order(self, order_id, ticker):
         """Cancel a resting order. market_ticker lets Kalshi route the cancel to the right shard."""

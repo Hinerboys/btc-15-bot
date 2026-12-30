@@ -1,0 +1,116 @@
+from decimal import Decimal as D
+
+import pytest
+
+import late_entry as late
+import live_hook
+import risk
+import store
+from pgtest import conn, db_url  # noqa: F401
+from settings_env import Environment
+
+
+def snapshot(at, spot=1001, *, bid="0.84", ask="0.85", strike=1000):
+    return dict(seconds_from_open=at, spot=spot, yes_bid=bid, yes_ask=ask,
+                strike=strike, strike_known=strike is not None, spot_age_s=1)
+
+
+def evaluator(**values):
+    return late.Evaluator(late.Settings.from_env({"BTC_LATE_MODE": "shadow", **values}))
+
+
+@pytest.mark.parametrize("at,ask", [(600, "0.80"), (780, "0.90")])
+def test_leader_inclusive_window_and_ask_boundaries(at, ask):
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off")
+    for t in range(at - 170, at, 5):
+        assert ev.observe(snapshot(t, ask="0.79")) == []
+    [v] = ev.observe(snapshot(at, ask=ask))
+    assert (v.rule, v.reason, v.ask, v.width) == ("leader", "trigger", D(ask), 0)
+    assert ev.observe(snapshot(at + 1)) == []
+
+
+@pytest.mark.parametrize("start,high,reason", [(430, 1054, "no_trigger"), (431, 1053, "missing_range"),
+                                              (430, 1053, "trigger")])
+def test_leader_requires_strict_calm_range_and_old_enough_history(start, high, reason):
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off")
+    for t in range(start, 600, 5):
+        ev.observe(snapshot(t, high if t == start else 1001, ask="0.79"))
+    verdicts = ev.observe(snapshot(600)) or ev.advance(781)
+    assert verdicts[0].reason == reason
+
+
+def test_leader_requires_enough_spots_even_if_oldest_is_present():
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off")
+    for t in range(420, 600, 10):  # 18 previous spots
+        ev.observe(snapshot(t))
+    assert ev.observe(snapshot(600)) == []
+    assert ev.advance(781)[0].reason == "missing_range"
+
+
+@pytest.mark.parametrize("spot,bid,ask,reason,chosen", [
+    (1020, "0.49", "0.50", "gap_too_wide", D("0.50")),
+    (1000, "0.49", "0.50", "no_leader", None),
+    (1001, "0.49", "0.50", "trigger", D("0.50")),
+    (981, "0.05", "0.06", "trigger", D("0.95")),
+    (1001, "0.48", None, "missing_quote", None),
+    (1001, "0.48", "0.49", "out_of_range", D("0.49")),
+])
+def test_sniper_tie_uses_earlier_snapshot_even_if_it_cannot_trade(spot, bid, ask, reason, chosen):
+    ev = evaluator(BTC_LATE_LEADER_ENABLED="off")
+    assert ev.observe(snapshot(834, spot, bid=bid, ask=ask)) == []
+    [v] = ev.observe(snapshot(846, 1002, bid="0.60", ask="0.61"))
+    assert (v.reason, v.ask, v.row["seconds_from_open"]) == (reason, chosen, 834)
+
+
+def test_sniper_waits_for_nearer_candidate_and_rejects_missing_spot_or_strike():
+    ev = evaluator(BTC_LATE_LEADER_ENABLED="off")
+    assert ev.observe(snapshot(836)) == []
+    [v] = ev.observe(snapshot(841))
+    assert v.row["seconds_from_open"] == 841
+    no_spot = evaluator(BTC_LATE_LEADER_ENABLED="off")
+    no_spot.observe(snapshot(840, spot=None))
+    assert no_spot.advance(847)[0].reason == "missing_snapshot"
+    no_strike = evaluator(BTC_LATE_LEADER_ENABLED="off")
+    no_strike.observe(snapshot(840, strike=None))
+    assert no_strike.advance(847)[0].reason == "missing_strike"
+
+
+def test_shadow_records_once_and_on_only_attempts_new_trigger_verdicts(db_url, monkeypatch):
+    connection = store.connect()
+    store.init(connection)
+    calls = []
+
+    def order(*args):
+        calls.append(args)
+        from trader import EntryResult
+        return EntryResult("skipped", "late_too_late")
+
+    monkeypatch.setattr(live_hook, "enter_late", order)
+    shadow = evaluator(BTC_LATE_LEADER_ENABLED="off")
+    verdicts = shadow.observe(snapshot(840))
+    late.record("TEST", None, shadow.settings, verdicts)
+    late.record("TEST", None, shadow.settings, verdicts)
+    assert calls == []
+    on = late.Settings.from_env({"BTC_LATE_MODE": "on"})
+    late.record("TEST", None, on, verdicts)
+    late.record("TEST", None, on, verdicts)
+    off = late.Evaluator(late.Settings.from_env({}))
+    assert off.observe(snapshot(840)) == off.advance(900) == []
+    with connection, connection.cursor() as cur:
+        cur.execute("SELECT mode, reason, execution_status, execution_reason FROM late_entry_verdicts ORDER BY mode")
+        assert cur.fetchall() == [("on", "trigger", "skipped", "late_too_late"),
+                                  ("shadow", "trigger", None, None)]
+    assert len(calls) == 1
+    connection.close()
+
+
+def test_aliases_keep_legacy_behavior_and_reject_conflicts(caplog):
+    old = {"LIVE": "1", "CONTRACTS_PER_MARKET": "50", "KALSHI_ENV": "demo"}
+    new = {"BTC_SAFETY_LIVE": "1", "BTC_ENTRY_CONTRACTS": "50", "BTC_KALSHI_ENV": "demo"}
+    assert risk.Settings.from_env(old) == risk.Settings.from_env(new) == risk.Settings.from_env(old | new)
+    import logging
+    with caplog.at_level(logging.INFO):
+        Environment(old | new).validate(logging.getLogger("settings"))
+    assert sum("legacy LIVE is set | use BTC_SAFETY_LIVE" in r.message for r in caplog.records) == 1
+    with pytest.raises(ValueError, match="SKIP_FILTER.*BTC_SKIP_MODE"):
+        risk.Settings.from_env({"SKIP_FILTER": "", "BTC_SKIP_MODE": "on"})

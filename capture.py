@@ -6,22 +6,24 @@ own database connection. Optional scan mode uses these observations to trigger t
 """
 import logging
 import math
-import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from datetime import datetime, timezone
 
 import capture_config as cfg
 import entry_filter
 import feeds
+import late_entry
 import live_hook
 import store
+from settings_env import Environment
 
 LOG = logging.getLogger("btc15.capture")
 
 
 def late_interval():
-    text = os.getenv("CAPTURE_LATE_INTERVAL_S", "").strip()
+    text = Environment().get("CAPTURE_LATE_INTERVAL_S", "").strip()
     if not text or text == "0":
         return None
     try:
@@ -85,6 +87,8 @@ class _Window:
         self.strike_seen_s = None
         self.scan = None
         self.filter_inputs = None
+        self.late_evaluator = None
+        self.late_dispatch = None
 
 
 class Capture:
@@ -102,6 +106,14 @@ class Capture:
         self._last_flush = 0.0
         self._retry_at = 0.0
         self.late_interval = late_interval()
+        try:
+            self.late_settings = late_entry.Settings.from_env()
+        except ValueError as exc:
+            LOG.error("capture | %s; late entry disabled", exc)
+            self.late_settings = late_entry.Settings.from_env({})
+        self._late_tasks = None
+        if self.late_settings.mode != "off" and not self.late_interval:
+            LOG.error("capture | late entry requires BTC_CAPTURE_LATE_INTERVAL_S; late entry inactive")
         self._late_worker = None
         self._late_lock = threading.Lock()
 
@@ -139,6 +151,9 @@ class Capture:
         st = _Window(market["ticker"], opened, start, end, feeds.to_decimal(market.get("floor_strike")))
         st.filter_inputs = filter_inputs
         st.scan = live_hook.new_scan(st.ticker, opened, self.clock, scan_settings)
+        if self.late_interval and self.late_settings.mode != "off":
+            st.late_evaluator = late_entry.Evaluator(self.late_settings, cfg.MARKET_MINUTES * 60)
+            st.late_dispatch = self._dispatch_late
         try:
             self._db_call(lambda conn: None)  # connect now, not in the middle of the burst around the open
         except Exception as exc:
@@ -167,6 +182,7 @@ class Capture:
                 self._late_worker._stop = self._stop
             worker = self._late_worker
             late = _Window(early.ticker, early.opened, early.end, early.opened + cfg.MARKET_MINUTES * 60, early.strike)
+            late.late_evaluator, late.late_dispatch = early.late_evaluator, early.late_dispatch
             try:
                 t = late.start
                 now = self.clock.epoch()
@@ -183,9 +199,18 @@ class Capture:
                     if t <= now:
                         t += (math.floor((now - t) / self.late_interval) + 1) * self.late_interval
             finally:
+                if late.late_evaluator is not None and not self._stop.is_set():
+                    self._dispatch_late(late, late.late_evaluator.advance(late.late_evaluator.duration))
                 worker._finish(late)
         finally:
             self._late_lock.release()
+
+    def _dispatch_late(self, window, verdicts):
+        if verdicts:
+            if self._late_tasks is None:
+                self._late_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="late-entry")
+            close = utc(window.opened + cfg.MARKET_MINUTES * 60)
+            self._late_tasks.submit(late_entry.record, window.ticker, close, self.late_settings, verdicts)
 
     def _resolve(self, opened, end):
         """The market that opens at `opened`, verified to exist. Retries until the window is over, then logs a skip."""
@@ -257,6 +282,8 @@ class Capture:
                            "; ".join(problems)[:500] or None)
         self._buffer.append(row)
         st.rows += 1
+        if st.late_evaluator is not None:
+            st.late_dispatch(st, st.late_evaluator.observe(row))
         if st.scan is not None:
             st.scan.observe(row, began)
         self._flush()

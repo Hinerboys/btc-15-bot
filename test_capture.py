@@ -225,19 +225,32 @@ def test_late_interval_is_off_by_default_and_validated(monkeypatch, value, expec
     assert capture.late_interval() == expected
 
 
-def test_late_window_captures_to_close_without_scan_and_logs_count(monkeypatch, caplog):
-    monkeypatch.setenv("CAPTURE_LATE_INTERVAL_S", "5")
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_late_window_reuses_the_saved_snapshots_without_extra_polling(monkeypatch, caplog, mode):
+    monkeypatch.setenv("BTC_CAPTURE_LATE_INTERVAL_S", "5")
+    monkeypatch.setenv("BTC_LATE_MODE", mode)
     w = World(OPEN + 120)
     monkeypatch.setattr(feeds, "fetch_orderbook",
                         lambda ticker, timeout, skip_throttled: w.fetch_book(ticker, timeout))
-    early = capture._Window(TICKER, OPEN, OPEN - 5, OPEN + 120, Decimal("49900"))
+    early = capture._Window(TICKER, OPEN, OPEN - 5, OPEN + 120, Decimal("49990"))
+    verdicts = []
+    if mode == "shadow":
+        early.late_evaluator = capture.late_entry.Evaluator(w.capture.late_settings)
+        early.late_dispatch = lambda window, results: verdicts.extend(results)
+        monkeypatch.setattr(w.capture, "_dispatch_late", early.late_dispatch)
     with caplog.at_level("INFO", logger="btc15.capture"):
         w.capture._late_window(early)
     seconds = [r["seconds_from_open"] for r in w.db.rows]
     assert len(seconds) == 156
     assert 120 <= seconds[0] < 121 and 895 <= seconds[-1] < 896
     assert all(4.9 <= b - a <= 5.1 for a, b in zip(seconds, seconds[1:]))
-    assert all(r["kind"] == "open" and r["strike"] == Decimal("49900") for r in w.db.rows)
+    assert all(r["kind"] == "open" and r["strike"] == Decimal("49990") for r in w.db.rows)
+    assert w.calls == {"book": 156, "spot": 156, "market": 0, "resolve": 0}
+    if mode == "shadow":
+        assert [(v.rule, v.reason) for v in verdicts] == [("leader", "no_trigger"), ("sniper", "trigger")]
+        assert verdicts[1].row in w.db.rows
+    else:
+        assert verdicts == []
     assert "late rows 156" in caplog.text
 
 

@@ -1,4 +1,4 @@
-"""Order lifecycle for KXBTC15M: entry guards, one resting limit order, cancel, reconcile. Paper by default.
+"""Order lifecycle for KXBTC15M: entry, cancel and reconcile one live ticker at a time. Paper by default.
 
 With LIVE unset nothing in here calls Kalshi. Live needs LIVE=1, credentials and no kill switch. Every live
 order is sent from Trader._enter_live, after its database row is written, so a crash or timeout can never lose
@@ -33,6 +33,7 @@ from typing import Optional
 
 import kalshi_client as kc
 import risk
+from settings_env import Environment
 
 LOG = logging.getLogger("btc15.trader")
 
@@ -47,12 +48,13 @@ FILLS_SLACK_S = 5.0          # reconcile reads fills from (clock-skew limit + th
 MAX_CANCEL_ATTEMPTS = 3
 VERIFY_TRIES = 3
 STATEMENT_TIMEOUT_MS = 20000  # a stalled database must not freeze the bot's cycle inside a trade call
+ORDERS_LOCK = 1550001502
 _TS = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS trader_orders (
         client_order_id TEXT PRIMARY KEY,
-        ticker TEXT NOT NULL UNIQUE,
+        ticker TEXT NOT NULL,
         direction TEXT NOT NULL,
         outcome TEXT NOT NULL,
         book_side TEXT NOT NULL,
@@ -78,11 +80,9 @@ SCHEMA = (
         cancel_attempts INTEGER NOT NULL DEFAULT 0,
         cancel_requested_at TEXT,
         mismatch_since TEXT,
-        mismatch_kind TEXT
+        mismatch_kind TEXT,
+        entry_kind TEXT NOT NULL DEFAULT 'opening' CHECK (entry_kind IN ('opening', 'late'))
     )""",
-    # at most one live order may be open: the database refuses a second one, whatever the code does
-    """CREATE UNIQUE INDEX IF NOT EXISTS trader_one_open_live ON trader_orders (mode)
-        WHERE mode = 'live' AND reconciled_at IS NULL""",
     """CREATE TABLE IF NOT EXISTS trader_fills (
         fill_id TEXT PRIMARY KEY,
         client_order_id TEXT NOT NULL,
@@ -107,6 +107,7 @@ SCHEMA = (
 # each (table, column, type) is added when missing; running this again changes nothing.
 COLUMNS_ADDED_LATER = (
     ("trader_orders", "mismatch_kind", "TEXT"),
+    ("trader_orders", "entry_kind", "TEXT NOT NULL DEFAULT 'opening' CHECK (entry_kind IN ('opening', 'late'))"),
 )
 
 
@@ -235,6 +236,45 @@ class _Db:
                 self.run("ALTER TABLE %s ADD COLUMN %s%s %s" % (table, "" if self.lite else "IF NOT EXISTS ",
                                                                 column, kind))
 
+    def order_lock(self):
+        if self.lite:
+            self.run("BEGIN IMMEDIATE")
+        else:
+            self.run("SELECT pg_advisory_xact_lock(%s)", (ORDERS_LOCK,))
+
+    def migrate_orders(self):
+        self.add_missing_columns(COLUMNS_ADDED_LATER)
+        if self.lite:
+            unique_ticker = any(r[3] == "u" for r in self.run("PRAGMA index_list(trader_orders)").fetchall())
+            if unique_ticker:
+                # SQLite cannot drop an inline UNIQUE constraint; both schemas have the same columns by name.
+                names = ", ".join(r[1] for r in self.run("PRAGMA table_info(trader_orders)").fetchall())
+                self.run("ALTER TABLE trader_orders RENAME TO trader_orders_legacy")
+                self.run(SCHEMA[0])
+                self.run(f"INSERT INTO trader_orders ({names}) SELECT {names} FROM trader_orders_legacy")
+                self.run("DROP TABLE trader_orders_legacy")
+        else:
+            legacy = self.run("SELECT 1 FROM pg_constraint WHERE conrelid = 'trader_orders'::regclass "
+                              "AND conname = 'trader_orders_ticker_key'").fetchone()
+            if legacy:
+                self.run("ALTER TABLE trader_orders DROP CONSTRAINT trader_orders_ticker_key")
+        self.run("DROP INDEX IF EXISTS trader_one_open_live")
+        self.run("CREATE UNIQUE INDEX IF NOT EXISTS trader_order_slot ON trader_orders (ticker, entry_kind)")
+        self.run("CREATE INDEX IF NOT EXISTS trader_open_live ON trader_orders (ticker) "
+                 "WHERE mode = 'live' AND reconciled_at IS NULL")
+
+
+@dataclass(frozen=True)
+class LateOrder:
+    low: int
+    cap: int
+    contracts: int
+    min_rest: int
+
+
+class LateSendBlocked(Exception):
+    """The late order guard expired before any POST was attempted."""
+
 
 @dataclass(frozen=True)
 class EntryResult:
@@ -298,9 +338,10 @@ class Trader:
         try:
             db = _Db(conn)
             if not self._ready:
+                db.order_lock()
                 for ddl in SCHEMA:
                     db.run(ddl)
-                db.add_missing_columns(COLUMNS_ADDED_LATER)
+                db.migrate_orders()
                 conn.commit()
                 self._ready = True
             yield db
@@ -336,11 +377,25 @@ class Trader:
                 "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                 (name, value, iso(self._now())))
 
-    def _insert(self, row):
+    def _insert(self, row, *, known_slots=None):
         cols = list(row)
         sql = "INSERT INTO trader_orders (%s) VALUES (%s) ON CONFLICT DO NOTHING" % (
             ", ".join(cols), ", ".join(["%s"] * len(cols)))
-        return self._x(sql, [row[c] for c in cols]) == 1
+        with self._db() as db:
+            if row["mode"] == "live":
+                db.order_lock()
+                open_rows = db.run(
+                    "SELECT ticker, status FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL"
+                ).fetchall()
+                if self._open_problem(open_rows, row["ticker"]):
+                    return False
+                if known_slots is not None:
+                    current = db.run(
+                        "SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live'",
+                        (row["ticker"],)).fetchall()
+                    if {r[0] for r in current} != known_slots:
+                        return False
+            return db.run(sql, [row[c] for c in cols]).rowcount == 1
 
     def _set_row(self, row, **fields):
         """Update the order row and return the row dict with the same changes applied."""
@@ -426,7 +481,7 @@ class Trader:
 
     def enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
               close_time=None, contracts=None):
-        """Record (paper) or place (live) at most one order for this market. Never raises.
+        """Record (paper) or place (live) the opening order for this market. Never raises.
 
         direction: "UP" (buys YES) or "DOWN" (buys NO). limit_price_cents: reference price of the contract being
         bought, before the optional entry buffer.
@@ -462,7 +517,30 @@ class Trader:
             LOG.exception("trade error | ticker=%s | %s: %s", ticker, type(exc).__name__, exc)
             return EntryResult("error", type(exc).__name__, str(ticker), mode=self._mode())
 
-    def _enter_decision(self, ticker, d):
+    def enter_late(self, ticker, close, verdict, settings, *, capture_now=None):
+        if settings.mode != "on" or verdict.reason != "trigger":
+            return self._skip(ticker, "late_inactive", self._mode())
+        rule = getattr(settings, verdict.rule)
+        if not rule.enabled:
+            return self._skip(ticker, "late_inactive", self._mode())
+        row = verdict.row
+        book_at = parse_time(row.get("captured_at"))
+        now = self._now()
+        elapsed = None if book_at is None else (
+            (now - book_at).total_seconds() if capture_now is None else capture_now - book_at.timestamp())
+        age = _seconds(row.get("spot_age_s"))
+        decision = dict(row, decision=verdict.direction, decided_at=now,
+                        book_at=None if elapsed is None else now - timedelta(seconds=elapsed),
+                        spot_age_s=_older(age, elapsed) if elapsed is not None and elapsed >= 0 else None,
+                        close_time=close)
+        late = LateOrder(rule.low, rule.high, settings.contracts, settings.min_rest)
+        try:
+            return self._enter_decision(ticker, decision, late=late)
+        except Exception as exc:
+            LOG.exception("late order entry failed | %s", ticker)
+            return EntryResult("error", type(exc).__name__, ticker, mode=self._mode())
+
+    def _enter_decision(self, ticker, d, *, late=None):
         mode = self._mode()
         if not isinstance(d, dict):
             return self._skip(ticker, "bad_decision", mode)
@@ -485,6 +563,9 @@ class Trader:
         book_at, decided_at = parse_time(d.get("book_at")), parse_time(d.get("decided_at"))
         quote_age = None if book_at is None or decided_at is None else (decided_at - book_at).total_seconds()
         limit = ask if direction == "UP" else 100 - bid
+        if late is not None:
+            return self._enter(ticker, direction, limit, _seconds(d.get("spot_age_s")), quote_age, bid, ask,
+                               d.get("close_time"), late.contracts, late=late)
         return self.enter(ticker, direction, limit, _seconds(d.get("spot_age_s")),
                           quote_age, bid, ask, d.get("close_time"), contracts)
 
@@ -494,36 +575,49 @@ class Trader:
             _log(logging.INFO, "skip", ticker=ticker, reason=reason, mode=mode, **details)
         return EntryResult("skipped", reason, str(ticker), mode=mode)
 
-    def _entry_skip(self, ticker, reason, mode, direction, limit, bid, ask):
+    def _entry_skip(self, ticker, reason, mode, direction, limit, bid, ask, late=None):
         if reason != "price_out_of_band":
             return self._skip(ticker, reason, mode)
         price = risk.as_cents(limit)
+        low, cap = self._band(late)
         return self._skip(ticker, reason, mode, outcome=risk.outcome_for(direction),
                           entry="taker", price_cents=price,
                           yes_bid_cents=risk.as_cents(bid), yes_ask_cents=risk.as_cents(ask),
-                          min_cents=self.settings.min_entry_cents, cap_cents=self.settings.max_entry_cents,
-                          band_reason="below_min" if price < self.settings.min_entry_cents else "above_cap")
+                          min_cents=low, cap_cents=cap, band_reason="below_min" if price < low else "above_cap")
+
+    def _band(self, late):
+        return (late.low, late.cap) if late else (self.settings.min_entry_cents, self.settings.max_entry_cents)
+
+    def _check_price_and_time(self, direction, observed, ages, close, now, late):
+        s = self.settings
+        if late:
+            if close is None:
+                return "no_close_time"
+            if risk.order_expiry(now.timestamp(), close.timestamp(), s) - now.timestamp() < late.min_rest:
+                return "late_too_late"
+            s = replace(s, min_entry_cents=late.low, max_entry_cents=late.cap)
+        to_close = None if close is None or late else (close - now).total_seconds()
+        return risk.check_entry(s, direction, observed, *ages, to_close)
 
     def _enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time,
-               contracts=None):
+               contracts=None, *, late=None):
         s, now, mode = self.settings, self._now(), self._mode()
         if contracts is None:
             contracts = s.contracts
         elif isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1:
             return self._skip(ticker, "bad_contracts", mode)
-        contracts = min(contracts, s.contracts)
+        contracts = min(contracts, late.contracts if late else s.contracts)
         close_dt = parse_time(close_time)
-        to_close = None if close_dt is None else (close_dt - now).total_seconds()
-        problem = risk.check_entry(s, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
-                                   to_close)
+        ages = (spot_age_s, quote_age_s, best_bid, best_ask)
+        problem = self._check_price_and_time(direction, limit_price_cents, ages, close_dt, now, late)
         if not problem and not (isinstance(ticker, str) and ticker.startswith(SERIES_PREFIX)):
             problem = "wrong_series"
         if problem:
-            return self._entry_skip(ticker, problem, mode, direction, limit_price_cents, best_bid, best_ask)
+            return self._entry_skip(ticker, problem, mode, direction, limit_price_cents, best_bid, best_ask, late)
         outcome, observed = risk.outcome_for(direction), risk.as_cents(limit_price_cents)
-        limit = min(observed + s.entry_buffer_cents, s.max_entry_cents)
+        limit = min(observed + s.entry_buffer_cents, self._band(late)[1])
         try:
-            cid = risk.client_order_id(ticker, outcome)
+            cid = risk.client_order_id(ticker, outcome, late=bool(late))
         except ValueError:
             return self._skip(ticker, "bad_ticker", mode)
 
@@ -531,21 +625,26 @@ class Trader:
         if blocked:
             self._skip(ticker, blocked, mode)
             return EntryResult("halted", blocked, ticker, cid, mode=mode)
-        if self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s", (ticker,)):
+        if self._attempted(ticker, late):
             return self._skip(ticker, "already_attempted", mode)
         if s.live:
-            gate = self._live_gate(now)
+            gate = self._live_gate(now, ticker)
             if gate:
                 status, reason = gate
                 if status == "halted":
                     return EntryResult("halted", reason, ticker, cid, mode=mode)
                 return self._skip(ticker, reason, mode)
             return self._enter_live(ticker, direction.upper(), outcome, cid, observed, limit, now,
-                                    (spot_age_s, quote_age_s, best_bid, best_ask), contracts)
-        return self._enter_paper(ticker, direction.upper(), outcome, cid, observed, limit, now, close_dt, contracts)
+                                    ages, contracts, late)
+        return self._enter_paper(ticker, direction.upper(), outcome, cid, observed, limit, now, close_dt, contracts,
+                                 late)
+
+    def _attempted(self, ticker, late):
+        return self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s AND entry_kind = %s",
+                       (ticker, "late" if late else "opening"))
 
     def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before,
-                 contracts=None):
+                 contracts=None, late=None):
         """A complete trader_orders row (every column), so code that reads a fresh row sees the same keys as a
         row loaded from the database."""
         side, yes_cents = kc.order_leg(outcome, limit)
@@ -559,14 +658,27 @@ class Trader:
             "balance_before": balance_before, "result": None, "cost": None, "fees": None, "payout": None,
             "pnl": None, "reconciled_at": None, "error": None, "cancel_attempts": 0,
             "cancel_requested_at": None, "mismatch_since": None, "mismatch_kind": None,
+            "entry_kind": "late" if late else "opening",
         }
 
-    def _live_gate(self, now):
+    @staticmethod
+    def _open_problem(rows, ticker):
+        for market, state in rows:
+            if market == ticker and state in ("unknown", "submitting"):
+                return "unresolved_sibling"
+            if market != ticker:
+                return "other_market_open" if state in ACTIVE else "previous_unreconciled"
+        return None
+
+    def _live_open_problem(self, ticker):
+        open_rows = self._q("SELECT ticker, status FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL")
+        return self._open_problem(((r["ticker"], r["status"]) for r in open_rows), ticker)
+
+    def _live_gate(self, now, ticker):
         """(status, reason) when a live entry must wait, else None: one market at a time, then loss limits."""
-        open_rows = self._q("SELECT status FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL")
-        if open_rows:
-            busy = any(r["status"] in ACTIVE for r in open_rows)
-            return "skipped", "other_market_open" if busy else "previous_unreconciled"
+        problem = self._live_open_problem(ticker)
+        if problem:
+            return "skipped", problem
         s = self.settings
         if s.daily_loss_limit is not None:
             rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
@@ -576,7 +688,7 @@ class Trader:
                 return "skipped", "daily_loss_limit"
         if s.max_consecutive_losses is not None:
             rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL AND filled > 0 "
-                           "AND reconciled_at > %s ORDER BY reconciled_at DESC LIMIT %s",
+                           "AND reconciled_at > %s ORDER BY reconciled_at DESC, created_at DESC, entry_kind LIMIT %s",
                            (self._state("loss_reset_at") or "", s.max_consecutive_losses))
             run = risk.consecutive_losses([num(r["pnl"]) for r in rows])
             if run >= s.max_consecutive_losses:
@@ -584,16 +696,17 @@ class Trader:
                 return "halted", "max_consecutive_losses"
         return None
 
-    def _enter_paper(self, ticker, direction, outcome, cid, observed, limit, now, close_dt, contracts):
+    def _enter_paper(self, ticker, direction, outcome, cid, observed, limit, now, close_dt, contracts, late=None):
         s = self.settings
-        expires = now + timedelta(seconds=s.order_ttl_s)
+        expires = (datetime.fromtimestamp(risk.order_expiry(now.timestamp(), close_dt.timestamp(), s), timezone.utc)
+                   if late else now + timedelta(seconds=s.order_ttl_s))
         row = self._new_row(ticker, direction, outcome, cid, limit, "paper", "paper", now, expires, close_dt, None,
-                            contracts)
+                            contracts, late)
         row["reconciled_at"] = iso(now)
         if not self._insert(row):
             return self._skip(ticker, "already_attempted", "paper")
         _log(logging.INFO, "paper", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             observed_ask_cents=observed, price_cents=limit, contracts=contracts, entry="taker", cap=s.max_entry_cents,
+             observed_ask_cents=observed, price_cents=limit, contracts=contracts, entry="taker", cap=self._band(late)[1],
              client_order_id=cid)
         return EntryResult("paper", "", ticker, cid, "", "paper")
 
@@ -604,17 +717,19 @@ class Trader:
         _log(logging.WARNING, "error", ticker=ticker, reason=reason, action=action, error=exc)
         return EntryResult(status, reason, ticker, cid, "", "live")
 
-    def _enter_live(self, ticker, direction, outcome, cid, observed, limit, now, ages, contracts):
+    def _enter_live(self, ticker, direction, outcome, cid, observed, limit, now, ages, contracts, late=None):
         s = self.settings
         try:
             client = self._get_client()
         except kc.KalshiError as exc:
             LOG.error("trade error | ticker=%s | cannot start the Kalshi client: %s", ticker, exc)
             return EntryResult("error", "no_credentials", ticker, cid, "", "live")
+        known_slots = {r["client_order_id"] for r in self._q(
+            "SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live'", (ticker,))}
         try:
             market = self._api(client.get_market, ticker, auth=False)
             close_dt = parse_time(market.get("close_time"))
-            problem = self._market_problem(market, close_dt, now)
+            problem = self._market_problem(market, close_dt, now, late)
             if problem:
                 if problem == "wrong_exchange_index":
                     LOG.warning("trade error | ticker=%s | market is on exchange_index %s but KALSHI_EXCHANGE_INDEX is %s",
@@ -627,7 +742,13 @@ class Trader:
 
         # Kalshi is the source of truth: an order here that this database did not write (a wiped database, another
         # process) means the market is not ours alone, so stop rather than stack a second order on it.
-        unowned = [o for o in known if _has_exposure(o)]
+        own_rows = self._q("SELECT exchange_order_id, client_order_id, status FROM trader_orders "
+                           "WHERE ticker = %s AND mode = 'live'", (ticker,))
+        if any(r["status"] in ("submitting", "unknown") for r in own_rows):
+            return self._skip(ticker, "unresolved_sibling", "live")
+        owned = {r["exchange_order_id"]: r["client_order_id"] for r in own_rows if r["exchange_order_id"]}
+        unowned = [o for o in known if _has_exposure(o) and (o.get("order_id") not in owned or
+                   o.get("client_order_id") != owned[o["order_id"]])]
         if unowned:
             self.halt("unowned_orders", "Kalshi already shows %d order(s) on %s that this database does not know "
                       "about, e.g. %s" % (len(unowned), ticker, unowned[0].get("order_id")))
@@ -655,12 +776,12 @@ class Trader:
         # the preflight calls took time: judge the caller's ages and the time to the close again, as of now
         later = self._now()
         elapsed = max(0.0, (later - now).total_seconds())
-        problem = risk.check_entry(s, direction, observed, _older(ages[0], elapsed), _older(ages[1], elapsed),
-                                   ages[2], ages[3], (close_dt - later).total_seconds())
+        problem = self._check_price_and_time(direction, observed,
+                                             (_older(ages[0], elapsed), _older(ages[1], elapsed), *ages[2:]),
+                                             close_dt, later, late)
         if problem:
-            return self._entry_skip(ticker, problem, "live", direction, observed, ages[2], ages[3])
-        now = later
-        expiration_ts = risk.order_expiry(now.timestamp(), close_dt.timestamp(), s)
+            return self._entry_skip(ticker, problem, "live", direction, observed, ages[2], ages[3], late)
+        expiration_ts = risk.order_expiry(later.timestamp(), close_dt.timestamp(), s)
         try:
             kc.order_body(ticker, outcome, limit, contracts, cid, exchange_index=s.exchange_index,
                           expiration_ts=expiration_ts, post_only=False)
@@ -668,25 +789,41 @@ class Trader:
             LOG.error("trade error | ticker=%s | order parameters rejected before sending: %s", ticker, exc)
             return self._skip(ticker, "invalid_order_params", "live")
 
-        row = self._new_row(ticker, direction, outcome, cid, limit, "live", "submitting", now,
-                            datetime.fromtimestamp(expiration_ts, timezone.utc), close_dt, balance, contracts)
-        if not self._insert(row):
-            # the unique index also refuses a second open live order for another market
-            same = self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s", (ticker,))
-            return self._skip(ticker, "already_attempted" if same else "other_market_open", "live")
+        row = self._new_row(ticker, direction, outcome, cid, limit, "live", "submitting", later,
+                            datetime.fromtimestamp(expiration_ts, timezone.utc), close_dt, balance, contracts, late)
+        if not self._insert(row, known_slots=known_slots):
+            reason = ("already_attempted" if self._attempted(ticker, late) else
+                      self._live_open_problem(ticker) or "entry_reservation_changed")
+            return self._skip(ticker, reason, "live")
         _log(logging.INFO, "order", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
              observed_ask_cents=observed, price_cents=limit, yes_price_cents=row["yes_price_cents"],
              contracts=contracts, status="submitting",
-             entry="taker", cap=s.max_entry_cents,
+             entry="taker", cap=self._band(late)[1],
              client_order_id=cid, balance=balance)
         blocked = self.blocked()          # the kill switch may have been thrown while the preflight ran
         if blocked:
             self._set_row(row, status="rejected", reconciled_at=iso(self._now()),
                           error=("blocked before sending: %s" % blocked)[:300])
             return EntryResult("halted", blocked, ticker, cid, "", "live")
+        def check_late_send():
+            sending_at = self._now()
+            elapsed = max(0, (sending_at - now).total_seconds())
+            exchange_now = sending_at.timestamp() + max(0, -(client.skew_s or 0))
+            problem = ("late_too_late" if expiration_ts - exchange_now < late.min_rest else
+                       self._check_price_and_time(direction, observed,
+                                                 (_older(ages[0], elapsed), _older(ages[1], elapsed), *ages[2:]),
+                                                 close_dt, sending_at, late))
+            if problem:
+                raise LateSendBlocked(problem)
+
         try:
+            send_guard = {"before_send": check_late_send} if late else {}
             resp = self._api(client.create_order, ticker, outcome, limit, contracts, cid,
-                             expiration_ts=expiration_ts, post_only=False)
+                             expiration_ts=expiration_ts, post_only=False, **send_guard)
+        except LateSendBlocked as exc:
+            reason = str(exc)
+            self._set_row(row, status="rejected", reconciled_at=iso(self._now()), error=reason)
+            return self._skip(ticker, reason, "live")
         except kc.KalshiError as exc:
             return self._send_failed(row, exc)
         except Exception as exc:
@@ -705,7 +842,7 @@ class Trader:
             self.halt("unexpected_%s" % type(exc).__name__, str(exc))
             return EntryResult("unknown", "unexpected_%s" % type(exc).__name__, ticker, cid, "", "live")
 
-    def _market_problem(self, market, close_dt, now):
+    def _market_problem(self, market, close_dt, now, late=None):
         s = self.settings
         if market.get("status") != "active":
             return "market_not_active"
@@ -713,6 +850,9 @@ class Trader:
             return "wrong_exchange_index"
         if close_dt is None:
             return "no_close_time"
+        if late:
+            return ("late_too_late" if risk.order_expiry(now.timestamp(), close_dt.timestamp(), s) -
+                    now.timestamp() < late.min_rest else None)
         if (close_dt - now).total_seconds() < s.min_seconds_to_close:
             return "too_close_to_close"
         return None
@@ -809,7 +949,7 @@ class Trader:
 
     def _manage(self, now):
         rows = self._q("SELECT * FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL "
-                       "ORDER BY created_at")
+                       "ORDER BY created_at, entry_kind DESC")
         summary = {"orders": len(rows), "cancels": 0, "reconciled": 0}
         if not rows:
             return summary
@@ -823,9 +963,11 @@ class Trader:
             blocked = self.blocked() or (None if self.settings.live else "live_off")
         except Exception:
             blocked = "state_unreadable"  # cancelling is the safe direction when the flags cannot be read
+        last_by_ticker = {row["ticker"]: row["client_order_id"] for row in rows}
         for row in rows:
             try:
-                self._advance(client, row, now, blocked, summary)
+                self._advance(client, row, now, blocked, summary,
+                              reconcile=row["client_order_id"] == last_by_ticker[row["ticker"]])
             except kc.KalshiError as exc:
                 _log(logging.WARNING, "error", ticker=row["ticker"], stage="manage", error=exc)
             except Exception as exc:
@@ -834,7 +976,7 @@ class Trader:
                 self.halt("unexpected_%s" % type(exc).__name__, "%s: %s" % (row["ticker"], exc))
         return summary
 
-    def _advance(self, client, row, now, blocked, summary):
+    def _advance(self, client, row, now, blocked, summary, *, reconcile=True):
         status = row["status"]
         cancelled = False
         if status in ("submitting", "unknown"):
@@ -874,7 +1016,7 @@ class Trader:
                 self._cancel(client, row, reason, now)
                 summary["cancels"] += 1
             return
-        if row["status"] in ("filled", "canceled", "not_found"):
+        if reconcile and row["status"] in ("filled", "canceled", "not_found"):
             self._reconcile(client, row, now, summary)
 
     def _reload(self, row):
@@ -1035,63 +1177,108 @@ class Trader:
         return self._api(client.list_fills, min_ts=since)
 
     def _reconcile(self, client, row, now, summary):
-        """Check fills, settlement and balance for a finished order. A mismatch halts trading and closes the row."""
+        """Check each order's fills, then reconcile the market against its earliest open cash baseline."""
         s, ticker = self.settings, row["ticker"]
-        oid, filled = row["exchange_order_id"], num(row["filled"]) or Decimal(0)
-        ours, foreign = [], []
-        for fill in self._fills_since_creation(client, row):
-            (ours if oid and fill.get("order_id") == oid else foreign).append(fill)
+        all_rows = self._q("SELECT * FROM trader_orders WHERE ticker = %s AND mode = 'live' "
+                           "ORDER BY created_at, entry_kind DESC", (ticker,))
+        rows = [r for r in all_rows if r["reconciled_at"] is None]
+        if not rows or any(r["status"] not in ("filled", "canceled", "not_found") for r in rows):
+            return
+        first = rows[0]
+        orders = {r["exchange_order_id"]: r for r in rows if r["exchange_order_id"]}
+        fills = {r["client_order_id"]: [] for r in rows}
+        recorded = {f["fill_id"]: f["exchange_order_id"] for f in self._q(
+            "SELECT fill_id, exchange_order_id FROM trader_fills WHERE ticker = %s", (ticker,))}
+        foreign = []
+        for fill in self._fills_since_creation(client, first):
+            oid = fill.get("order_id")
+            if oid in orders and fill.get("ticker") == ticker:
+                fills[orders[oid]["client_order_id"]].append(fill)
+            elif not oid or recorded.get(fill.get("fill_id")) != oid or fill.get("ticker") != ticker:
+                foreign.append(fill)
         if foreign:
-            seen = sorted({"%s on %s" % (f.get("order_id") or "no order id", f.get("ticker")) for f in foreign})
-            self.halt("unknown_fill", "%s: %d fill(s) since the order was created belong to other orders (%s); do "
-                      "not trade this account by hand while the bot runs" % (ticker, len(foreign), "; ".join(seen[:3])))
-            return self._finish(row, ours, summary, now, issue="unknown_fill")
-        got = sum((kc.dec(f.get("count_fp")) for f in ours), Decimal(0))
-        if got != filled:
-            detail = "order shows %s filled but its fills sum to %s" % (filled, got)
-            if not self._mismatch(row, now, "fills_mismatch", detail):
+            # A sibling may have been reserved by another process during the fill request.
+            if self._q("SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live' "
+                       "AND reconciled_at IS NULL ORDER BY created_at, entry_kind DESC", (ticker,)) != [
+                           {"client_order_id": r["client_order_id"]} for r in rows]:
                 return
-            return self._finish(row, ours, summary, now, issue="fills_mismatch")
-        self._clear_mismatch(row, "fills_mismatch")
+            seen = sorted({"%s on %s" % (f.get("order_id") or "no order id", f.get("ticker")) for f in foreign})
+            self.halt("unknown_fill", "%s: %d fill(s) since entry belong to unknown orders (%s); do "
+                      "not trade this account by hand while the bot runs" % (ticker, len(foreign), "; ".join(seen[:3])))
+            return self._finish_group(rows, fills, summary, now, issue="unknown_fill")
+        for order in rows:
+            filled = num(order["filled"]) or Decimal(0)
+            got = sum((kc.dec(f.get("count_fp")) for f in fills[order["client_order_id"]]), Decimal(0))
+            if got != filled:
+                detail = "order shows %s filled but its fills sum to %s" % (filled, got)
+                if not self._mismatch(order, now, "fills_mismatch", detail):
+                    return
+                return self._finish_group(rows, fills, summary, now, issue="fills_mismatch")
+            self._clear_mismatch(order, "fills_mismatch")
 
-        cost, fees = self._fill_totals(ours, row["outcome"])
-        result, payout = None, Decimal(0)
-        if filled > 0:
+        result = None
+        if any(num(order["filled"]) for order in rows):
             market = self._api(client.get_market, ticker, auth=False)
             result = market.get("result") or ""
             if market.get("status") != "finalized" or result not in ("yes", "no"):
-                close = parse_time(row["close_time"])
+                close = parse_time(first["close_time"])
                 if close is not None and (now - close).total_seconds() > SETTLE_GRACE_S:
                     self.halt("settlement_overdue", "%s is %s with result %r, %d s after the close"
                               % (ticker, market.get("status"), result, (now - close).total_seconds()))
                 return
-            payout = filled if result == row["outcome"] else Decimal(0)
-        pnl = payout - cost - fees
 
-        before, balance, issue = num(row["balance_before"]), None, None
+        totals = {}
+        for order in rows:
+            cid = order["client_order_id"]
+            filled = num(order["filled"]) or Decimal(0)
+            cost, fees = self._fill_totals(fills[cid], order["outcome"])
+            payout = filled if result == order["outcome"] else Decimal(0)
+            totals[cid] = dict(result=result if filled else None, cost=cost, fees=fees, payout=payout,
+                               pnl=payout - cost - fees)
+        before, balance, issue = num(first["balance_before"]), None, None
         if before is not None:
             balance = self._api(client.get_balance, s.exchange_index, force=True)["dollars"]
-            expected = before - cost - fees + payout
-            if not risk.balance_matches(expected, balance, s, row["contracts"]):
+            expected = before + sum(t["pnl"] for t in totals.values())
+            if not risk.balance_matches(expected, balance, s, sum(r["contracts"] for r in rows)):
                 detail = "expected $%s after settlement, balance is $%s" % (expected, balance)
-                if not self._mismatch(row, now, "balance_mismatch", detail):
+                if not self._mismatch(first, now, "balance_mismatch", detail):
                     return
                 issue = "balance_mismatch"
-        self._finish(row, ours, summary, now, result=result, cost=cost, fees=fees, payout=payout, pnl=pnl,
-                     balance=balance, issue=issue)
+        self._finish_group(rows, fills, summary, now, totals=totals, balance=balance, issue=issue)
 
-    def _finish(self, row, fills, summary, now, *, result=None, cost=None, fees=None, payout=None, pnl=None,
-                balance=None, issue=None):
+    def _finish_group(self, rows, fills, summary, now, *, totals=None, balance=None, issue=None):
+        totals = totals or {}
+        with self._db() as db:
+            db.order_lock()
+            live = db.run("SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live' "
+                          "AND reconciled_at IS NULL ORDER BY created_at, entry_kind DESC",
+                          (rows[0]["ticker"],)).fetchall()
+            if [r[0] for r in live] != [r["client_order_id"] for r in rows]:
+                return
+            for row in rows:
+                cid = row["client_order_id"]
+                self._write_finish(db, row, fills[cid], now, **totals.get(cid, {}), issue=issue)
+        for row in rows:
+            self._log_finish(row, summary, **totals.get(row["client_order_id"], {}), balance=balance, issue=issue)
+
+    def _write_finish(self, db, row, fills, now, *, result=None, cost=None, fees=None, payout=None, pnl=None,
+                      issue=None):
         for fill in fills:
             price = fill["yes_price_dollars"] if row["outcome"] == "yes" else fill["no_price_dollars"]
-            self._x("INSERT INTO trader_fills (fill_id, client_order_id, exchange_order_id, ticker, outcome, "
+            db.run("INSERT INTO trader_fills (fill_id, client_order_id, exchange_order_id, ticker, outcome, "
                     "contracts, price, fee, is_taker, filled_at, recorded_at) "
                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
                     (fill.get("fill_id"), row["client_order_id"], row["exchange_order_id"], row["ticker"],
                      row["outcome"], kc.dec(fill.get("count_fp")), kc.dec(price), kc.dec(fill.get("fee_cost")),
                      bool(fill.get("is_taker")), fill.get("created_time"), iso(now)))
-        self._set_row(row, result=result, cost=cost, fees=fees, payout=payout, pnl=pnl, reconciled_at=iso(now),
-                      mismatch_since=None, mismatch_kind=None, error=issue or row.get("error"))
+        db.run("UPDATE trader_orders SET result = %s, cost = %s, fees = %s, payout = %s, pnl = %s, "
+               "reconciled_at = %s, updated_at = %s, mismatch_since = NULL, mismatch_kind = NULL, error = %s "
+               "WHERE client_order_id = %s",
+               (result, cost, fees, payout, pnl, iso(now), iso(self._now()), issue or row.get("error"),
+                row["client_order_id"]))
+
+    def _log_finish(self, row, summary, *, result=None, cost=None, fees=None, payout=None, pnl=None,
+                    balance=None, issue=None):
         summary["reconciled"] += 1
         _log(logging.ERROR if issue else logging.INFO, "reconcile", ticker=row["ticker"], status=row["status"],
              outcome=row["outcome"], filled=row["filled"], result=result, cost=cost, fees=fees, payout=payout,
@@ -1102,7 +1289,8 @@ class Trader:
                 _log(logging.INFO, "result", ticker=row["ticker"], mode=row["mode"], side=row["direction"],
                      price="%sc" % format((cost / num(row["filled"]) * 100).normalize(), "f"),
                      filled=row["filled"], outcome="WIN" if result == row["outcome"] else "LOSS",
-                     pnl="%s$%.2f" % ("+" if pnl >= 0 else "-", abs(pnl)), fees="$%.2f" % fees)
+                     pnl="%s$%.2f" % ("+" if pnl >= 0 else "-", abs(pnl)), fees="$%.2f" % fees,
+                     kind=row["entry_kind"])
                 self.log_totals()
         except Exception:
             LOG.exception("trade error | result logging failed | ticker=%s", _clean(row["ticker"]))
@@ -1124,13 +1312,16 @@ class Trader:
                     COALESCE(SUM(CASE WHEN filled = 2 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN filled = 3 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN filled = 4 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN filled = 5 THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN filled = 5 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 AND is_late = 1 THEN pnl ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 THEN is_late ELSE 0 END), 0)
                     FROM (SELECT result, outcome, pnl, fees, filled,
+                                 CASE WHEN substr(client_order_id, 1, 5) = 'b15L:' THEN 1 ELSE 0 END AS is_late,
                                  CASE WHEN result IN ('yes', 'no') AND outcome IN ('yes', 'no')
                                            AND pnl IS NOT NULL AND fees IS NOT NULL
                                       THEN 1 ELSE 0 END AS complete
                           FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NOT NULL AND filled > 0) settled""")
-                total, count, wins, pnl, fees, filled, *sizes = cur.fetchone()
+                total, count, wins, pnl, fees, filled, *sizes, late_pnl, late_count = cur.fetchone()
             finally:
                 cur.close()
             pnl, fees = Decimal(str(pnl)), Decimal(str(fees))
@@ -1141,6 +1332,9 @@ class Trader:
                      "+" if pnl >= 0 else "-", abs(pnl), fees,
                      " | incomplete %d" % (total - count) if total != count else "",
                      *sizes, total - sum(sizes))
+            late_pnl = Decimal(str(late_pnl))
+            LOG.info("trade totals by entry | opening trades=%d pnl=%+.2f | late trades=%d pnl=%+.2f",
+                     count - late_count, pnl - late_pnl, late_count, late_pnl)
         except Exception as exc:
             LOG.error("trade totals | unavailable | %s", type(exc).__name__)
         finally:
@@ -1155,10 +1349,12 @@ class Trader:
     def status(self):
         """Settings, halt and kill state, open orders, recent orders and today's live P&L (no secrets)."""
         s, now = self.settings, self._now()
-        columns = ("ticker, direction, mode, status, outcome, price_cents, contracts, filled, result, pnl, "
+        columns = ("ticker, entry_kind, direction, mode, status, outcome, price_cents, contracts, filled, result, pnl, "
                    "created_at, error")
-        today = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
+        today = self._q("SELECT entry_kind, pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
                         "AND reconciled_at >= %s", (iso(risk.et_day_start(now)),))
+        pnl = {kind: sum((num(r["pnl"]) for r in today if r["entry_kind"] == kind), Decimal(0))
+               for kind in ("opening", "late")}
         return {
             "mode": self._mode(),
             "settings": s.describe(),
@@ -1168,7 +1364,8 @@ class Trader:
             "open_orders": self._q("SELECT %s FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL "
                                    "ORDER BY created_at" % columns),
             "recent": self._q("SELECT %s FROM trader_orders ORDER BY created_at DESC LIMIT 10" % columns),
-            "pnl_today_live": str(sum((num(r["pnl"]) for r in today), Decimal(0))),
+            "pnl_today_live": str(sum(pnl.values(), Decimal(0))),
+            "pnl_today_live_by_entry": {kind: str(value) for kind, value in pnl.items()},
         }
 
 
@@ -1224,6 +1421,7 @@ def main(argv=None):
     parser.add_argument("reason", nargs="?", default="manual", help="reason text for the halt command")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    Environment().validate(LOG)
     try:
         trader = Trader()
         if args.command == "status":

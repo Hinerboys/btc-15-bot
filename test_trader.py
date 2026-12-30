@@ -11,6 +11,7 @@ import pytest
 import requests
 
 import kalshi_client as kc
+import late_entry as late
 import risk
 import trader as tr
 from fake_exchange import KEY_ID, NEXT_TICKER, T0, TICKER, FakeExchange, Probe, ed_key, pem, zulu
@@ -127,6 +128,90 @@ class Rig:
 
 def enter(t, ticker=TICKER, direction="UP", limit=48, spot=2, quote=1, bid=47, ask=49, close=None):
     return t.enter(ticker, direction, limit, spot, quote, bid, ask, close)
+
+
+def late_order(rig, direction="UP"):
+    bid, ask = ("0.84", "0.85") if direction == "UP" else ("0.15", "0.16")
+    row = dict(captured_at=at(rig.ex.now), yes_bid=bid, yes_ask=ask, spot_age_s=1)
+    verdict = late.Verdict("sniper", "trigger", row, direction, D("0.85"))
+    settings = late.Settings.from_env({"BTC_LATE_MODE": "on"})
+    return rig.t.enter_late(TICKER, at(T0 + 900), verdict, settings)
+
+
+@pytest.mark.parametrize("direction,result,late_pnl,timeout,drift", [
+    ("UP", "yes", "1.21", False, False), ("DOWN", "yes", "-8.79", True, False),
+    ("UP", "yes", "1.21", False, True),
+])
+def test_opening_and_late_orders_share_cash_reconciliation(tmp_path, direction, result, late_pnl, timeout, drift):
+    rig = Rig(tmp_path, ENTRY_BUFFER_CENTS=2)
+    rig.ex.sleep(60)
+    opening = enter(rig.t, limit=46)
+    rig.ex.fill(opening.order_id, fee="0.01")
+    rig.ex.sleep(T0 + 840 - rig.ex.now)
+    # Both orders rest first; this drives a known fee and avoids relying on the fake's taker fee rounding.
+    rig.ex.set_book(TICKER, [("0.10", "20")], [("0.10", "20")])
+    if timeout:
+        rig.ex.inject("POST", "/portfolio/events/orders", "timeout_after")
+    entry = late_order(rig, direction)
+    assert (entry.status, entry.client_order_id) == ("unknown" if timeout else "placed", "b15L:" + TICKER)
+    assert rig.ex.creates()[-1].body["expiration_time"] == int(T0 + 870)
+    assert late_order(rig, "DOWN" if direction == "UP" else "UP").reason == "already_attempted"
+    assert enter(rig.t, NEXT_TICKER).reason == "other_market_open"
+    [late_exchange_order] = [o for o in rig.ex.orders.values() if o["client_order_id"] == entry.client_order_id]
+    rig.ex.fill(late_exchange_order["order_id"], fee="0.09")
+    rig.ex.sleep(61)
+    rig.ex.settle(TICKER, result)
+    if drift:
+        rig.ex.balances[2] += D("1")
+        assert rig.t.manage()["reconciled"] == 0
+        rig.ex.sleep(121)
+    fill_reads = len(rig.ex.calls("GET", "/portfolio/fills"))
+    assert rig.t.manage()["reconciled"] == 2
+    assert len(rig.ex.calls("GET", "/portfolio/fills")) == fill_reads + 1
+    orders = {r["entry_kind"]: r for r in rig.sql("SELECT * FROM trader_orders")}
+    assert orders["opening"]["balance_before"] != orders["late"]["balance_before"]
+    assert orders["late"]["contracts"] == 10 and orders["late"]["price_cents"] == 87
+    assert D(str(orders["late"]["pnl"])) == D(late_pnl)
+    assert D(str(orders["opening"]["pnl"])) == D("0.51")
+    assert len(rig.sql("SELECT * FROM trader_fills")) == 2
+    if drift:
+        assert {r["error"] for r in orders.values()} == {"balance_mismatch"}
+    else:
+        assert orders["opening"]["error"] is None
+        assert not orders["late"]["error"] or orders["late"]["error"].startswith("outcome_unknown:")
+    assert rig.t.blocked() == ("halted" if drift else None)
+
+
+def test_late_order_refuses_cutoff_and_unresolved_opening(tmp_path):
+    rig = Rig(tmp_path)
+    rig.ex.inject("POST", "/portfolio/events/orders", "timeout_after")
+    assert enter(rig.t).status == "unknown"
+    rig.ex.sleep(T0 + 840 - rig.ex.now)
+    assert late_order(rig).reason == "unresolved_sibling"
+    rig.ex.sleep(26)
+    assert late_order(rig).reason == "late_too_late"
+    assert len(rig.ex.creates()) == 1
+
+
+@pytest.mark.parametrize("delay_at", ["reservation", "clock_check"])
+def test_late_order_rechecks_expiry_at_transport(tmp_path, monkeypatch, delay_at):
+    rig = Rig(tmp_path)
+    rig.ex.sleep(T0 + 864 - rig.ex.now)
+    insert = rig.t._insert
+
+    def slow_insert(*args, **kwargs):
+        stored = insert(*args, **kwargs)
+        if delay_at == "reservation":
+            rig.ex.sleep(2)
+        else:
+            rig.client._clock_ok_until = 0
+            rig.probe.before = lambda method, endpoint: rig.ex.sleep(2) if endpoint == "/exchange/status" else None
+        return stored
+
+    monkeypatch.setattr(rig.t, "_insert", slow_insert)
+    assert late_order(rig).reason == "late_too_late"
+    assert rig.ex.creates() == []
+    assert rig.order()["error"] == "late_too_late" and rig.order()["reconciled_at"] is not None
 
 
 def messages(caplog, event):
@@ -1292,18 +1377,26 @@ def test_a_finished_order_keeps_no_mismatch_clock(tmp_path):
     assert row["error"] == "balance_mismatch" and row["mismatch_since"] is None and row["mismatch_kind"] is None
 
 
-def test_a_table_from_before_mismatch_kind_gains_the_column_and_keeps_its_rows(tmp_path):
+def test_legacy_unique_ticker_is_migrated_without_losing_orders(tmp_path):
     rig = Rig(tmp_path)
-    legacy = tr.SCHEMA[0].replace(",\n        mismatch_kind TEXT", "")
+    legacy = tr.SCHEMA[0].split(",\n        mismatch_kind TEXT", 1)[0].replace(
+        "ticker TEXT NOT NULL,", "ticker TEXT NOT NULL UNIQUE,") + "\n    )"
     assert "mismatch_kind" not in legacy
     rig.sql("DROP TABLE trader_orders")
     rig.sql(legacy)
+    rig.sql("CREATE UNIQUE INDEX trader_one_open_live ON trader_orders (mode) "
+            "WHERE mode = 'live' AND reconciled_at IS NULL")
     rig.seed()
     for _ in range(3):                                  # every later start finds the column and changes nothing
         with rig.trader()._db():
             pass
-    assert rig.sql("SELECT client_order_id, mismatch_kind FROM trader_orders") == [
-        {"client_order_id": "seed-1", "mismatch_kind": None}]
+    assert rig.sql("SELECT client_order_id, mismatch_kind, entry_kind FROM trader_orders") == [
+        {"client_order_id": "seed-1", "mismatch_kind": None, "entry_kind": "opening"}]
+    with rig.trader()._db() as db:
+        db.run("UPDATE trader_orders SET ticker = %s", (TICKER,))
+    rig.ex.sleep(T0 + 840 - rig.ex.now)
+    assert late_order(rig).status == "placed"
+    assert len(rig.sql("SELECT * FROM trader_orders WHERE ticker = ?", (TICKER,))) == 2
 
 
 def test_a_fill_from_another_order_halts_at_once(tmp_path):

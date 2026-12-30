@@ -112,6 +112,25 @@ CREATE TABLE IF NOT EXISTS snapshots (
     error TEXT,
     UNIQUE (ticker, kind, captured_at)
 );
+CREATE TABLE IF NOT EXISTS late_entry_verdicts (
+    ticker TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    captured_at TIMESTAMPTZ,
+    side TEXT,
+    ask NUMERIC,
+    spot NUMERIC,
+    strike NUMERIC,
+    spot_range NUMERIC,
+    yes_bid NUMERIC,
+    yes_ask NUMERIC,
+    spot_age_s NUMERIC,
+    execution_status TEXT,
+    execution_reason TEXT,
+    PRIMARY KEY (ticker, rule, mode)
+);
 CREATE TABLE IF NOT EXISTS model_versions (
     version TEXT PRIMARY KEY,
     label TEXT,
@@ -168,6 +187,24 @@ def _migrate_once(conn, lock_timeout_ms):
                 if (table, name) not in have:
                     cur.execute("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s" % (table, name, sql_type))
         cur.execute(NEW_TABLES)
+
+
+def save_late_verdict(conn, ticker, mode, verdict, row):
+    with conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO late_entry_verdicts
+                       (ticker, rule, mode, reason, captured_at, side, ask, spot, strike, spot_range, yes_bid,
+                        yes_ask, spot_age_s)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                    (ticker, verdict.rule, mode, verdict.reason, row.get("captured_at"), verdict.direction,
+                     verdict.ask, row.get("spot"), verdict.strike, verdict.width, row.get("yes_bid"),
+                     row.get("yes_ask"), row.get("spot_age_s")))
+        return cur.rowcount == 1
+
+
+def save_late_execution(conn, ticker, mode, rule, status, reason):
+    with conn, conn.cursor() as cur:
+        cur.execute("""UPDATE late_entry_verdicts SET execution_status = %s, execution_reason = %s
+                       WHERE ticker = %s AND mode = %s AND rule = %s""", (status, reason, ticker, mode, rule))
 
 
 MARKET_UPSERT = """
