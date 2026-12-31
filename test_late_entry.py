@@ -40,6 +40,7 @@ def test_late_percentage_fallback_and_70_opt_in():
     ({"BTC_LATE_LEADER70_ENABLED": "on"}, (12, 12, 12)),
     ({"BTC_LATE_LEADER70_ENABLED": "on", "BTC_LATE_CONTRACTS_70": "0"}, (12, 0, 12)),
     ({"BTC_LATE_CONTRACTS_80": "4", "BTC_LATE_CONTRACTS_70": "5"}, (4, 5, 12)),
+    ({"BTC_LATE_CONTRACTS_SNIPER": "3"}, (12, 0, 3)),
 ])
 def test_per_rule_sizes_and_opt_in(override, expected):
     s = late.Settings.from_env({"BTC_LATE_MODE": "on", "BTC_LATE_CONTRACTS": "12", **override})

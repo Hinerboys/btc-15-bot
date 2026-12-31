@@ -33,6 +33,7 @@ class Settings:
     contracts: int | BalancePercent
     contracts_80: int | BalancePercent
     contracts_70: int | BalancePercent
+    contracts_sniper: int | BalancePercent
     price_buffer_cents: int
     min_rest: int
     leader: Rule
@@ -52,7 +53,7 @@ class Settings:
         return Rule(self.contracts_70 != 0, LEADER70_MIN, LEADER70_MAX)
 
     def size_for(self, rule):
-        return {"leader": self.contracts_80, "leader70": self.contracts_70, "sniper": self.contracts}[rule]
+        return {"leader": self.contracts_80, "leader70": self.contracts_70, "sniper": self.contracts_sniper}[rule]
 
     def describe(self):
         return {
@@ -60,6 +61,7 @@ class Settings:
             "BTC_LATE_CONTRACTS": _describe_size(self.contracts),
             "BTC_LATE_CONTRACTS_80": _describe_size(self.contracts_80),
             "BTC_LATE_CONTRACTS_70": _describe_size(self.contracts_70),
+            "BTC_LATE_CONTRACTS_SNIPER": _describe_size(self.contracts_sniper),
             "BTC_LATE_PRICE_BUFFER_CENTS": self.price_buffer_cents,
             "BTC_LATE_LEADER70_ENABLED": "on" if self.leader70.enabled else "off",
             "BTC_LATE_MIN_REST_S": self.min_rest,
@@ -122,7 +124,7 @@ class Settings:
         size = order_size("CONTRACTS", 10, 1)
         size_70_default = size if enabled("LEADER70", "0") else 0
         return cls(mode, size, order_size("CONTRACTS_80", size, 1),
-                   order_size("CONTRACTS_70", size_70_default, 0),
+                   order_size("CONTRACTS_70", size_70_default, 0), order_size("CONTRACTS_SNIPER", size, 1),
                    number("PRICE_BUFFER_CENTS", 0, 0, 10), number("MIN_REST_S", 5, 1, 600),
                    rule("LEADER", 80, 90), start, number("LEADER_END_S_TO_CLOSE", 120, 0, start - 1),
                    window, number("LEADER_MAX_RANGE_USD", 53, Decimal("0.0001"), 1000000, Decimal),

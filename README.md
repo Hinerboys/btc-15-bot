@@ -100,13 +100,14 @@ Late mode is independent of the opening signal and skip filter. `shadow` logs an
 
 `BTC_LATE_PRICE_BUFFER_CENTS` adds 0–10 whole cents (default `0`) to the selected ask for late orders, capped by the rule's maximum. It does not change ask eligibility or the separate opening buffer, `BTC_EXECUTION_PRICE_BUFFER_CENTS`.
 
-All four size settings accept either a fixed contract count or a percentage of available cash, such as `5%` or `2.5%`. Percent sizing uses the configured subaccount and shard's current cash and rounds down at the buffered limit price. The usual fee-aware affordability check still applies. Paper mode keeps making no balance requests; use fixed sizes to record paper orders. See [SETTINGS.md](SETTINGS.md) for examples.
+The contract-size settings accept either a fixed count or a percentage of available cash, such as `5%` or `2.5%`. Percent sizing uses the configured subaccount and shard's current cash and rounds down at the buffered limit price. The usual fee-aware affordability check still applies. Paper mode keeps making no balance requests; use fixed sizes to record paper orders. See [SETTINGS.md](SETTINGS.md) for examples.
 
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
 | `BTC_LATE_PRICE_BUFFER_CENTS` | None | `0` | Not set | Add 0–10 whole cents to the late taker limit, capped by the rule's maximum. |
-| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Sniper size and the fallback size for enabled leader rules. The balance check may reduce each order. |
+| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Shared fallback size for enabled late rules. The balance check may reduce each order. |
+| `BTC_LATE_CONTRACTS_SNIPER` | None | `BTC_LATE_CONTRACTS` | Not set | Sniper size, as a whole count or cash percentage. |
 | `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Requested size for the 80–90¢ calm rule. |
 | `BTC_LATE_CONTRACTS_70` | None | `0` unless explicitly enabled | Not yet deployed | A positive size enables the 70–80¢ rule; `0` disables it. Buys the leader at the first qualifying snapshot with 90–45 seconds left, without a calm check. |
 | `BTC_LATE_LEADER70_ENABLED` | None | Off | Not yet deployed | Set to `on` to enable the 70–80¢ rule using `BTC_LATE_CONTRACTS` when `_70` is unset. An explicit `_70` size takes precedence. |

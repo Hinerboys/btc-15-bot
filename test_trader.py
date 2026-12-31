@@ -185,6 +185,7 @@ def test_opening_size_uses_preflight_cash_and_buffered_limit(tmp_path, caplog, s
     ("leader", 240, 87, 89, "BTC_LATE_CONTRACTS", "26.40", 2),
     ("leader70", 90, 79, 80, "BTC_LATE_CONTRACTS_70", "23.90", 2),
     ("sniper", 60, 92, 94, "BTC_LATE_CONTRACTS", "28.00", 2),
+    ("sniper", 60, 92, 94, "BTC_LATE_CONTRACTS_SNIPER", "28.00", 2),
 ])
 def test_late_percent_uses_each_rules_buffered_limit(tmp_path, rule, seconds_left, ask, limit, key, balance, expected):
     rig = Rig(tmp_path)

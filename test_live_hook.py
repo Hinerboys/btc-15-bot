@@ -418,9 +418,10 @@ def test_startup_shows_percent_sizes_as_configured(tmp_path, monkeypatch, caplog
     monkeypatch.setattr(tr, "_default", rig.t)
     monkeypatch.setenv("BTC_LATE_CONTRACTS", "2.50%")
     monkeypatch.setenv("BTC_LATE_CONTRACTS_70", "1%")
+    monkeypatch.setenv("BTC_LATE_CONTRACTS_SNIPER", "4%")
     live_hook.startup()
     assert "trade safety | Early size=5% |" in caplog.text
-    assert "Late 80=2.50% | Late 70=1% | Sniper=2.50%" in caplog.text
+    assert "Late 80=2.50% | Late 70=1% | Sniper=4%" in caplog.text
 
 
 def test_startup_logs_effective_late_settings(monkeypatch, caplog):
@@ -442,7 +443,8 @@ def test_startup_logs_effective_late_settings(monkeypatch, caplog):
         live_hook.startup()
     [line] = [message for message in caplog.messages if message.startswith("trade late rules |")]
     assert dict(field.split("=", 1) for field in line.split(" | ")[1:]) == dict(
-        settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on", BTC_LATE_LEADER70_ENABLED="on")
+        settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on", BTC_LATE_LEADER70_ENABLED="on",
+        BTC_LATE_CONTRACTS_SNIPER="12")
     assert ("trade late setup | BTC_LATE_MODE=on | Late 80=off | Late 70=8 | Sniper=12 | "
             "BTC_LATE_PRICE_BUFFER_CENTS=2") in caplog.messages
     assert all("BTC_LATE_SNIPER_MIN_PRICE_CENTS" not in r.message

@@ -36,13 +36,14 @@ Set the canonical name in Railway. An old name still works on its own and is log
 
 Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` can submit up to two late orders on the same ticker: one for the 80–90¢ rule or sniper, and one for the opt-in 70–80¢ rule. `BTC_SAFETY_LIVE=1` is still required to send orders. Use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required; orders still use the usual live preflight.
 
-All four contract-size settings accept percentages greater than `0%` and up to `100%`. For example, `BTC_ENTRY_CONTRACTS=5%` with $100 available budgets $5: at a 60¢ limit after buffering, the bot requests 8 contracts, rounding down. It uses available cash on the bot's configured subaccount and exchange shard, not total portfolio value. The existing fee-aware check can reduce the count further. If the percentage buys less than one contract, the bot logs `size_below_one` and skips. Paper mode does not fetch a balance and skips percentage-sized entries; use a fixed count to record paper orders.
+The contract-size settings accept percentages greater than `0%` and up to `100%`. For example, `BTC_ENTRY_CONTRACTS=5%` with $100 available budgets $5: at a 60¢ limit after buffering, the bot requests 8 contracts, rounding down. It uses available cash on the bot's configured subaccount and exchange shard, not total portfolio value. The existing fee-aware check can reduce the count further. If the percentage buys less than one contract, the bot logs `size_below_one` and skips. Paper mode does not fetch a balance and skips percentage-sized entries; use a fixed count to record paper orders.
 
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
 | `BTC_LATE_PRICE_BUFFER_CENTS` | None | `0` | Not set | Add 0–10 whole cents to the observed ask for any late order, without exceeding that rule's max price. Does not affect opening orders or which asks qualify. |
-| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Sniper size and fallback for enabled leader rules. Use a whole count or a percentage such as `2.5%`. |
+| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Shared fallback size for enabled late rules. Use a whole count or a percentage such as `2.5%`. |
+| `BTC_LATE_CONTRACTS_SNIPER` | None | `BTC_LATE_CONTRACTS` | Not set | Sniper size. Set a whole count like `10` or a cash percentage like `2.5%`; leave unset to use the shared size. |
 | `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Size for the 80–90¢ calm rule, as a whole count or cash percentage. |
 | `BTC_LATE_CONTRACTS_70` | None | `0` unless explicitly enabled | Not yet deployed | A positive count or cash percentage enables the 70–80¢ rule; `0` disables it. Buys the leader at the first qualifying snapshot with 90–45 seconds left, without a calm check. |
 | `BTC_LATE_LEADER70_ENABLED` | None | Off | Not yet deployed | Set to `on` to enable the 70–80¢ rule using `BTC_LATE_CONTRACTS` when `_70` is unset. An explicit `_70` size takes precedence. |
