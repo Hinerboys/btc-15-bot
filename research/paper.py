@@ -43,16 +43,24 @@ EARLY15_STRATEGIES = {"early15_lockout_gap35_cap65": (35, .65), "early15_lockout
 SKIPF_STRATEGIES = {"early5_lockout_gap35_cap65_skipf": "early5_lockout_gap35_cap65",
                     "early5_lockout_gap35_cap75_skipf": "early5_lockout_gap35_cap75"}
 SKIPF_RANGE_SECONDS, SKIPF_RANGE_EDGE, SKIPF_MOVE_DOLLARS = 3 * 3600, .20, 150
+# Skip-filter arms on the 70c early5 lockout (closest to live): name -> (base arm, streak length,
+# 1-hour trend dollars, skipped entry-price band [low, high) or None). Range rule: 3h / 20% as above.
+SKIPF2_STRATEGIES = {
+    "early5_lockout_gap35_cap70_skip_streak4": ("early5_lockout_gap35_cap70", 4, 360, None),
+    "early5_lockout_gap35_cap70_skip_streak3": ("early5_lockout_gap35_cap70", 3, 360, None),
+    "early5_lockout_gap35_cap70_streak3_no55_60": ("early5_lockout_gap35_cap70", 3, 360, (.55, .60)),
+    "early5_lockout_gap35_cap70_streak3_gap50": ("early5_lockout_gap50_cap70", 3, 360, None),
+}
 # When the previous 3 results all match, buy the opposite side at 60s at its ask, 5c-95c.
 FADE_STRATEGY, FADE_FLOOR, FADE_CAP = "fade_streak3", .05, .95
 STRATEGIES = (tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES) + tuple(MINUTE3_STRATEGIES)
               + tuple(SCAN_STRATEGIES) + tuple(SINGLE60_STRATEGIES)
               + tuple(EARLY5_STRATEGIES) + tuple(EARLY15_STRATEGIES)
-              + tuple(SKIPF_STRATEGIES) + (FADE_STRATEGY,))
+              + tuple(SKIPF_STRATEGIES) + (FADE_STRATEGY,) + tuple(SKIPF2_STRATEGIES))
 HISTORY_SQL = """
 SELECT ticker, open_time, result FROM public.markets
-WHERE ticker LIKE 'KXBTC15M-%%' AND open_time < %s AND open_time >= %s - interval '46 minutes'
-ORDER BY open_time DESC LIMIT 3
+WHERE ticker LIKE 'KXBTC15M-%%' AND open_time < %s AND open_time >= %s - interval '61 minutes'
+ORDER BY open_time DESC LIMIT 4
 """
 SCAN_CHECKS = tuple(range(5, 121, 5))
 SCAN_MARKS = (30, 60, 90, 120)
@@ -299,22 +307,22 @@ def single60_arm(checks, threshold, cap):
             "check": check, "size_gate": False}
 
 
-def streak(history, opened_ts):
-    """Shared result of the 3 markets that opened 15, 30 and 45 minutes before, else None.
+def streak(history, opened_ts, length=3):
+    """Shared result of the `length` markets that opened 15, 30, ... minutes before, else None.
 
-    history: (ticker, open_time, result) rows, newest first. All three must be settled yes/no."""
-    rows = list(history or [])
-    expected = [opened_ts - 900 * k for k in (1, 2, 3)]
-    if (len(rows) != 3 or [int(r[1].timestamp()) for r in rows] != expected
+    history: (ticker, open_time, result) rows, newest first. All must be settled yes/no."""
+    rows = list(history or [])[:length]
+    expected = [opened_ts - 900 * k for k in range(1, length + 1)]
+    if (len(rows) != length or [int(r[1].timestamp()) for r in rows] != expected
             or any(r[2] not in ("yes", "no") for r in rows)):
-        return {"known": False, "tickers": [r[0] for r in rows], "results": [r[2] for r in rows],
+        return {"length": length, "known": False, "tickers": [r[0] for r in rows], "results": [r[2] for r in rows],
                 "value": None}
     results = [r[2] for r in rows]
-    return {"known": True, "tickers": [r[0] for r in rows], "results": results,
+    return {"length": length, "known": True, "tickers": [r[0] for r in rows], "results": results,
             "value": results[0] if len(set(results)) == 1 else None}
 
 
-def skip_filter(direction, spot, candles, prior, opened_ts):
+def skip_filter(direction, spot, candles, prior, opened_ts, move_dollars=SKIPF_MOVE_DOLLARS):
     """Which skip rules fire for an entry `direction` at the 60s decision with spot `spot`."""
     decided = opened_ts + 60
     lows, highs, close_1h = [], [], None
@@ -328,12 +336,13 @@ def skip_filter(direction, spot, candles, prior, opened_ts):
         if start == decided - 3600:
             close_1h = close  # close one hour before the decision
     detail = {"streak": prior, "range_low": None, "range_high": None, "range_position": None,
-              "move_1h": None, "fired": [], "unavailable": []}
+              "move_1h": None, "move_limit": move_dollars, "fired": [], "unavailable": []}
+    streak_rule = f"streak{(prior or {}).get('length', 3)}_same_side"
     if prior and prior["known"]:
         if prior["value"] == direction:
-            detail["fired"].append("streak3_same_side")
+            detail["fired"].append(streak_rule)
     else:
-        detail["unavailable"].append("streak3_same_side")
+        detail["unavailable"].append(streak_rule)
     if spot and lows and len(lows) >= SKIPF_RANGE_SECONDS // 60 * .9:
         low, high = min(lows + [spot]), max(highs + [spot])
         position = (spot - low) / (high - low) if high > low else .5
@@ -346,19 +355,23 @@ def skip_filter(direction, spot, candles, prior, opened_ts):
     if spot and close_1h:
         move = spot - close_1h
         detail["move_1h"] = move
-        if direction == "yes" and move > SKIPF_MOVE_DOLLARS or direction == "no" and move < -SKIPF_MOVE_DOLLARS:
+        if direction == "yes" and move > move_dollars or direction == "no" and move < -move_dollars:
             detail["fired"].append("move_1h_with_entry")
     else:
         detail["unavailable"].append("move_1h_with_entry")
     return detail
 
 
-def skipf_arm(base, candles, prior, opened_ts):
+def skipf_arm(base, candles, prior, opened_ts, move_dollars=SKIPF_MOVE_DOLLARS, price_band=None):
     arm = dict(base)
     trigger = base.get("trigger")
     arm["skip_filter"] = None
     if trigger:
-        arm["skip_filter"] = skip_filter(trigger["side"], trigger["spot"], candles, prior, opened_ts)
+        arm["skip_filter"] = skip_filter(trigger["side"], trigger["spot"], candles, prior, opened_ts,
+                                         move_dollars)
+        if price_band and price_band[0] - 1e-9 <= trigger["price"] < price_band[1] - 1e-9:
+            arm["skip_filter"]["fired"].append("entry_%d_%d" % (round(price_band[0] * 100),
+                                                                round(price_band[1] * 100)))
         if arm["skip_filter"]["fired"]:
             arm.update(simulated_entry=None, skip_reason="skip_filter")
     return arm
@@ -491,6 +504,11 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
         result["strategies"][name] = skipf_arm(result["strategies"][base], candles, prior,
                                                int(opened.timestamp()))
     result["strategies"][FADE_STRATEGY] = fade_arm(checks, prior)
+    priors = {3: prior, 4: streak(history, int(opened.timestamp()), 4)}
+    result["prior_results_4"] = priors[4]
+    for name, (base, length, move, band) in SKIPF2_STRATEGIES.items():
+        result["strategies"][name] = skipf_arm(result["strategies"][base], candles, priors[length],
+                                               int(opened.timestamp()), move, band)
     return result
 
 
@@ -605,7 +623,7 @@ def collect(conn, fetch_candles=coinbase_candles, now=None, fetch_quote=kalshi_m
                     quote3 = fetch_quote(row[0], opened_ts)
                 except Exception as exc:
                     logging.warning("PAPER MINUTE3 quote unavailable for %s: %s", row[0], exc)
-            cur.execute(HISTORY_SQL, (row[1], row[1]))  # database read: previous 3 results
+            cur.execute(HISTORY_SQL, (row[1], row[1]))  # database read: previous 4 results
             history = cur.fetchall()
             complete = (vol is not None and streak(history, opened_ts)["known"]
                         and minute3_decision(candles, quote3, None, opened_ts)[1] is None)

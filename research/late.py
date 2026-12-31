@@ -21,6 +21,8 @@ POINT_TOLERANCE = 6
 LATE_STRATEGIES = {
     "late_leader_80_90": ("leader", (.80, .90, False)),
     "late_leader_80_90_calm": ("leader", (.80, .90, True)),
+    "late_leader_80_90_early": ("leader", (.80, .90, False, (240, 300))),
+    "late_leader_80_90_early_calm": ("leader", (.80, .90, True, (240, 300))),
     "late_leader_70_80_calm": ("leader", (.70, .80, True)),
     "late_trailer_30_45_3min": ("trailer", (180, .30, .45)),
     "late_sniper_gap20_60s": ("sniper", (60, 20.0, .50, .95)),
@@ -121,9 +123,10 @@ def within(price, low, high):
     return price is not None and low - 1e-9 <= price <= high + 1e-9
 
 
-def leader_arm(rows, strike, low, high, calm):
-    """First snapshot with 300-120 s left where the leader's ask is in [low, high] (and, if calm, range < $53)."""
-    first, last = MARKET_SECONDS - LEADER_WINDOW[1], MARKET_SECONDS - LEADER_WINDOW[0]
+def leader_arm(rows, strike, low, high, calm, window_left=LEADER_WINDOW):
+    """First snapshot with `window_left` (default 300-120) s left where the leader's ask is in [low, high]
+    (and, if calm, range < $53)."""
+    first, last = MARKET_SECONDS - window_left[1], MARKET_SECONDS - window_left[0]
     window = [row for row in rows if first <= row[0] <= last]
     if not window:
         return arm(reason="missing_snapshots")
@@ -218,7 +221,33 @@ def collect_late(conn):
                             (EXPERIMENT, ticker, opened, json.dumps(data, allow_nan=False)))
                 recorded += cur.rowcount
         if len(markets) < 500:
+            add_missing_arms(conn)
             return recorded
+
+
+def add_missing_arms(conn):
+    """Add arms introduced after a market was recorded, from the same stored snapshots.
+
+    Late arms are always evaluated after settlement from stored rows, so adding one later gives the same
+    result as recording it at the time. Arms already present are never changed. Returns rows updated."""
+    names = list(LATE_STRATEGIES)
+    updated = 0
+    with conn, conn.cursor() as cur:
+        cur.execute("""SELECT o.ticker, o.open_time, m.close_time, o.payload->'strategies'
+                       FROM research.paper_late_observations o JOIN public.markets m ON m.ticker=o.ticker
+                       WHERE o.experiment=%s AND NOT (o.payload->'strategies' ?& %s)""", (EXPERIMENT, names))
+        for ticker, opened, closed, present in cur.fetchall():
+            cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
+            fresh = late_observation(ticker, opened, closed, cur.fetchall())["strategies"]
+            missing = {name: arm for name, arm in fresh.items() if name not in present}
+            cur.execute("""UPDATE research.paper_late_observations
+                           SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
+                           WHERE experiment=%s AND ticker=%s""",
+                        (json.dumps(missing, allow_nan=False), EXPERIMENT, ticker))
+            updated += cur.rowcount
+    if updated:
+        logging.info("PAPER LATE ARMS ADDED to %s recorded markets", updated)
+    return updated
 
 
 def coverage(conn):

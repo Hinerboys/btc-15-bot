@@ -25,6 +25,18 @@ def arms(points, **kwargs):
 
 
 class LateArmTests(unittest.TestCase):
+    def test_leader_early_window_300_to_240_left(self):
+        # 85c only from 700 s (200 s left): inside the 300-120 window, after the 300-240 window.
+        got = arms({0: (50030, .70, .72), 700: (50030, .83, .85)})
+        self.assertEqual(got["late_leader_80_90"]["entry"]["seconds_left"], 200 - .4)
+        self.assertEqual(got["late_leader_80_90_early"]["skip_reason"], "no_trigger")
+        got = arms({0: (50030, .70, .72), 620: (50030, .83, .85)})
+        early = got["late_leader_80_90_early"]
+        self.assertEqual((early["direction"], early["simulated_entry"]), ("yes", .85))
+        self.assertEqual(early["entry"]["seconds_left"], 280 - .4)
+        # Flat spot: calm, so the calm variant buys at the same snapshot.
+        self.assertEqual(got["late_leader_80_90_early_calm"]["entry"], early["entry"])
+
     def test_leader_first_snapshot_in_window(self):
         # Leader YES at 85c from the start; the window opens at 600 s (300 s left).
         got = arms({0: (50030, .83, .85)})
@@ -128,6 +140,22 @@ class LatePostgresTests(unittest.TestCase):
                     lines = late_lines(conn)
                     self.assertIn("with_late_rows=2 recorded=2", lines[1])
                     self.assertTrue(any(line.startswith("PAPER late_sniper_gap20_60s:") for line in lines))
+                    # Rows recorded before an arm existed get only that arm added; others are untouched.
+                    with conn, conn.cursor() as cur:
+                        cur.execute("""UPDATE research.paper_late_observations
+                                       SET payload = payload #- '{strategies,late_leader_80_90_early}'
+                                         #- '{strategies,late_leader_80_90_early_calm}'
+                                         || jsonb_build_object('marker', 1)""")
+                        cur.execute("""UPDATE research.paper_late_observations
+                                       SET payload = jsonb_set(payload, '{strategies,late_leader_80_90,skip_reason}',
+                                                               '"kept"')""")
+                    self.assertEqual(collect_late(conn), 0)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("""SELECT payload->'strategies'->'late_leader_80_90_early'->>'simulated_entry',
+                                              payload->'strategies'->'late_leader_80_90'->>'skip_reason',
+                                              payload->>'marker'
+                                       FROM research.paper_late_observations ORDER BY ticker""")
+                        self.assertEqual(cur.fetchall(), [("0.85", "kept", "1")] * 2)
                 finally:
                     conn.close()
             finally:

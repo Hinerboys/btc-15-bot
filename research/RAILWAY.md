@@ -154,6 +154,8 @@ of the window start (else `missing_range`; never assumed calm).
 | `late_leader_80_90` | first snapshot with 300-120 s left where the leader ask is 80-90c |
 | `late_leader_80_90_calm` | first such snapshot where also the 3-min range < $53 |
 | `late_leader_70_80_calm` | same with leader ask 70-80c |
+| `late_leader_80_90_early` | first snapshot with 300-240 s left where the leader ask is 80-90c |
+| `late_leader_80_90_early_calm` | same, and the 3-min range < $53 |
 | `late_trailer_30_45_3min` | snapshot nearest 180 s left (+-6 s): trailing side if ask 30-45c |
 | `late_sniper_gap20_60s` | snapshot nearest 60 s left (+-6 s): leader if abs(gap) < $20 and ask 50-95c |
 
@@ -163,6 +165,23 @@ Price bounds are inclusive. Skip reasons include `missing_snapshot(s)`,
 `PAPER LATE COVERAGE` (settled markets since 03:30 UTC, those with late rows,
 recorded) and one `PAPER late_*` line per arm with the summary. To backfill and
 print them on demand: `python -m research.late` (add `--json` for details).
+Arms added later are filled into already-recorded markets from the same stored
+snapshots (arms already recorded are never changed), logged as
+`PAPER LATE ARMS ADDED`.
+
+Four more skip-filter arms sit on `early5_lockout_gap35_cap70` (70c lockout
+5–60 s, buy at 60 s, 40–70c), each with the 3h/20% range rule and a 1-hour
+trend limit of $360 (strictly more, in the entry direction):
+
+| Arm | Streak | Extra |
+|---|---|---|
+| `early5_lockout_gap35_cap70_skip_streak4` (baseline) | 4 | none |
+| `early5_lockout_gap35_cap70_skip_streak3` | 3 | none |
+| `early5_lockout_gap35_cap70_streak3_no55_60` | 3 | skip entry >= 55c and < 60c (`entry_55_60`) |
+| `early5_lockout_gap35_cap70_streak3_gap50` | 3 | gap >= $50 (base `early5_lockout_gap50_cap70`) |
+
+Streak 4 uses the markets that opened 15–60 minutes earlier
+(`prior_results_4`); the rule fired is named `streak4_same_side`.
 
 Gap strategies use a captured Coinbase spot and strike from seconds 55–60 and
 a book snapshot from seconds 70–75 after open. **This spot is an approximation,
