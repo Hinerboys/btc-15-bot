@@ -9,6 +9,12 @@ import risk
 S = risk.Settings()
 
 
+@pytest.mark.parametrize("value", ["0%", "-1%", "100.01%", "NaN%", "5%%"])
+def test_entry_percentage_rejects_invalid_sizes(value):
+    with pytest.raises(ValueError, match="BTC_ENTRY_CONTRACTS must be a percentage"):
+        risk.Settings.from_env({"BTC_ENTRY_CONTRACTS": value})
+
+
 def entry(**over):
     args = dict(direction="UP", limit_price_cents=48, spot_age_s=2, quote_age_s=1, best_bid=48, best_ask=50)
     args.update(over)

@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
+from risk import BalancePercent
+
 
 LOG = logging.getLogger("btc15.late")
 LEADER70_START, LEADER70_END = 90, 45
@@ -28,9 +30,9 @@ class Rule:
 @dataclass(frozen=True)
 class Settings:
     mode: str
-    contracts: int
-    contracts_80: int
-    contracts_70: int
+    contracts: int | BalancePercent
+    contracts_80: int | BalancePercent
+    contracts_70: int | BalancePercent
     price_buffer_cents: int
     min_rest: int
     leader: Rule
@@ -47,7 +49,7 @@ class Settings:
 
     @property
     def leader70(self):
-        return Rule(self.contracts_70 > 0, LEADER70_MIN, LEADER70_MAX)
+        return Rule(self.contracts_70 != 0, LEADER70_MIN, LEADER70_MAX)
 
     def size_for(self, rule):
         return {"leader": self.contracts_80, "leader70": self.contracts_70, "sniper": self.contracts}[rule]
@@ -55,9 +57,9 @@ class Settings:
     def describe(self):
         return {
             "BTC_LATE_MODE": self.mode,
-            "BTC_LATE_CONTRACTS": self.contracts,
-            "BTC_LATE_CONTRACTS_80": self.contracts_80,
-            "BTC_LATE_CONTRACTS_70": self.contracts_70,
+            "BTC_LATE_CONTRACTS": _describe_size(self.contracts),
+            "BTC_LATE_CONTRACTS_80": _describe_size(self.contracts_80),
+            "BTC_LATE_CONTRACTS_70": _describe_size(self.contracts_70),
             "BTC_LATE_PRICE_BUFFER_CENTS": self.price_buffer_cents,
             "BTC_LATE_LEADER70_ENABLED": "on" if self.leader70.enabled else "off",
             "BTC_LATE_MIN_REST_S": self.min_rest,
@@ -111,11 +113,16 @@ class Settings:
         start = number("LEADER_START_S_TO_CLOSE", 300, 1, 900)
         window = number("LEADER_RANGE_WINDOW_S", 180, 1, 900)
         target = number("SNIPER_TARGET_S_TO_CLOSE", 60, 1, 899)
-        max_size = 2147483647
-        size = number("CONTRACTS", 10, 1, max_size)
+        def order_size(name, default, low):
+            text = raw(name, "")
+            if not text:
+                return default
+            return BalancePercent.parse(text, "BTC_LATE_" + name) or number(name, default, low, 2147483647)
+
+        size = order_size("CONTRACTS", 10, 1)
         size_70_default = size if enabled("LEADER70", "0") else 0
-        return cls(mode, size, number("CONTRACTS_80", size, 1, max_size),
-                   number("CONTRACTS_70", size_70_default, 0, max_size),
+        return cls(mode, size, order_size("CONTRACTS_80", size, 1),
+                   order_size("CONTRACTS_70", size_70_default, 0),
                    number("PRICE_BUFFER_CENTS", 0, 0, 10), number("MIN_REST_S", 5, 1, 600),
                    rule("LEADER", 80, 90), start, number("LEADER_END_S_TO_CLOSE", 120, 0, start - 1),
                    window, number("LEADER_MAX_RANGE_USD", 53, Decimal("0.0001"), 1000000, Decimal),
@@ -124,6 +131,10 @@ class Settings:
                    rule("SNIPER", 50, 95), target,
                    number("SNIPER_TOLERANCE_S", 6, 0, min(target, 900 - target)),
                    number("SNIPER_MAX_STRIKE_GAP_USD", 20, Decimal("0.0001"), 1000000, Decimal))
+
+
+def _describe_size(size):
+    return str(size) if isinstance(size, BalancePercent) else size
 
 
 @dataclass(frozen=True)

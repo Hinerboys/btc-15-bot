@@ -412,6 +412,17 @@ def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(ca
     assert "trade late rules | BTC_LATE_MODE=off" in caplog.text
 
 
+def test_startup_shows_percent_sizes_as_configured(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path, live=False, client=False, BTC_ENTRY_CONTRACTS="5%")
+    monkeypatch.setattr(tr, "_default", rig.t)
+    monkeypatch.setenv("BTC_LATE_CONTRACTS", "2.50%")
+    monkeypatch.setenv("BTC_LATE_CONTRACTS_70", "1%")
+    live_hook.startup()
+    assert "trade safety | Early size=5% |" in caplog.text
+    assert "Late 80=2.50% | Late 70=1% | Sniper=2.50%" in caplog.text
+
+
 def test_startup_logs_effective_late_settings(monkeypatch, caplog):
     settings = {
         "BTC_LATE_MODE": "on", "BTC_LATE_CONTRACTS": "12", "BTC_LATE_MIN_REST_S": "7",

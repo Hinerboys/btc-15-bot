@@ -75,7 +75,7 @@ Set the canonical name in Railway. An old name still works on its own and is log
 | `BTC_ENTRY_MIN_STRIKE_GAP_USD` | `SPOT_STRIKE_MIN_DISTANCE` | `15` | `35` | Minimum absolute spot-to-strike distance for the opening spot-vs-strike signal. |
 | `BTC_ENTRY_MIN_PRICE_CENTS` | `MIN_ENTRY_CENTS` | `40` | `40` | Inclusive opening ask floor. |
 | `BTC_ENTRY_MAX_PRICE_CENTS` | `MAX_ENTRY_CENTS` | `60` | `70` | Inclusive opening ask ceiling and taker limit cap. |
-| `BTC_ENTRY_CONTRACTS` | `CONTRACTS_PER_MARKET` | `1` | `50` | Requested opening contracts; reduced to what the balance covers. |
+| `BTC_ENTRY_CONTRACTS` | `CONTRACTS_PER_MARKET` | `1` | `50` | Opening size: a whole contract count or a cash percentage such as `5%`. |
 | `BTC_LOCKOUT_START_S` | `LOCKOUT_START_S` | `5` | `5` | First lockout check, seconds after open. |
 | `BTC_LOCKOUT_END_S` | `LOCKOUT_END_S` | `60` | `60` | Last allowed lockout check, seconds after open. |
 | `BTC_LOCKOUT_INTERVAL_S` | `LOCKOUT_INTERVAL_S` | `5` | `2` | Seconds between lockout checks. |
@@ -99,6 +99,8 @@ Set the canonical name in Railway. An old name still works on its own and is log
 Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` can submit up to two late orders on the same ticker: one for the 80–90¢ rule or sniper, and one for the opt-in 70–80¢ rule. `BTC_SAFETY_LIVE=1` is still required to send orders. Use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required; orders still use the usual live preflight.
 
 `BTC_LATE_PRICE_BUFFER_CENTS` adds 0–10 whole cents (default `0`) to the selected ask for late orders, capped by the rule's maximum. It does not change ask eligibility or the separate opening buffer, `BTC_EXECUTION_PRICE_BUFFER_CENTS`.
+
+All four size settings accept either a fixed contract count or a percentage of available cash, such as `5%` or `2.5%`. Percent sizing uses the configured subaccount and shard's current cash and rounds down at the buffered limit price. The usual fee-aware affordability check still applies. Paper mode keeps making no balance requests; use fixed sizes to record paper orders. See [SETTINGS.md](SETTINGS.md) for examples.
 
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
@@ -195,7 +197,7 @@ Paper first, then the connection check, then real money. Every step is a Railway
 3. Choose the signal: set `BTC_ENTRY_SIGNAL` to `scorer` or `spot_vs_strike` (with `spot_vs_strike`, also `BTC_ENTRY_MIN_STRIKE_GAP_USD` if 15 dollars is not what you want). Leave `BTC_SAFETY_LIVE` unset and redeploy. In this paper run the log shows `trade signal | ... | result=paper` (or `trade skip | reason=...` saying why not). Paper orders are stored in `trader_orders` and are not submitted to Kalshi. Check the `trade setup`, `trade late setup`, and `trade safety` startup lines.
 4. Run the connection check on Railway (see "Check the Kalshi connection"): first read-only, then `--place-test-orders`. Fix every `[FAIL]` first.
 5. Set `LIVE=1` and redeploy. By default the opening entry requests 1 contract at 40–60 cents, and late entry is off. The log line `trade setup | live | ...` confirms the setup. A real order still needs every guard to pass.
-6. Watch the first market in the logs: `trade signal`, `trade order`, `trade fill`, `trade cancel`, `trade reconcile`. Both signals request `CONTRACTS_PER_MARKET` contracts regardless of gap; the fee-aware balance check may reduce that count.
+6. Watch the first market in the logs: `trade signal`, `trade order`, `trade fill`, `trade cancel`, `trade reconcile`. Both opening signals use `BTC_ENTRY_CONTRACTS` regardless of gap; the fee-aware balance check may reduce the resulting count.
 
 ### Stopping it
 - `railway ssh -- python trader.py kill` sets a database kill flag. It is checked on every entry and every `manage()` call, which cancels what is resting. Undo with `python trader.py unkill`.

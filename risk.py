@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -45,12 +46,35 @@ _ENV_FIELDS = {
 
 
 @dataclass(frozen=True)
+class BalancePercent:
+    text: str
+    percent: Decimal
+
+    @classmethod
+    def parse(cls, text, name):
+        if not text or not text.endswith("%"):
+            return None
+        if re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%", text):
+            percent = Decimal(text[:-1])
+            if 0 < percent <= 100:
+                return cls(text, percent)
+        raise ValueError(f"{name} must be a percentage greater than 0% and at most 100%, got {text!r}")
+
+    def __str__(self):
+        return self.text
+
+    def contracts_at(self, balance: Decimal, limit_cents: int) -> int:
+        # The percent and cents factors of 100 cancel; keep flooring exact.
+        return Fraction(balance) * Fraction(self.percent) // limit_cents
+
+
+@dataclass(frozen=True)
 class Settings:
     live: bool = False
     kill_switch: bool = False
     env: str = "prod"
     exchange_index: int = 2
-    contracts: int = 1
+    contracts: int | BalancePercent = 1
     min_entry_cents: int = 40
     max_entry_cents: int = 60
     entry_buffer_cents: int = 0
@@ -125,7 +149,8 @@ class Settings:
             kill_switch=kill_text not in _FALSE,
             env=kalshi_env,
             exchange_index=number("KALSHI_EXCHANGE_INDEX", d.exchange_index, int, 0, 100),
-            contracts=number("CONTRACTS_PER_MARKET", d.contracts, int, 1, 2147483647),
+            contracts=(BalancePercent.parse(raw("CONTRACTS_PER_MARKET"), "BTC_ENTRY_CONTRACTS")
+                       or number("CONTRACTS_PER_MARKET", d.contracts, int, 1, 2147483647)),
             min_entry_cents=number("MIN_ENTRY_CENTS", d.min_entry_cents, int, 1, 99),
             max_entry_cents=number("MAX_ENTRY_CENTS", d.max_entry_cents, int, 1, 99),
             entry_buffer_cents=number("ENTRY_BUFFER_CENTS", d.entry_buffer_cents, int, 0, 99),
@@ -153,6 +178,8 @@ class Settings:
         for key in ("daily_loss_limit", "deploy_loss_limit"):
             if out[key] is not None:
                 out[key] = str(out[key])
+        if isinstance(self.contracts, BalancePercent):
+            out["contracts"] = str(self.contracts)
         if canonical:
             return {ALIASES.get(_ENV_FIELDS[k], _ENV_FIELDS[k]): ("1" if v else "0") if k == "live" else
                     ("on" if v else "off") if k == "kill_switch" else v for k, v in out.items()}

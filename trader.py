@@ -286,7 +286,7 @@ class _Db:
 class LateOrder:
     low: int
     cap: int
-    contracts: int
+    contracts: int | risk.BalancePercent
     min_rest: int
     kind: str
     rule: str
@@ -512,8 +512,9 @@ class Trader:
         bought, before the optional entry buffer.
         best_bid / best_ask: the YES book, in cents. spot_age_s / quote_age_s: age of the BTC price and of the
         Kalshi quote, in seconds (None is refused). close_time: the market close (datetime, ISO text or Unix
-        seconds); live trading uses Kalshi's own value. contracts: how many to buy, at most CONTRACTS_PER_MARKET
-        (a larger request is reduced to it); None buys CONTRACTS_PER_MARKET. Returns an EntryResult.
+        seconds); live trading uses Kalshi's own value. contracts: an optional whole-count request; the configured
+        size (fixed count or cash percentage) is used if absent and can reduce an explicit request. Returns an
+        EntryResult.
         """
         try:
             return self._enter(ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask,
@@ -527,8 +528,8 @@ class Trader:
 
         Reads ticker; decision ("UP", "DOWN" or "STAY"); yes_bid and yes_ask (dollars between 0 and 1, or None when
         the book was unreadable or a side was empty); book_at and decided_at (the quote's age is their difference);
-        spot_age_s (seconds), close_time and the optional contracts (a whole number from 1, capped at
-        CONTRACTS_PER_MARKET; absent means CONTRACTS_PER_MARKET). STAY and any missing or unusable field skip the
+        spot_age_s (seconds), close_time and the optional contracts (a whole number from 1, subject to the configured
+        size; absent uses the configured size). STAY and any missing or unusable field skip the
         market with a reason and send nothing. Taker limits use the selected ask plus the optional capped buffer.
         Returns an EntryResult.
         """
@@ -592,7 +593,7 @@ class Trader:
         limit = ask if direction == "UP" else 100 - bid
         if late is not None:
             return self._enter(ticker, direction, limit, _seconds(d.get("spot_age_s")), quote_age, bid, ask,
-                               d.get("close_time"), late.contracts, late=late)
+                               d.get("close_time"), late=late)
         return self.enter(ticker, direction, limit, _seconds(d.get("spot_age_s")),
                           quote_age, bid, ask, d.get("close_time"), contracts)
 
@@ -629,11 +630,12 @@ class Trader:
     def _enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time,
                contracts=None, *, late=None):
         s, now, mode = self.settings, self._now(), self._mode()
-        if contracts is None:
-            contracts = s.contracts
-        elif isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1:
+        if contracts is not None and (isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1):
             return self._skip(ticker, "bad_contracts", mode)
-        contracts = min(contracts, late.contracts if late else s.contracts)
+        size = late.contracts if late else s.contracts
+        percent = size if isinstance(size, risk.BalancePercent) else None
+        if isinstance(size, int):
+            contracts = size if contracts is None else min(contracts, size)
         close_dt = parse_time(close_time)
         ages = (spot_age_s, quote_age_s, best_bid, best_ask)
         problem = self._check_price_and_time(direction, limit_price_cents, ages, close_dt, now, late)
@@ -663,7 +665,9 @@ class Trader:
                     return EntryResult("halted", reason, ticker, cid, mode=mode)
                 return self._skip(ticker, reason, mode)
             return self._enter_live(ticker, direction.upper(), outcome, cid, observed, limit, now,
-                                    ages, contracts, late)
+                                    ages, contracts, late, percent=percent)
+        if percent is not None:
+            return self._skip(ticker, "size_requires_live_balance", mode, size_pct=percent)
         return self._enter_paper(ticker, direction.upper(), outcome, cid, observed, limit, now, close_dt, contracts,
                                  late)
 
@@ -672,14 +676,14 @@ class Trader:
                        (ticker, late.kind if late else "opening"))
 
     def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before,
-                 contracts=None, late=None):
+                 contracts, late=None):
         """A complete trader_orders row (every column), so code that reads a fresh row sees the same keys as a
         row loaded from the database."""
         side, yes_cents = kc.order_leg(outcome, limit)
         return {
             "client_order_id": cid, "ticker": ticker, "direction": direction, "outcome": outcome,
             "book_side": side, "price_cents": limit, "yes_price_cents": yes_cents,
-            "contracts": self.settings.contracts if contracts is None else contracts, "mode": mode,
+            "contracts": contracts, "mode": mode,
             "status": status, "exchange_order_id": None,
             "filled": Decimal(0), "created_at": iso(now), "updated_at": iso(now),
             "expires_at": iso(expires) if expires else None, "close_time": iso(close_dt) if close_dt else None,
@@ -765,7 +769,8 @@ class Trader:
         _log(logging.WARNING, "error", ticker=ticker, reason=reason, action=action, error=exc)
         return EntryResult(status, reason, ticker, cid, "", "live")
 
-    def _enter_live(self, ticker, direction, outcome, cid, observed, limit, now, ages, contracts, late=None):
+    def _enter_live(self, ticker, direction, outcome, cid, observed, limit, now, ages, contracts, late=None,
+                    *, percent=None):
         s = self.settings
         try:
             client = self._get_client()
@@ -801,6 +806,13 @@ class Trader:
             self.halt("unowned_orders", "Kalshi already shows %d order(s) on %s that this database does not know "
                       "about, e.g. %s" % (len(unowned), ticker, unowned[0].get("order_id")))
             return EntryResult("halted", "unowned_orders", ticker, cid, "", "live")
+
+        if percent is not None:
+            sized = percent.contracts_at(balance, limit)
+            if sized < 1:
+                return self._skip(ticker, "size_below_one", "live", size_pct=percent, balance=balance,
+                                  price_cents=limit, contracts=0)
+            contracts = sized if contracts is None else min(contracts, sized)
 
         # Reduce the requested size to what the balance covers, including the taker fee.
         price = Decimal(limit) / 100
@@ -848,7 +860,7 @@ class Trader:
              price_cents=limit, yes_price_cents=row["yes_price_cents"],
              contracts=contracts, status="submitting",
              entry="taker", cap=self._band(late)[1],
-             client_order_id=cid, balance=balance)
+             client_order_id=cid, size_pct=percent, balance=balance)
         blocked = self.blocked()          # the kill switch may have been thrown while the preflight ran
         if blocked:
             self._set_row(row, status="rejected", reconciled_at=iso(self._now()),

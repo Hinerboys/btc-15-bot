@@ -415,7 +415,7 @@ def startup():
                      late.contracts if late.sniper.enabled else "off", late.price_buffer_cents)
             LOG.debug("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
-            LOG.info("trade safety | Early size=%d | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",
+            LOG.info("trade safety | Early size=%s | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",
                      rules.contracts, "on" if rules.kill_switch else "off",
                      rules.daily_loss_limit or "off", rules.deploy_loss_limit or "off")
             LOG.debug("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe(canonical=True).items()))

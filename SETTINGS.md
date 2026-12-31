@@ -13,7 +13,7 @@ Set the canonical name in Railway. An old name still works on its own and is log
 | `BTC_ENTRY_MIN_STRIKE_GAP_USD` | `SPOT_STRIKE_MIN_DISTANCE` | `15` | `35` | Minimum absolute spot-to-strike distance for the opening spot-vs-strike signal. |
 | `BTC_ENTRY_MIN_PRICE_CENTS` | `MIN_ENTRY_CENTS` | `40` | `40` | Inclusive opening ask floor. |
 | `BTC_ENTRY_MAX_PRICE_CENTS` | `MAX_ENTRY_CENTS` | `60` | `70` | Inclusive opening ask ceiling and taker limit cap. |
-| `BTC_ENTRY_CONTRACTS` | `CONTRACTS_PER_MARKET` | `1` | `50` | Requested opening contracts; reduced to what the balance covers. |
+| `BTC_ENTRY_CONTRACTS` | `CONTRACTS_PER_MARKET` | `1` | `50` | Opening size: a whole contract count or a cash percentage such as `5%`. |
 | `BTC_LOCKOUT_START_S` | `LOCKOUT_START_S` | `5` | `5` | First lockout check, seconds after open. |
 | `BTC_LOCKOUT_END_S` | `LOCKOUT_END_S` | `60` | `60` | Last allowed lockout check, seconds after open. |
 | `BTC_LOCKOUT_INTERVAL_S` | `LOCKOUT_INTERVAL_S` | `5` | `2` | Seconds between lockout checks. |
@@ -36,13 +36,15 @@ Set the canonical name in Railway. An old name still works on its own and is log
 
 Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` can submit up to two late orders on the same ticker: one for the 80–90¢ rule or sniper, and one for the opt-in 70–80¢ rule. `BTC_SAFETY_LIVE=1` is still required to send orders. Use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required; orders still use the usual live preflight.
 
+All four contract-size settings accept percentages greater than `0%` and up to `100%`. For example, `BTC_ENTRY_CONTRACTS=5%` with $100 available budgets $5: at a 60¢ limit after buffering, the bot requests 8 contracts, rounding down. It uses available cash on the bot's configured subaccount and exchange shard, not total portfolio value. The existing fee-aware check can reduce the count further. If the percentage buys less than one contract, the bot logs `size_below_one` and skips. Paper mode does not fetch a balance and skips percentage-sized entries; use a fixed count to record paper orders.
+
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
 | `BTC_LATE_PRICE_BUFFER_CENTS` | None | `0` | Not set | Add 0–10 whole cents to the observed ask for any late order, without exceeding that rule's max price. Does not affect opening orders or which asks qualify. |
-| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Sniper size and the fallback size for enabled leader rules. The balance check may reduce each order. |
-| `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Requested size for the 80–90¢ calm rule. |
-| `BTC_LATE_CONTRACTS_70` | None | `0` unless explicitly enabled | Not yet deployed | A positive size enables the 70–80¢ rule; `0` disables it. Buys the leader at the first qualifying snapshot with 90–45 seconds left, without a calm check. |
+| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Sniper size and fallback for enabled leader rules. Use a whole count or a percentage such as `2.5%`. |
+| `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Size for the 80–90¢ calm rule, as a whole count or cash percentage. |
+| `BTC_LATE_CONTRACTS_70` | None | `0` unless explicitly enabled | Not yet deployed | A positive count or cash percentage enables the 70–80¢ rule; `0` disables it. Buys the leader at the first qualifying snapshot with 90–45 seconds left, without a calm check. |
 | `BTC_LATE_LEADER70_ENABLED` | None | Off | Not yet deployed | Set to `on` to enable the 70–80¢ rule using `BTC_LATE_CONTRACTS` when `_70` is unset. An explicit `_70` size takes precedence. |
 | `BTC_LATE_MIN_REST_S` | None | `5` | Not yet deployed | Minimum usable seconds before actual exchange expiry at send time. |
 | `BTC_LATE_LEADER_ENABLED` | None | On | Not yet deployed | Evaluate the first qualifying leader quote in the configured window. |

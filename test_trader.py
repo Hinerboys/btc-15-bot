@@ -162,6 +162,57 @@ def test_late_price_buffer_is_separate_and_capped(tmp_path, caplog, rule, second
     assert f" | cap={cap} |" in order_log
 
 
+@pytest.mark.parametrize("size,balance,expected", [("5%", "97.31", 9), ("100%", "2.50", 4), ("5", "97.31", 5)])
+def test_opening_size_uses_preflight_cash_and_buffered_limit(tmp_path, caplog, size, balance, expected):
+    caplog.set_level(logging.INFO, logger="btc15.trader")
+    rig = Rig(tmp_path, BTC_ENTRY_CONTRACTS=size, BTC_EXECUTION_PRICE_BUFFER_CENTS=2)
+    rig.ex.balances[2] = D(balance)
+    assert enter(rig.t).status == "placed"
+    [create] = rig.ex.creates()
+    assert (create.body["price"], create.body["count"]) == ("0.5000", f"{expected}.00")
+    assert rig.order()["contracts"] == expected
+    reads = rig.ex.calls("GET", "/portfolio/balance")
+    assert len(reads) == 1 and reads[0].params["exchange_index"] == 2
+    order_log = messages(caplog, "order")[0]
+    assert f"contracts={expected} |" in order_log
+    if size.endswith("%"):
+        assert f" | size_pct={size} | balance={D(balance):.4f}" in order_log
+    else:
+        assert "size_pct=" not in order_log
+
+
+@pytest.mark.parametrize("rule,seconds_left,ask,limit,key,balance,expected", [
+    ("leader", 240, 87, 89, "BTC_LATE_CONTRACTS", "26.40", 2),
+    ("leader70", 90, 79, 80, "BTC_LATE_CONTRACTS_70", "23.90", 2),
+    ("sniper", 60, 92, 94, "BTC_LATE_CONTRACTS", "28.00", 2),
+])
+def test_late_percent_uses_each_rules_buffered_limit(tmp_path, rule, seconds_left, ask, limit, key, balance, expected):
+    rig = Rig(tmp_path)
+    rig.ex.balances[2] = D(balance)
+    rig.ex.sleep(T0 + 900 - seconds_left - rig.ex.now)
+    assert late_order(rig, rule=rule, price=ask, **{key: "10%", "BTC_LATE_PRICE_BUFFER_CENTS": "2"}).status == "placed"
+    assert rig.order()["contracts"] == expected
+    assert rig.order()["price_cents"] == limit
+
+
+def test_percent_below_one_skips_without_reserving(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="btc15.trader")
+    rig = Rig(tmp_path, BTC_ENTRY_CONTRACTS="2.5%")
+    rig.ex.balances[2] = D("10")
+    result = enter(rig.t)
+    assert (result.status, result.reason) == ("skipped", "size_below_one")
+    assert "size_pct=2.5% | balance=10.0000 | price_cents=48 | contracts=0" in caplog.text
+    assert not rig.ex.creates() and not rig.sql("SELECT * FROM trader_orders")
+    assert rig.halt_text() is None
+
+
+def test_paper_percent_skips_without_a_balance_request(tmp_path):
+    rig = Rig(tmp_path, live=False, client=False, BTC_ENTRY_CONTRACTS="5%")
+    result = enter(rig.t)
+    assert (result.status, result.reason) == ("skipped", "size_requires_live_balance")
+    assert not rig.sql("SELECT * FROM trader_orders")
+
+
 @pytest.mark.parametrize("with_opening", [False, True])
 def test_distinct_late_slots_reconcile_together_after_restart(tmp_path, caplog, with_opening):
     caplog.set_level(logging.INFO)
@@ -449,7 +500,7 @@ def test_a_new_row_has_every_column_of_the_table(tmp_path):
     else:
         found = rig.sql("PRAGMA table_info(trader_orders)")
     columns = [r["name"] for r in found]
-    row = rig.t._new_row(TICKER, "UP", "yes", "cid", 48, "live", "submitting", rig.t._now(), None, None, None)
+    row = rig.t._new_row(TICKER, "UP", "yes", "cid", 48, "live", "submitting", rig.t._now(), None, None, None, 1)
     assert sorted(row) == sorted(columns)
 
 

@@ -25,6 +25,16 @@ def test_price_buffer_requires_whole_cents_in_range(value):
         late.Settings.from_env({"BTC_LATE_PRICE_BUFFER_CENTS": value})
 
 
+def test_late_percentage_fallback_and_70_opt_in():
+    env = {"BTC_LATE_CONTRACTS": "2.50%"}
+    settings = late.Settings.from_env(env)
+    assert settings.size_for("leader") == settings.size_for("sniper")
+    assert settings.describe()["BTC_LATE_CONTRACTS_80"] == "2.50%"
+    assert not settings.leader70.enabled
+    opted_in = late.Settings.from_env(dict(env, BTC_LATE_LEADER70_ENABLED="on"))
+    assert opted_in.leader70.enabled and opted_in.size_for("leader70") == settings.size_for("sniper")
+
+
 @pytest.mark.parametrize("override,expected", [
     ({}, (12, 0, 12)),
     ({"BTC_LATE_LEADER70_ENABLED": "on"}, (12, 12, 12)),
