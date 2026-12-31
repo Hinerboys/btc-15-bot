@@ -24,6 +24,9 @@ LATE_STRATEGIES = {
     "late_leader_80_90_early": ("leader", (.80, .90, False, (240, 300))),
     "late_leader_80_90_early_calm": ("leader", (.80, .90, True, (240, 300))),
     "late_leader_70_80_calm": ("leader", (.70, .80, True)),
+    "late_leader_70_80_early": ("leader", (.70, .80, False, (240, 300))),
+    "late_leader_70_80_early_calm": ("leader", (.70, .80, True, (240, 300))),
+    "late_leader_70_80_last90": ("leader", (.70, .80, False, (45, 90))),
     "late_trailer_30_45_3min": ("trailer", (180, .30, .45)),
     "late_sniper_gap20_60s": ("sniper", (60, 20.0, .50, .95)),
 }

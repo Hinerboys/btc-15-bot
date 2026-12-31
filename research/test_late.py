@@ -37,6 +37,23 @@ class LateArmTests(unittest.TestCase):
         # Flat spot: calm, so the calm variant buys at the same snapshot.
         self.assertEqual(got["late_leader_80_90_early_calm"]["entry"], early["entry"])
 
+    def test_leader_70_80_early_and_last90_windows(self):
+        # 75c from 620 s (280 s left): early arms buy; last-90 arm waits for its 90-45 s window.
+        got = arms({0: (50030, .60, .62), 620: (50030, .73, .75)})
+        early = got["late_leader_70_80_early"]
+        self.assertEqual((early["direction"], early["simulated_entry"], early["entry"]["seconds_left"]),
+                         ("yes", .75, 280 - .4))
+        self.assertEqual(got["late_leader_70_80_early_calm"]["entry"], early["entry"])
+        last = got["late_leader_70_80_last90"]
+        self.assertEqual((last["simulated_entry"], last["entry"]["seconds_left"]), (.75, 90 - .4))
+        # 75c only from 820 s (80 s left): early arms never trigger; last-90 buys at 80 s left.
+        got = arms({0: (50030, .60, .62), 820: (50030, .73, .75)})
+        self.assertEqual(got["late_leader_70_80_early"]["skip_reason"], "no_trigger")
+        self.assertEqual(got["late_leader_70_80_last90"]["entry"]["seconds_left"], 80 - .4)
+        # 75c only from 860 s (40 s left): after the last-90 window.
+        got = arms({0: (50030, .60, .62), 860: (50030, .73, .75)})
+        self.assertEqual(got["late_leader_70_80_last90"]["skip_reason"], "no_trigger")
+
     def test_leader_first_snapshot_in_window(self):
         # Leader YES at 85c from the start; the window opens at 600 s (300 s left).
         got = arms({0: (50030, .83, .85)})

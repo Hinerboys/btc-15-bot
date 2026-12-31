@@ -156,6 +156,9 @@ of the window start (else `missing_range`; never assumed calm).
 | `late_leader_70_80_calm` | same with leader ask 70-80c |
 | `late_leader_80_90_early` | first snapshot with 300-240 s left where the leader ask is 80-90c |
 | `late_leader_80_90_early_calm` | same, and the 3-min range < $53 |
+| `late_leader_70_80_early` | first snapshot with 300-240 s left where the leader ask is 70-80c |
+| `late_leader_70_80_early_calm` | same, and the 3-min range < $53 |
+| `late_leader_70_80_last90` | first snapshot with 90-45 s left where the leader ask is 70-80c |
 | `late_trailer_30_45_3min` | snapshot nearest 180 s left (+-6 s): trailing side if ask 30-45c |
 | `late_sniper_gap20_60s` | snapshot nearest 60 s left (+-6 s): leader if abs(gap) < $20 and ask 50-95c |
 
