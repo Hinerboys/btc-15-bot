@@ -98,9 +98,12 @@ Set the canonical name in Railway. An old name still works on its own and is log
 
 Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` can submit up to two late orders on the same ticker: one for the 80–90¢ rule or sniper, and one for the opt-in 70–80¢ rule. `BTC_SAFETY_LIVE=1` is still required to send orders. Use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required; orders still use the usual live preflight.
 
+`BTC_LATE_PRICE_BUFFER_CENTS` adds 0–10 whole cents (default `0`) to the selected ask for late orders, capped by the rule's maximum. It does not change ask eligibility or the separate opening buffer, `BTC_EXECUTION_PRICE_BUFFER_CENTS`.
+
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
+| `BTC_LATE_PRICE_BUFFER_CENTS` | None | `0` | Not set | Add 0–10 whole cents to the late taker limit, capped by the rule's maximum. |
 | `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Sniper size and the fallback size for enabled leader rules. The balance check may reduce each order. |
 | `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Requested size for the 80–90¢ calm rule. |
 | `BTC_LATE_CONTRACTS_70` | None | `0` unless explicitly enabled | Not yet deployed | A positive size enables the 70–80¢ rule; `0` disables it. Buys the leader at the first qualifying snapshot with 90–45 seconds left, without a calm check. |
@@ -128,7 +131,7 @@ Both rules pick the side favored by BTC spot versus strike. An exact tie has no 
 
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
-| `BTC_EXECUTION_PRICE_BUFFER_CENTS` | `ENTRY_BUFFER_CENTS` | `0` | `0` | Add to the selected ask for the taker limit, capped by the opening or late rule ceiling. |
+| `BTC_EXECUTION_PRICE_BUFFER_CENTS` | `ENTRY_BUFFER_CENTS` | `0` | `0` | Add to the selected ask for the opening taker limit, capped by the opening price ceiling. |
 | `BTC_SAFETY_LIVE` | `LIVE` | Off | `1` | Only literal `1` permits real orders; otherwise paper or a config error. |
 | `BTC_SAFETY_KILL_SWITCH` | `KILL_SWITCH` | Off | Default | Blocks entries and cancels outstanding orders when enabled. |
 | `BTC_SAFETY_MAX_SPREAD_CENTS` | `MAX_SPREAD_CENTS` | `2` | `2` | Maximum YES book spread for entry. |

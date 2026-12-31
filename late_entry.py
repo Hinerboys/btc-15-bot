@@ -31,6 +31,7 @@ class Settings:
     contracts: int
     contracts_80: int
     contracts_70: int
+    price_buffer_cents: int
     min_rest: int
     leader: Rule
     leader_start: int
@@ -57,6 +58,7 @@ class Settings:
             "BTC_LATE_CONTRACTS": self.contracts,
             "BTC_LATE_CONTRACTS_80": self.contracts_80,
             "BTC_LATE_CONTRACTS_70": self.contracts_70,
+            "BTC_LATE_PRICE_BUFFER_CENTS": self.price_buffer_cents,
             "BTC_LATE_LEADER70_ENABLED": "on" if self.leader70.enabled else "off",
             "BTC_LATE_MIN_REST_S": self.min_rest,
             "BTC_LATE_LEADER_ENABLED": "on" if self.leader.enabled else "off",
@@ -113,7 +115,8 @@ class Settings:
         size = number("CONTRACTS", 10, 1, max_size)
         size_70_default = size if enabled("LEADER70", "0") else 0
         return cls(mode, size, number("CONTRACTS_80", size, 1, max_size),
-                   number("CONTRACTS_70", size_70_default, 0, max_size), number("MIN_REST_S", 5, 1, 600),
+                   number("CONTRACTS_70", size_70_default, 0, max_size),
+                   number("PRICE_BUFFER_CENTS", 0, 0, 10), number("MIN_REST_S", 5, 1, 600),
                    rule("LEADER", 80, 90), start, number("LEADER_END_S_TO_CLOSE", 120, 0, start - 1),
                    window, number("LEADER_MAX_RANGE_USD", 53, Decimal("0.0001"), 1000000, Decimal),
                    number("LEADER_RANGE_MIN_SPOTS", 20, 2, 10000),

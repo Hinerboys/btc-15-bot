@@ -139,6 +139,29 @@ def late_order(rig, direction="UP", *, rule="sniper", price=85, **overrides):
     return rig.t.enter_late(TICKER, at(T0 + 900), verdict, settings)
 
 
+@pytest.mark.parametrize("rule,seconds_left,ask,cap", [
+    ("leader", 240, 87, 90),
+    ("leader70", 90, 79, 80),
+    ("sniper", 60, 92, 93),
+])
+@pytest.mark.parametrize("buffer", [None, 0, 2, 10])
+def test_late_price_buffer_is_separate_and_capped(tmp_path, caplog, rule, seconds_left, ask, cap, buffer):
+    caplog.set_level(logging.INFO, logger="btc15.trader")
+    rig = Rig(tmp_path, ENTRY_BUFFER_CENTS=1)
+    rig.ex.sleep(T0 + 900 - seconds_left - rig.ex.now)
+    settings = {"BTC_LATE_CONTRACTS_70": "1", "BTC_LATE_SNIPER_MAX_PRICE_CENTS": "93"}
+    if buffer is not None:
+        settings["BTC_LATE_PRICE_BUFFER_CENTS"] = str(buffer)
+    assert late_order(rig, rule=rule, price=ask, **settings).status == "placed"
+    expected = min(ask + (buffer or 0), cap)
+    [create] = rig.ex.creates()
+    assert create.body["price"] == f"{D(expected) / 100:.4f}"
+    assert rig.order()["price_cents"] == expected
+    order_log = messages(caplog, "order")[0]
+    assert f"observed_ask_cents={ask} | buffer={buffer or 0} | price_cents={expected} |" in order_log
+    assert f" | cap={cap} |" in order_log
+
+
 @pytest.mark.parametrize("with_opening", [False, True])
 def test_distinct_late_slots_reconcile_together_after_restart(tmp_path, caplog, with_opening):
     caplog.set_level(logging.INFO)
@@ -221,7 +244,7 @@ def test_opening_and_late_orders_share_cash_reconciliation(tmp_path, direction, 
     rig.ex.set_book(TICKER, [("0.10", "20")], [("0.10", "20")])
     if timeout:
         rig.ex.inject("POST", "/portfolio/events/orders", "timeout_after")
-    entry = late_order(rig, direction)
+    entry = late_order(rig, direction, BTC_LATE_PRICE_BUFFER_CENTS="2")
     assert (entry.status, entry.client_order_id) == ("unknown" if timeout else "placed", "b15L:" + TICKER)
     assert rig.ex.creates()[-1].body["expiration_time"] == int(T0 + 870)
     assert late_order(rig, "DOWN" if direction == "UP" else "UP").reason == "already_attempted"

@@ -415,7 +415,7 @@ def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(ca
 def test_startup_logs_effective_late_settings(monkeypatch, caplog):
     settings = {
         "BTC_LATE_MODE": "on", "BTC_LATE_CONTRACTS": "12", "BTC_LATE_MIN_REST_S": "7",
-        "BTC_LATE_CONTRACTS_80": "9", "BTC_LATE_CONTRACTS_70": "8",
+        "BTC_LATE_CONTRACTS_80": "9", "BTC_LATE_CONTRACTS_70": "8", "BTC_LATE_PRICE_BUFFER_CENTS": "2",
         "BTC_LATE_LEADER_ENABLED": "0", "BTC_LATE_LEADER_START_S_TO_CLOSE": "280",
         "BTC_LATE_LEADER_END_S_TO_CLOSE": "130", "BTC_LATE_LEADER_MIN_PRICE_CENTS": "78",
         "BTC_LATE_LEADER_MAX_PRICE_CENTS": "91", "BTC_LATE_LEADER_RANGE_WINDOW_S": "175",
@@ -432,7 +432,8 @@ def test_startup_logs_effective_late_settings(monkeypatch, caplog):
     [line] = [message for message in caplog.messages if message.startswith("trade late rules |")]
     assert dict(field.split("=", 1) for field in line.split(" | ")[1:]) == dict(
         settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on", BTC_LATE_LEADER70_ENABLED="on")
-    assert "trade late setup | BTC_LATE_MODE=on | Late 80=off | Late 70=8 | Sniper=12" in caplog.messages
+    assert ("trade late setup | BTC_LATE_MODE=on | Late 80=off | Late 70=8 | Sniper=12 | "
+            "BTC_LATE_PRICE_BUFFER_CENTS=2") in caplog.messages
     assert all("BTC_LATE_SNIPER_MIN_PRICE_CENTS" not in r.message
                for r in caplog.records if r.levelno == logging.INFO)
 

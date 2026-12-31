@@ -290,6 +290,7 @@ class LateOrder:
     min_rest: int
     kind: str
     rule: str
+    price_buffer_cents: int
 
 
 class LateSendBlocked(Exception):
@@ -559,7 +560,7 @@ class Trader:
                         close_time=close)
         size = settings.size_for(verdict.rule)
         late = LateOrder(rule.low, rule.high, size, settings.min_rest,
-                         "late70" if verdict.rule == "leader70" else "late", verdict.rule)
+                         "late70" if verdict.rule == "leader70" else "late", verdict.rule, settings.price_buffer_cents)
         try:
             return self._enter_decision(ticker, decision, late=late)
         except Exception as exc:
@@ -641,7 +642,8 @@ class Trader:
         if problem:
             return self._entry_skip(ticker, problem, mode, direction, limit_price_cents, best_bid, best_ask, late)
         outcome, observed = risk.outcome_for(direction), risk.as_cents(limit_price_cents)
-        limit = min(observed + s.entry_buffer_cents, self._band(late)[1])
+        buffer = late.price_buffer_cents if late else s.entry_buffer_cents
+        limit = min(observed + buffer, self._band(late)[1])
         try:
             cid = risk.client_order_id(ticker, outcome, entry_kind=late.kind if late else "opening")
         except ValueError:
@@ -751,7 +753,8 @@ class Trader:
         if not self._insert(row):
             return self._skip(ticker, "already_attempted", "paper")
         _log(logging.INFO, "paper", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             observed_ask_cents=observed, price_cents=limit, contracts=contracts, entry="taker", cap=self._band(late)[1],
+             observed_ask_cents=observed, buffer=late.price_buffer_cents if late else None,
+             price_cents=limit, contracts=contracts, entry="taker", cap=self._band(late)[1],
              client_order_id=cid)
         return EntryResult("paper", "", ticker, cid, "", "paper")
 
@@ -841,7 +844,8 @@ class Trader:
                       self._live_open_problem(ticker) or "entry_reservation_changed")
             return self._skip(ticker, reason, "live")
         _log(logging.INFO, "order", ticker=ticker, direction=direction, outcome=outcome, side=row["book_side"],
-             observed_ask_cents=observed, price_cents=limit, yes_price_cents=row["yes_price_cents"],
+             observed_ask_cents=observed, buffer=late.price_buffer_cents if late else None,
+             price_cents=limit, yes_price_cents=row["yes_price_cents"],
              contracts=contracts, status="submitting",
              entry="taker", cap=self._band(late)[1],
              client_order_id=cid, balance=balance)

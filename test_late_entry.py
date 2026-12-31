@@ -19,6 +19,12 @@ def evaluator(**values):
     return late.Evaluator(late.Settings.from_env({"BTC_LATE_MODE": "shadow", **values}))
 
 
+@pytest.mark.parametrize("value", ["-1", "11", "2.5"])
+def test_price_buffer_requires_whole_cents_in_range(value):
+    with pytest.raises(ValueError, match="BTC_LATE_PRICE_BUFFER_CENTS must be between 0 and 10"):
+        late.Settings.from_env({"BTC_LATE_PRICE_BUFFER_CENTS": value})
+
+
 @pytest.mark.parametrize("override,expected", [
     ({}, (12, 0, 12)),
     ({"BTC_LATE_LEADER70_ENABLED": "on"}, (12, 12, 12)),

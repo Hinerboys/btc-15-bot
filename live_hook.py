@@ -408,10 +408,11 @@ def startup():
         except ValueError as exc:
             LOG.error("trade late rules | invalid settings: %s; late entry disabled", _clean(exc))
         else:
-            LOG.info("trade late setup | BTC_LATE_MODE=%s | Late 80=%s | Late 70=%s | Sniper=%s", late.mode,
+            LOG.info("trade late setup | BTC_LATE_MODE=%s | Late 80=%s | Late 70=%s | Sniper=%s | "
+                     "BTC_LATE_PRICE_BUFFER_CENTS=%d", late.mode,
                      late.contracts_80 if late.leader.enabled else "off",
                      late.contracts_70 if late.leader70.enabled else "off",
-                     late.contracts if late.sniper.enabled else "off")
+                     late.contracts if late.sniper.enabled else "off", late.price_buffer_cents)
             LOG.debug("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
             LOG.info("trade safety | Early size=%d | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",
