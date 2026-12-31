@@ -179,13 +179,19 @@ def test_distinct_late_slots_reconcile_together_after_restart(tmp_path, caplog, 
     pnl = {key: D(value) for key, value in restarted.status()["pnl_today_live_by_entry"].items()}
     assert pnl == {"opening": D("0.51") if with_opening else D(0), "late": D("0.43"), "late70": D("-3.03")}
     assert rig.ex.balances[2] == 20 + sum(pnl.values())
-    assert "80/sniper trades=1 pnl=+0.43 | 70 trades=1 pnl=-3.03" in caplog.text
+    assert "Late 80 | 1 trades | W/L 1/0 (100.0%) | P&L +$0.43 | 3 contracts filled" in caplog.text
+    assert "Late 70 | 1 trades | W/L 0/1 (0.0%) | P&L -$3.03 | 4 contracts filled" in caplog.text
+    assert sum("All-time" in line for line in messages(caplog, "totals")) == 1
 
 
-def test_migration_replaces_current_slot_constraint_and_preserves_existing_late_order(tmp_path):
+@pytest.mark.parametrize("old_slots", [False, True])
+def test_migration_preserves_existing_late_order_and_adds_attribution(tmp_path, old_slots):
     rig = Rig(tmp_path)
     rig.sql("DROP TABLE trader_orders")
-    rig.sql(tr.SCHEMA[0].replace(tr.ENTRY_KIND_CHECK, "CHECK (entry_kind IN ('opening', 'late'))"))
+    schema = tr.SCHEMA[0].replace(",\n        late_rule TEXT", "")
+    if old_slots:
+        schema = schema.replace(tr.ENTRY_KIND_CHECK, "CHECK (entry_kind IN ('opening', 'late'))")
+    rig.sql(schema)
     rig.sql("CREATE UNIQUE INDEX trader_order_slot ON trader_orders (ticker, entry_kind)")
     rig.seed(ticker=TICKER, mode="paper", status="paper", reconciled=T0)
     rig.sql("UPDATE trader_orders SET entry_kind = 'late', client_order_id = ?",
@@ -195,9 +201,9 @@ def test_migration_replaces_current_slot_constraint_and_preserves_existing_late_
     assert late_order(rig, rule="leader70", price=75, BTC_LATE_CONTRACTS_70="4").status == "paper"
     with rig.trader()._db():
         pass
-    assert rig.sql("SELECT entry_kind, client_order_id FROM trader_orders ORDER BY entry_kind") == [
-        {"entry_kind": "late", "client_order_id": "b15L:" + TICKER},
-        {"entry_kind": "late70", "client_order_id": "b15L70:" + TICKER},
+    assert rig.sql("SELECT entry_kind, late_rule, client_order_id FROM trader_orders ORDER BY entry_kind") == [
+        {"entry_kind": "late", "late_rule": None, "client_order_id": "b15L:" + TICKER},
+        {"entry_kind": "late70", "late_rule": "leader70", "client_order_id": "b15L70:" + TICKER},
     ]
 
 
@@ -933,6 +939,48 @@ def test_daily_loss_limit_counts_todays_new_york_losses_only(tmp_path):
     assert enter(rig.t).status == "placed"
 
 
+def test_deploy_loss_limit_nets_wins_and_losses(tmp_path, caplog):
+    rig = Rig(tmp_path, BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD="200")
+    started = rig.ex.now
+    rig.seed(pnl="-1000", reconciled=started - 1)
+    rig.seed(pnl="400", reconciled=started)
+    rig.seed(pnl="-200", reconciled=started)
+    rig.seed(pnl="-1000", mode="paper", reconciled=started)
+    with caplog.at_level(logging.INFO):
+        rig.t.log_totals()
+    assert "Deploy | net +$200.00 | room $400.00 | limit $200.00" in caplog.text
+    assert enter(rig.t).status == "placed"
+
+
+def test_deploy_loss_limit_latches_for_all_entries_and_clears_on_restart(tmp_path, caplog):
+    config = {"BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD": "200"}
+    rig = Rig(tmp_path, **config)
+    rig.seed(pnl="-200", reconciled=rig.ex.now)
+    rig.ex.sleep(T0 + 810 - rig.ex.now)
+    assert enter(rig.t).reason == "deploy_loss_limit"
+    assert late_order(rig, rule="leader70", price=75, BTC_LATE_CONTRACTS_70="4").reason == "deploy_loss_limit"
+    rig.seed(pnl="400", reconciled=rig.ex.now)
+    assert late_order(rig).reason == "deploy_loss_limit"
+    assert rig.halt_text() is None and not rig.ex.creates()
+    assert caplog.text.count("live entries blocked until restart") == 1
+    rig.ex.sleep(1)
+    rig.t = rig.trader(**config)
+    assert late_order(rig, rule="leader70", price=75, BTC_LATE_CONTRACTS_70="4").status == "placed"
+
+
+def test_settlement_latches_deploy_loss_before_the_next_entry(tmp_path, caplog):
+    rig = Rig(tmp_path, BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD="0.48")
+    order = enter(rig.t)
+    rig.ex.fill(order.order_id)
+    rig.ex.sleep(905)
+    rig.ex.settle(TICKER, "no")
+    with caplog.at_level(logging.INFO):
+        assert rig.t.manage()["reconciled"] == 1
+    assert "Deploy | net -$0.48 | room $0.00 | limit $0.48 | blocked until restart" in caplog.text
+    assert enter(rig.t, NEXT_TICKER).reason == "deploy_loss_limit"
+    assert rig.halt_text() is None
+
+
 def test_consecutive_loss_limit_halts_until_resumed(tmp_path):
     rig = Rig(tmp_path, MAX_CONSECUTIVE_LOSSES=2)
     rig.seed(pnl="-0.48", reconciled=T0 - 3000)
@@ -964,7 +1012,7 @@ def test_nothing_to_manage_means_no_client_and_no_network(tmp_path):
 
 
 def test_an_unfilled_order_is_cancelled_after_the_ttl_and_reconciled(tmp_path, caplog):
-    caplog.set_level(logging.INFO, logger="btc15.trader")
+    caplog.set_level(logging.DEBUG, logger="btc15.trader")
     rig = Rig(tmp_path)
     rig.ex.honor_expiration = False
     res = enter(rig.t)
@@ -1197,8 +1245,8 @@ def test_a_filled_order_is_settled_and_reconciled_against_the_balance(tmp_path, 
     assert "outcome=%s" % ("WIN" if payout else "LOSS") in trade_result
     assert "pnl=%s$%.2f" % ("+" if D(pnl) >= 0 else "-", abs(D(pnl))) in trade_result
     assert "fees=$%.2f" % D(fee) in trade_result
-    [totals] = messages(caplog, "totals")
-    assert "live trades 1 | filled contracts 1 | wins %d | losses %d | win rate %s" % (
+    totals = messages(caplog, "totals")[0]
+    assert "All-time | 1 trades | W/L %d/%d (%s)" % (
         payout, 1 - payout, "100.0%" if payout else "0.0%") in totals
     assert caplog.records.index(next(r for r in caplog.records if r.getMessage() == totals)) == (
         caplog.records.index(next(r for r in caplog.records if r.getMessage() == trade_result)) + 1)
@@ -1223,12 +1271,11 @@ def test_totals_exclude_unfilled_paper_and_unreconciled_and_disclose_incomplete(
     rig.sql("UPDATE trader_orders SET result = ?, fees = ? WHERE client_order_id = ?", ("yes", "0.02", "seed-1"))
     rig.sql("UPDATE trader_orders SET result = ?, fees = ? WHERE client_order_id = ?", ("no", "0.01", "seed-2"))
     rig.t.log_totals()
-    assert messages(caplog, "totals") == [
-        "trade totals | live trades 2 | filled contracts 2 | wins 1 | losses 1 | win rate 50.0% | "
-        "pnl +$0.02 | fees $0.03 | incomplete 1 | sizes 1x:3 2x:0 3x:0 4x:0 5x:0 other:0"]
+    assert messages(caplog, "totals")[0] == (
+        "trade totals | All-time | 2 trades | W/L 1/1 (50.0%) | P&L +$0.02 | 4 contracts filled | 1 incomplete")
 
 
-def test_size_counts_include_partial_and_incomplete_reconciled_live_fills_only(tmp_path, caplog):
+def test_contract_totals_include_fractional_and_incomplete_live_fills(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     rig = Rig(tmp_path)
     for filled in (1, 2, 3, 4, 5, 5, "1.5", 6):
@@ -1237,9 +1284,23 @@ def test_size_counts_include_partial_and_incomplete_reconciled_live_fills_only(t
     rig.seed(filled=5, mode="paper", reconciled=T0)
     rig.seed(filled=5, reconciled=None)
     rig.t.log_totals()
-    [line] = messages(caplog, "totals")
-    assert "incomplete 8" in line
-    assert "sizes 1x:1 2x:1 3x:1 4x:1 5x:2 other:2" in line
+    assert "32.5 contracts filled | 8 incomplete" in messages(caplog, "totals")[0]
+
+
+def test_totals_split_legacy_late_orders_without_guessing(tmp_path, caplog):
+    rig = Rig(tmp_path)
+    for i, (kind, rule) in enumerate((("opening", None), ("late", "leader"), ("late70", None),
+                                     ("late", "sniper"), ("late", None)), 1):
+        rig.seed(filled=i, pnl=str(i), reconciled=T0)
+        rig.sql("UPDATE trader_orders SET entry_kind = ?, late_rule = ?, fees = 0, result = 'yes' "
+                "WHERE client_order_id = ?", (kind, rule, f"seed-{i}"))
+    with caplog.at_level(logging.INFO):
+        rig.t.log_totals()
+    assert messages(caplog, "totals") == [
+        f"trade totals | {label} | {count} trades | W/L {count}/0 (100.0%) | P&L +${pnl}.00 | {pnl} contracts filled"
+        for label, count, pnl in [("All-time", 5, 15), ("Early", 1, 1), ("Late 80", 1, 2), ("Late 70", 1, 3),
+                                  ("Sniper", 1, 4), ("Late 80/sniper (pre-split)", 1, 5)]
+    ]
 
 
 def test_totals_read_failure_does_not_change_reconciliation(tmp_path, monkeypatch, caplog):
@@ -1313,10 +1374,10 @@ def test_sized_live_order_result_and_totals_use_actual_fills(tmp_path, caplog, f
     assert "price=48c" in line and "filled=%s" % fill_count in line
     assert "outcome=%s" % expected_outcome in line
     assert "pnl=%s$%.2f" % ("+" if D(expected_pnl) >= 0 else "-", abs(D(expected_pnl))) in line
-    [totals] = messages(caplog, "totals")
-    assert "live trades 1 | filled contracts %d" % fill_count in totals
-    assert ("2x:1" if fill_count == 2 else "5x:1") in totals
-    assert "fees $0.02" in totals
+    totals = messages(caplog, "totals")[0]
+    assert "All-time | 1 trades" in totals
+    assert "%d contracts filled" % fill_count in totals
+    assert "sizes" not in totals
     assert rig.t.blocked() is None
 
 

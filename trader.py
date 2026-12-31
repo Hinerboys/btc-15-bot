@@ -33,7 +33,7 @@ from typing import Optional
 
 import kalshi_client as kc
 import risk
-from log_config import configure_logging
+from log_config import PROCESS_STARTED_AT, configure_logging
 from settings_env import Environment
 
 LOG = logging.getLogger("btc15.trader")
@@ -54,6 +54,7 @@ _TS = "%Y-%m-%dT%H:%M:%S.%fZ"
 ENTRY_KINDS = ("opening", "late", "late70")
 ENTRY_KIND_CHECK = f"CONSTRAINT trader_entry_kind_slots CHECK (entry_kind IN {ENTRY_KINDS})"
 ENTRY_KIND_COLUMN = f"TEXT NOT NULL DEFAULT 'opening' {ENTRY_KIND_CHECK}"
+TOTAL_LABELS = ("Early", "Late 80", "Late 70", "Sniper", "Late 80/sniper (pre-split)")
 
 SCHEMA = (
     f"""CREATE TABLE IF NOT EXISTS trader_orders (
@@ -85,7 +86,8 @@ SCHEMA = (
         cancel_requested_at TEXT,
         mismatch_since TEXT,
         mismatch_kind TEXT,
-        entry_kind {ENTRY_KIND_COLUMN}
+        entry_kind {ENTRY_KIND_COLUMN},
+        late_rule TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS trader_fills (
         fill_id TEXT PRIMARY KEY,
@@ -112,6 +114,7 @@ SCHEMA = (
 COLUMNS_ADDED_LATER = (
     ("trader_orders", "mismatch_kind", "TEXT"),
     ("trader_orders", "entry_kind", ENTRY_KIND_COLUMN),
+    ("trader_orders", "late_rule", "TEXT"),
 )
 
 
@@ -189,6 +192,10 @@ def _has_exposure(order):
 
 def _clean(value):
     return str(value).replace("\n", " ").replace("|", "/")[:200]
+
+
+def _money(value):
+    return f"{'-' if value < 0 else '+'}${abs(value):.2f}"
 
 
 def _log(level, event, **fields):
@@ -282,6 +289,7 @@ class LateOrder:
     contracts: int
     min_rest: int
     kind: str
+    rule: str
 
 
 class LateSendBlocked(Exception):
@@ -320,11 +328,14 @@ class EntryResult:
 # ---- trader ---------------------------------------------------------------------------------------------
 
 class Trader:
-    def __init__(self, settings=None, *, connect=None, client_factory=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, settings=None, *, connect=None, client_factory=None, clock=None, sleep=time.sleep):
         self.settings = settings or risk.Settings.from_env()
         self._connect = connect or _default_connect
         self._client_factory = client_factory or _default_client
-        self._clock, self._sleep = clock, sleep
+        self._clock, self._sleep = time.time if clock is None else clock, sleep
+        self._deploy_started_at = (datetime.fromtimestamp(PROCESS_STARTED_AT, timezone.utc)
+                                   if clock is None else self._now())
+        self._deploy_loss_blocked = False
         self._client = None
         self._ready = False
         self._errors = {}
@@ -548,7 +559,7 @@ class Trader:
                         close_time=close)
         size = settings.size_for(verdict.rule)
         late = LateOrder(rule.low, rule.high, size, settings.min_rest,
-                         "late70" if verdict.rule == "leader70" else "late")
+                         "late70" if verdict.rule == "leader70" else "late", verdict.rule)
         try:
             return self._enter_decision(ticker, decision, late=late)
         except Exception as exc:
@@ -674,6 +685,7 @@ class Trader:
             "pnl": None, "reconciled_at": None, "error": None, "cancel_attempts": 0,
             "cancel_requested_at": None, "mismatch_since": None, "mismatch_kind": None,
             "entry_kind": late.kind if late else "opening",
+            "late_rule": late.rule if late else None,
         }
 
     @staticmethod
@@ -692,12 +704,27 @@ class Trader:
         open_rows = self._q("SELECT ticker, status FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL")
         return self._open_problem(((r["ticker"], r["status"]) for r in open_rows), ticker)
 
+    def _deploy_pnl(self):
+        rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
+                       "AND reconciled_at >= %s", (iso(self._deploy_started_at),))
+        return sum((num(row["pnl"]) for row in rows), Decimal(0))
+
+    def _check_deploy_loss(self, pnl):
+        limit = self.settings.deploy_loss_limit
+        if not self._deploy_loss_blocked and risk.daily_loss_hit(limit, pnl):
+            self._deploy_loss_blocked = True
+            LOG.warning("trade deploy loss limit | net=-$%.2f | limit=$%.2f | live entries blocked until restart",
+                        -pnl, limit)
+        return self._deploy_loss_blocked
+
     def _live_gate(self, now, ticker):
         """(status, reason) when a live entry must wait, else None: one market at a time, then loss limits."""
+        s = self.settings
+        if self._deploy_loss_blocked or (s.deploy_loss_limit is not None and self._check_deploy_loss(self._deploy_pnl())):
+            return "skipped", "deploy_loss_limit"
         problem = self._live_open_problem(ticker)
         if problem:
             return "skipped", problem
-        s = self.settings
         if s.daily_loss_limit is not None:
             rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
                            "AND reconciled_at >= %s", (iso(risk.et_day_start(now)),))
@@ -1276,8 +1303,15 @@ class Trader:
             for row in rows:
                 cid = row["client_order_id"]
                 self._write_finish(db, row, fills[cid], now, **totals.get(cid, {}), issue=issue)
+        settled = False
         for row in rows:
-            self._log_finish(row, summary, **totals.get(row["client_order_id"], {}), balance=balance, issue=issue)
+            settled |= self._log_finish(row, summary, **totals.get(row["client_order_id"], {}),
+                                        balance=balance, issue=issue)
+        if settled:
+            try:
+                self.log_totals()
+            except Exception:
+                LOG.exception("trade error | result logging failed | ticker=%s", _clean(rows[0]["ticker"]))
 
     def _write_finish(self, db, row, fills, now, *, result=None, cost=None, fees=None, payout=None, pnl=None,
                       issue=None):
@@ -1298,20 +1332,18 @@ class Trader:
     def _log_finish(self, row, summary, *, result=None, cost=None, fees=None, payout=None, pnl=None,
                     balance=None, issue=None):
         summary["reconciled"] += 1
-        _log(logging.ERROR if issue else logging.INFO, "reconcile", ticker=row["ticker"], status=row["status"],
+        _log(logging.ERROR if issue else logging.DEBUG, "reconcile", ticker=row["ticker"], status=row["status"],
              outcome=row["outcome"], filled=row["filled"], result=result, cost=cost, fees=fees, payout=payout,
              pnl=pnl, balance=balance, issue=issue, client_order_id=row["client_order_id"])
-        try:
-            if num(row["filled"]) and result in ("yes", "no") and all(
-                    value is not None for value in (cost, fees, payout, pnl)):
-                _log(logging.INFO, "result", ticker=row["ticker"], mode=row["mode"], side=row["direction"],
-                     price="%sc" % format((cost / num(row["filled"]) * 100).normalize(), "f"),
-                     filled=row["filled"], outcome="WIN" if result == row["outcome"] else "LOSS",
-                     pnl="%s$%.2f" % ("+" if pnl >= 0 else "-", abs(pnl)), fees="$%.2f" % fees,
-                     kind=row["entry_kind"])
-                self.log_totals()
-        except Exception:
-            LOG.exception("trade error | result logging failed | ticker=%s", _clean(row["ticker"]))
+        if num(row["filled"]) and result in ("yes", "no") and all(
+                value is not None for value in (cost, fees, payout, pnl)):
+            _log(logging.INFO, "result", ticker=row["ticker"], mode=row["mode"], side=row["direction"],
+                 price="%sc" % format((cost / num(row["filled"]) * 100).normalize(), "f"),
+                 filled=row["filled"], outcome="WIN" if result == row["outcome"] else "LOSS",
+                 pnl="%s$%.2f" % ("+" if pnl >= 0 else "-", abs(pnl)), fees="$%.2f" % fees,
+                 kind=row["late_rule"] or row["entry_kind"])
+            return True
+        return False
 
     def log_totals(self):
         """Log settled live fills without initializing or modifying the database."""
@@ -1321,46 +1353,38 @@ class Trader:
             cur = conn.cursor()
             try:
                 cur.execute("""SELECT
-                    COUNT(*), COALESCE(SUM(complete), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 AND result = outcome THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN pnl ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN fees ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN filled ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN filled = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN filled = 2 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN filled = 3 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN filled = 4 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN filled = 5 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 AND is_late = 1 THEN pnl ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN is_late ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 AND is_late70 = 1 THEN pnl ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN is_late70 ELSE 0 END), 0)
-                    FROM (SELECT result, outcome, pnl, fees, filled,
-                                 CASE WHEN substr(client_order_id, 1, 5) = 'b15L:'
-                                           OR substr(client_order_id, 1, 7) = 'b15L70:' THEN 1 ELSE 0 END AS is_late,
-                                 CASE WHEN substr(client_order_id, 1, 7) = 'b15L70:' THEN 1 ELSE 0 END AS is_late70,
-                                 CASE WHEN result IN ('yes', 'no') AND outcome IN ('yes', 'no')
-                                           AND pnl IS NOT NULL AND fees IS NOT NULL
+                    CASE WHEN entry_kind = 'opening' THEN 0 WHEN entry_kind = 'late70' THEN 2
+                         WHEN late_rule = 'leader' THEN 1 WHEN late_rule = 'sniper' THEN 3 ELSE 4 END,
+                    SUM(complete), SUM(CASE WHEN complete = 1 AND result = outcome THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN complete = 1 THEN pnl ELSE 0 END), SUM(filled),
+                    SUM(CASE WHEN complete = 0 AND reconciled_at IS NOT NULL THEN 1 ELSE 0 END)
+                    FROM (SELECT entry_kind, late_rule, result, outcome, pnl, filled, reconciled_at,
+                                 CASE WHEN reconciled_at IS NOT NULL AND result IN ('yes', 'no')
+                                           AND outcome IN ('yes', 'no') AND pnl IS NOT NULL AND fees IS NOT NULL
                                       THEN 1 ELSE 0 END AS complete
-                          FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NOT NULL AND filled > 0) settled""")
-                total, count, wins, pnl, fees, filled, *sizes, late_pnl, late_count, late70_pnl, late70_count = cur.fetchone()
+                          FROM trader_orders WHERE mode = 'live' AND filled > 0) orders
+                    GROUP BY 1""")
+                stats = {group: (count, wins, num(pnl), num(filled), incomplete)
+                         for group, count, wins, pnl, filled, incomplete in cur.fetchall()}
             finally:
                 cur.close()
-            pnl, fees = Decimal(str(pnl)), Decimal(str(fees))
-            rate = "N/A" if not count else "%.1f%%" % (100 * wins / count)
-            LOG.info("trade totals | live trades %d | filled contracts %s | wins %d | losses %d | win rate %s | "
-                     "pnl %s$%.2f | fees $%.2f%s | sizes 1x:%d 2x:%d 3x:%d 4x:%d 5x:%d other:%d",
-                     count, format(Decimal(str(filled)).normalize(), "f"), wins, count - wins, rate,
-                     "+" if pnl >= 0 else "-", abs(pnl), fees,
-                     " | incomplete %d" % (total - count) if total != count else "",
-                     *sizes, total - sum(sizes))
-            late_pnl = Decimal(str(late_pnl))
-            LOG.info("trade totals by entry | opening trades=%d pnl=%+.2f | late trades=%d pnl=%+.2f",
-                     count - late_count, pnl - late_pnl, late_count, late_pnl)
-            if late70_count:
-                late70_pnl = Decimal(str(late70_pnl))
-                LOG.info("trade late totals by slot | 80/sniper trades=%d pnl=%+.2f | 70 trades=%d pnl=%+.2f",
-                         late_count - late70_count, late_pnl - late70_pnl, late70_count, late70_pnl)
+            deploy = None
+            limit = self.settings.deploy_loss_limit
+            if limit is not None:
+                pnl = self._deploy_pnl()
+                blocked = self._check_deploy_loss(pnl)
+                room = 0 if blocked else max(0, limit + pnl)
+                deploy = f"Deploy | net {_money(pnl)} | room ${room:.2f} | limit ${limit:.2f}"
+                if blocked:
+                    deploy += " | blocked until restart"
+            empty = (0, 0, Decimal(0), Decimal(0), 0)
+            total = tuple(map(sum, zip(empty, *stats.values())))
+            self._log_total_row("All-time", total)
+            for group, label in enumerate(TOTAL_LABELS):
+                if group < 4 or group in stats:
+                    self._log_total_row(label, stats.get(group, empty))
+            if deploy:
+                LOG.info("trade totals | %s", deploy)
         except Exception as exc:
             LOG.error("trade totals | unavailable | %s", type(exc).__name__)
         finally:
@@ -1369,6 +1393,18 @@ class Trader:
                     conn.close()
                 except Exception:
                     LOG.exception("trade totals | connection close failed")
+
+    @staticmethod
+    def _log_total_row(label, stats):
+        count, wins, pnl, filled, incomplete = stats
+        rate = "%.1f%%" % (100 * wins / count) if count else "N/A"
+        suffix = f" | {incomplete} incomplete" if incomplete else ""
+        LOG.info("trade totals | %s | %d trades | W/L %d/%d (%s) | P&L %s | %s contracts filled%s",
+                 label, count, wins, count - wins, rate, _money(pnl), format(filled.normalize(), "f"), suffix)
+
+    def initialize(self):
+        with self._db():
+            pass
 
     # ---- status
 

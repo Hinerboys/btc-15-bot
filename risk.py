@@ -35,6 +35,7 @@ _ENV_FIELDS = {
     "order_ttl_s": "ORDER_TTL_S",
     "cancel_before_close_s": "CANCEL_BEFORE_CLOSE_S",
     "daily_loss_limit": "DAILY_LOSS_LIMIT",
+    "deploy_loss_limit": "BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD",
     "max_consecutive_losses": "MAX_CONSECUTIVE_LOSSES",
     "balance_tolerance_cents": "BALANCE_TOLERANCE_CENTS",
     "max_api_errors": "MAX_API_ERRORS",
@@ -59,6 +60,7 @@ class Settings:
     order_ttl_s: float = 45.0
     cancel_before_close_s: float = 30.0
     daily_loss_limit: Optional[Decimal] = None
+    deploy_loss_limit: Optional[Decimal] = None
     max_consecutive_losses: Optional[int] = None
     balance_tolerance_cents: int = 5
     max_api_errors: int = 3
@@ -102,10 +104,11 @@ class Settings:
         if kalshi_env not in kc.HOSTS:
             raise ValueError("KALSHI_ENV must be prod or demo, got %r" % kalshi_env)
 
-        loss_text = (raw("DAILY_LOSS_LIMIT") or "").lower()
-        loss_limit = None
-        if loss_text not in _OFF:
-            loss_limit = number("DAILY_LOSS_LIMIT", None, Decimal, Decimal("0.01"), Decimal("1000000"))
+        def loss_limit(name):
+            if (raw(name) or "").lower() in _OFF:
+                return None
+            return number(name, None, Decimal, Decimal("0.01"), Decimal("1000000"))
+
         streak_text = (raw("MAX_CONSECUTIVE_LOSSES") or "").lower()
         streak = None
         if streak_text not in _OFF:
@@ -131,7 +134,8 @@ class Settings:
             max_quote_age_s=number("MAX_QUOTE_AGE_S", d.max_quote_age_s, float, 0.0, 3600.0),
             order_ttl_s=number("ORDER_TTL_S", d.order_ttl_s, float, 5.0, 600.0),
             cancel_before_close_s=number("CANCEL_BEFORE_CLOSE_S", d.cancel_before_close_s, float, 5.0, 600.0),
-            daily_loss_limit=loss_limit,
+            daily_loss_limit=loss_limit("DAILY_LOSS_LIMIT"),
+            deploy_loss_limit=loss_limit("BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD"),
             max_consecutive_losses=streak,
             balance_tolerance_cents=number("BALANCE_TOLERANCE_CENTS", d.balance_tolerance_cents, int, 0, 10000),
             max_api_errors=number("MAX_API_ERRORS", d.max_api_errors, int, 1, 100),
@@ -146,9 +150,11 @@ class Settings:
     def describe(self, *, canonical=False):
         """Plain dict for status output (contains no secrets)."""
         out = {k: getattr(self, k) for k in self.__dataclass_fields__}
-        out["daily_loss_limit"] = None if self.daily_loss_limit is None else str(self.daily_loss_limit)
+        for key in ("daily_loss_limit", "deploy_loss_limit"):
+            if out[key] is not None:
+                out[key] = str(out[key])
         if canonical:
-            return {ALIASES[_ENV_FIELDS[k]]: ("1" if v else "0") if k == "live" else
+            return {ALIASES.get(_ENV_FIELDS[k], _ENV_FIELDS[k]): ("1" if v else "0") if k == "live" else
                     ("on" if v else "off") if k == "kill_switch" else v for k, v in out.items()}
         return out
 

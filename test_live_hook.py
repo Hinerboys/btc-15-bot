@@ -294,7 +294,7 @@ def test_scan_mark_reaches_existing_taker_order_path(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("threshold,expected", [(None, "80"), ("70", "70"), ("100", "invalid")])
 def test_scan_startup_reports_active_schedule(monkeypatch, caplog, threshold, expected):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     monkeypatch.setenv("ENTRY_MODE", "scan")
     monkeypatch.setenv("LOCKOUT_START_S", "10")
@@ -388,7 +388,7 @@ def test_manage_runs_whatever_the_signal_is(monkeypatch, fake, value):
 
 @pytest.mark.parametrize("buffer", ["0", "2"])
 def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog, buffer):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("TRADE_SIGNAL", "spot_vs_strike")
     monkeypatch.setenv("ENTRY_BUFFER_CENTS", buffer)
     monkeypatch.setenv("KALSHI_API_KEY_ID", "key-id-9f3a7c")
@@ -404,7 +404,7 @@ def test_startup_reports_the_setup_and_never_a_secret(monkeypatch, caplog, buffe
 
 
 def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(caplog):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
     live_hook.startup()
     assert "trade hook | BTC_ENTRY_SIGNAL=off | BTC_ENTRY_MODE=single | mode=paper | kalshi_key=missing" in caplog.text
     assert ("BTC_SKIP_MODE=off | BTC_SKIP_MISSING_DATA=trade | BTC_SKIP_STREAK_MIN=3 | "
@@ -427,11 +427,14 @@ def test_startup_logs_effective_late_settings(monkeypatch, caplog):
     }
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         live_hook.startup()
     [line] = [message for message in caplog.messages if message.startswith("trade late rules |")]
     assert dict(field.split("=", 1) for field in line.split(" | ")[1:]) == dict(
         settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on", BTC_LATE_LEADER70_ENABLED="on")
+    assert "trade late setup | BTC_LATE_MODE=on | Late 80=off | Late 70=8 | Sniper=12" in caplog.messages
+    assert all("BTC_LATE_SNIPER_MIN_PRICE_CENTS" not in r.message
+               for r in caplog.records if r.levelno == logging.INFO)
 
 
 def test_startup_does_not_report_invalid_late_settings_as_armed(monkeypatch, caplog):
@@ -448,7 +451,7 @@ def test_startup_says_so_when_the_trading_settings_are_invalid(monkeypatch, capl
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("LIVE", "maybe")
     live_hook.startup()
-    assert "mode=invalid_settings" in caplog.text
+    assert "trade setup | invalid_settings" in caplog.text
     assert [r for r in caplog.records if r.levelno == logging.ERROR and "LIVE" in r.getMessage()]
 
 
@@ -466,8 +469,8 @@ def test_startup_logs_existing_live_totals_once(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     live_hook.startup()
     assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade totals |")] == [
-        "trade totals | live trades 0 | filled contracts 0 | wins 0 | losses 0 | win rate N/A | pnl +$0.00 | "
-        "fees $0.00 | sizes 1x:0 2x:0 3x:0 4x:0 5x:0 other:0"]
+        f"trade totals | {label} | 0 trades | W/L 0/0 (N/A) | P&L +$0.00 | 0 contracts filled"
+        for label in ("All-time", "Early", "Late 80", "Late 70", "Sniper")]
 
 
 # ---- through bot.hand_to_trader into the real trader, on the fake exchange (no network)

@@ -15,7 +15,7 @@ Run tests: `pip install -r requirements.txt pytest pgserver && python -m pytest 
 ## Deploy log
 The bot and trader CLI prefix log lines with Pacific time (`America/Los_Angeles`), including `PST` or `PDT`. This changes only the log prefix; stored timestamps and Kalshi timestamps remain in UTC.
 
-At startup, `trade hook`, `trade rules`, and `trade late rules` show the effective settings under their canonical names, followed by `trade totals`. Per-market logs include `trade signal` (with requested contracts) or `trade skip` plus the trader's order lifecycle events. Mastermind's per-market `prediction` and cycle record are logged at DEBUG. The short INFO cycle line appears from 15 seconds before through 15 seconds after the current market becomes eligible for prediction (normally open+45 through open+75 seconds), or whenever a prediction is made, skipped or graded; otherwise it is DEBUG. Predictions remain stored and available in `python report.py`.
+At startup, `trade setup`, `trade late setup`, and `trade safety` summarize active settings; full settings are logged at DEBUG. Startup and each settlement batch show a `trade totals` block with all-time and per-rule wins, losses, net P&L, and filled live contracts. Trade counts, win rate, and P&L use fully reconciled results; filled contracts also include recorded live fills still awaiting a result. Historical late orders without a rule are grouped as `Late 80/sniper (pre-split)`. Per-market logs include `trade signal`, `trade skip`, and order lifecycle events. Predictions remain stored and available in `python report.py`.
 
 ## Data capture
 Besides predicting, the bot records what the market looked like around each open, so entry rules can be judged on real data. It runs in its own thread (`capture.py`) with its own connection, apart from the 20 s predict and grade cycle, uses only public read-only Kalshi and Coinbase data (no key) and places no order.
@@ -137,6 +137,7 @@ Both rules pick the side favored by BTC spot versus strike. An exact tie has no 
 | `BTC_SAFETY_ORDER_TTL_S` | `ORDER_TTL_S` | `45` | `45` | Maximum order lifetime, enforced by exchange expiry and cancellation. |
 | `BTC_SAFETY_CANCEL_BEFORE_CLOSE_S` | `CANCEL_BEFORE_CLOSE_S` | `30` | `30` | End resting orders by this many seconds before close. |
 | `BTC_SAFETY_DAILY_LOSS_LIMIT_USD` | `DAILY_LOSS_LIMIT` | Off | Default | Stop new entries once realized live loss reaches this amount in the US Eastern day. |
+| `BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD` | None | Off | Not yet deployed | Block all new live entries until restart when the net live P&L realized since process start reaches this loss. Wins offset losses. The startup and settlement totals show deploy net P&L and the room before the limit. |
 | `BTC_SAFETY_MAX_CONSECUTIVE_LOSSES` | `MAX_CONSECUTIVE_LOSSES` | Off | Default | Halt after this many sequential losing live trades until resumed. |
 | `BTC_SAFETY_BALANCE_TOLERANCE_CENTS` | `BALANCE_TOLERANCE_CENTS` | `5` | Default | Account balance reconciliation tolerance, plus one cent per requested contract for rounding. |
 | `BTC_SAFETY_MAX_API_ERRORS` | `MAX_API_ERRORS` | `3` | Default | Halt after this many successive unexplained failures of an operation. |
@@ -188,9 +189,9 @@ Run it on Railway, not on a PC: Kalshi rejects signed requests more than 30 s of
 Paper first, then the connection check, then real money. Every step is a Railway variable change plus a redeploy; no code change is needed.
 1. In Kalshi, create a new API key with read and write permission. Keep the key id and the private key; they go only into Railway variables, never into the repo or a chat.
 2. Railway, worker service, Variables: set `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY` (the whole PEM, BEGIN and END lines included). Leave `LIVE` unset. If the Kalshi account uses subaccounts, see `KALSHI_SUBACCOUNT` above.
-3. Choose the signal: set `BTC_ENTRY_SIGNAL` to `scorer` or `spot_vs_strike` (with `spot_vs_strike`, also `BTC_ENTRY_MIN_STRIKE_GAP_USD` if 15 dollars is not what you want). Leave `BTC_SAFETY_LIVE` unset and redeploy. In this paper run the log shows `trade signal | ... | result=paper` (or `trade skip | reason=...` saying why not). Paper orders are stored in `trader_orders` and are not submitted to Kalshi. Check the `trade hook`, `trade rules`, and `trade late rules` startup lines for the effective settings.
+3. Choose the signal: set `BTC_ENTRY_SIGNAL` to `scorer` or `spot_vs_strike` (with `spot_vs_strike`, also `BTC_ENTRY_MIN_STRIKE_GAP_USD` if 15 dollars is not what you want). Leave `BTC_SAFETY_LIVE` unset and redeploy. In this paper run the log shows `trade signal | ... | result=paper` (or `trade skip | reason=...` saying why not). Paper orders are stored in `trader_orders` and are not submitted to Kalshi. Check the `trade setup`, `trade late setup`, and `trade safety` startup lines.
 4. Run the connection check on Railway (see "Check the Kalshi connection"): first read-only, then `--place-test-orders`. Fix every `[FAIL]` first.
-5. Set `LIVE=1` and redeploy. By default the opening entry requests 1 contract at 40–60 cents, and late entry is off. The log line `trade hook | ... | mode=live` confirms the setup. A real order still needs every guard to pass.
+5. Set `LIVE=1` and redeploy. By default the opening entry requests 1 contract at 40–60 cents, and late entry is off. The log line `trade setup | live | ...` confirms the setup. A real order still needs every guard to pass.
 6. Watch the first market in the logs: `trade signal`, `trade order`, `trade fill`, `trade cancel`, `trade reconcile`. Both signals request `CONTRACTS_PER_MARKET` contracts regardless of gap; the fee-aware balance check may reduce that count.
 
 ### Stopping it

@@ -1,10 +1,12 @@
 """Pacific display timestamps for the bot's logs."""
 import logging
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
+PROCESS_STARTED_AT = time.time()
 
 
 class PacificFormatter(logging.Formatter):

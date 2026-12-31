@@ -400,15 +400,26 @@ def startup():
         fields["kalshi_key"] = ("set" if os.environ.get("KALSHI_API_KEY_ID")
                                 and os.environ.get("KALSHI_PRIVATE_KEY") else "missing")
         fields.update(entry_filter.settings().describe())
-        LOG.info("trade hook | %s", " | ".join(f"{ALIASES.get(key, key)}={value}" for key, value in fields.items()))
+        LOG.info("trade setup | %s | Early=%s/%s | skip filter=%s | Kalshi key=%s",
+                 fields["mode"], signal, mode, fields["SKIP_FILTER"], fields["kalshi_key"])
+        LOG.debug("trade hook | %s", " | ".join(f"{ALIASES.get(key, key)}={value}" for key, value in fields.items()))
         try:
             late = late_entry.Settings.from_env()
         except ValueError as exc:
             LOG.error("trade late rules | invalid settings: %s; late entry disabled", _clean(exc))
         else:
-            LOG.info("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
+            LOG.info("trade late setup | BTC_LATE_MODE=%s | Late 80=%s | Late 70=%s | Sniper=%s", late.mode,
+                     late.contracts_80 if late.leader.enabled else "off",
+                     late.contracts_70 if late.leader70.enabled else "off",
+                     late.contracts if late.sniper.enabled else "off")
+            LOG.debug("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
-            LOG.info("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe(canonical=True).items()))
-            instance.log_totals()
+            LOG.info("trade safety | Early size=%d | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",
+                     rules.contracts, "on" if rules.kill_switch else "off",
+                     rules.daily_loss_limit or "off", rules.deploy_loss_limit or "off")
+            LOG.debug("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe(canonical=True).items()))
+            with _trade_lock:
+                instance.initialize()
+                instance.log_totals()
     except Exception:
         LOG.exception("trade hook | startup report failed")
