@@ -19,6 +19,36 @@ def evaluator(**values):
     return late.Evaluator(late.Settings.from_env({"BTC_LATE_MODE": "shadow", **values}))
 
 
+@pytest.mark.parametrize("override,expected", [
+    ({}, (12, 0, 12)),
+    ({"BTC_LATE_LEADER70_ENABLED": "on"}, (12, 12, 12)),
+    ({"BTC_LATE_LEADER70_ENABLED": "on", "BTC_LATE_CONTRACTS_70": "0"}, (12, 0, 12)),
+    ({"BTC_LATE_CONTRACTS_80": "4", "BTC_LATE_CONTRACTS_70": "5"}, (4, 5, 12)),
+])
+def test_per_rule_sizes_and_opt_in(override, expected):
+    s = late.Settings.from_env({"BTC_LATE_MODE": "on", "BTC_LATE_CONTRACTS": "12", **override})
+    assert tuple(s.size_for(rule) for rule in ("leader", "leader70", "sniper")) == expected
+    assert s.leader70.enabled == bool(expected[1])
+
+
+@pytest.mark.parametrize("at,price", [(810, "0.70"), (855, "0.80")])
+def test_leader70_fires_at_inclusive_edges_without_calm_history(at, price):
+    ev = evaluator(BTC_LATE_CONTRACTS_70="4", BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="off")
+    assert ev.observe(snapshot(809, ask="0.75")) == []
+    if at != 810:
+        assert ev.observe(snapshot(810, ask="0.699")) == []
+    [v] = ev.observe(snapshot(at, ask=price))
+    assert (v.rule, v.reason, v.ask, v.width) == ("leader70", "trigger", D(price), None)
+    assert ev.observe(snapshot(at + 1, ask="0.75")) == []
+
+
+def test_leader70_does_not_evaluate_by_default_or_enter_after_window():
+    default = evaluator(BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="off")
+    assert default.observe(snapshot(810, ask="0.75")) == default.advance(900) == []
+    enabled = evaluator(BTC_LATE_CONTRACTS_70="2", BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="off")
+    assert enabled.observe(snapshot(856, ask="0.75"))[0].reason == "missing_snapshots"
+
+
 @pytest.mark.parametrize("at,ask", [(600, "0.80"), (780, "0.90")])
 def test_leader_inclusive_window_and_ask_boundaries(at, ask):
     ev = evaluator(BTC_LATE_SNIPER_ENABLED="off")

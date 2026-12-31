@@ -6,6 +6,8 @@ from decimal import Decimal, InvalidOperation
 
 
 LOG = logging.getLogger("btc15.late")
+LEADER70_START, LEADER70_END = 90, 45
+LEADER70_MIN, LEADER70_MAX = 70, 80
 
 
 def _decimal(value):
@@ -27,6 +29,8 @@ class Rule:
 class Settings:
     mode: str
     contracts: int
+    contracts_80: int
+    contracts_70: int
     min_rest: int
     leader: Rule
     leader_start: int
@@ -40,10 +44,20 @@ class Settings:
     sniper_tolerance: int
     sniper_gap: Decimal
 
+    @property
+    def leader70(self):
+        return Rule(self.contracts_70 > 0, LEADER70_MIN, LEADER70_MAX)
+
+    def size_for(self, rule):
+        return {"leader": self.contracts_80, "leader70": self.contracts_70, "sniper": self.contracts}[rule]
+
     def describe(self):
         return {
             "BTC_LATE_MODE": self.mode,
             "BTC_LATE_CONTRACTS": self.contracts,
+            "BTC_LATE_CONTRACTS_80": self.contracts_80,
+            "BTC_LATE_CONTRACTS_70": self.contracts_70,
+            "BTC_LATE_LEADER70_ENABLED": "on" if self.leader70.enabled else "off",
             "BTC_LATE_MIN_REST_S": self.min_rest,
             "BTC_LATE_LEADER_ENABLED": "on" if self.leader.enabled else "off",
             "BTC_LATE_LEADER_START_S_TO_CLOSE": self.leader_start,
@@ -78,13 +92,16 @@ class Settings:
                 pass
             raise ValueError(f"BTC_LATE_{name} must be between {low} and {high}")
 
-        def rule(name, low, high):
-            value = raw(name + "_ENABLED", "1")
+        def enabled(name, default):
+            value = raw(name + "_ENABLED", default)
             if value not in ("1", "on", "true", "yes", "0", "off", "false", "no"):
                 raise ValueError(f"BTC_LATE_{name}_ENABLED must be on or off")
+            return value in ("1", "on", "true", "yes")
+
+        def rule(name, low, high):
             low = number(name + "_MIN_PRICE_CENTS", low, 1, 99)
             high = number(name + "_MAX_PRICE_CENTS", high, low, 99)
-            return Rule(value in ("1", "on", "true", "yes"), low, high)
+            return Rule(enabled(name, "1"), low, high)
 
         mode = raw("MODE", "off")
         if mode not in ("off", "shadow", "on"):
@@ -92,7 +109,11 @@ class Settings:
         start = number("LEADER_START_S_TO_CLOSE", 300, 1, 900)
         window = number("LEADER_RANGE_WINDOW_S", 180, 1, 900)
         target = number("SNIPER_TARGET_S_TO_CLOSE", 60, 1, 899)
-        return cls(mode, number("CONTRACTS", 10, 1, 2147483647), number("MIN_REST_S", 5, 1, 600),
+        max_size = 2147483647
+        size = number("CONTRACTS", 10, 1, max_size)
+        size_70_default = size if enabled("LEADER70", "0") else 0
+        return cls(mode, size, number("CONTRACTS_80", size, 1, max_size),
+                   number("CONTRACTS_70", size_70_default, 0, max_size), number("MIN_REST_S", 5, 1, 600),
                    rule("LEADER", 80, 90), start, number("LEADER_END_S_TO_CLOSE", 120, 0, start - 1),
                    window, number("LEADER_MAX_RANGE_USD", 53, Decimal("0.0001"), 1000000, Decimal),
                    number("LEADER_RANGE_MIN_SPOTS", 20, 2, 10000),
@@ -142,8 +163,15 @@ class Evaluator:
 
     def _leader(self, now):
         s = self.settings
-        start = self.duration - s.leader_start
-        end = self.duration - s.leader_end
+        return self._leader_in_window(now, "leader", s.leader, s.leader_start, s.leader_end, calm=True)
+
+    def _leader70(self, now):
+        return self._leader_in_window(now, "leader70", self.settings.leader70, LEADER70_START, LEADER70_END, calm=False)
+
+    def _leader_in_window(self, now, name, rule, start_s, end_s, *, calm):
+        s = self.settings
+        start = self.duration - start_s
+        end = self.duration - end_s
         window = [(at, spot, row) for at, spot, row in self.rows if start <= at <= end]
         missing_range = False
         if self.strike is not None:
@@ -151,8 +179,10 @@ class Evaluator:
                 if spot == self.strike:
                     continue
                 direction, ask = self._quote(spot, row)
-                if not _in_band(ask, s.leader):
+                if not _in_band(ask, rule):
                     continue
+                if not calm:
+                    return Verdict(name, "trigger", row, direction, ask, self.strike)
                 oldest = at - s.range_window
                 points = [(t, value) for t, value, _ in self.rows if oldest <= t <= at]
                 if len(points) < s.range_spots or points[0][0] > oldest + s.range_gap:
@@ -160,11 +190,11 @@ class Evaluator:
                     continue
                 width = max(v for _, v in points) - min(v for _, v in points)
                 if width < s.range_max:
-                    return Verdict("leader", "trigger", row, direction, ask, self.strike, width)
+                    return Verdict(name, "trigger", row, direction, ask, self.strike, width)
         if now > end or now >= self.duration:
             reason = ("missing_strike" if self.strike is None else "missing_snapshots" if not window else
                       "missing_range" if missing_range else "no_trigger")
-            return Verdict("leader", reason, strike=self.strike)
+            return Verdict(name, reason, strike=self.strike)
         return None
 
     def _sniper(self, now):
@@ -191,7 +221,7 @@ class Evaluator:
         verdicts = []
         if self.settings.mode == "off":
             return verdicts
-        for rule, evaluate in (("leader", self._leader), ("sniper", self._sniper)):
+        for rule, evaluate in (("leader", self._leader), ("sniper", self._sniper), ("leader70", self._leader70)):
             if rule not in self.done and getattr(self.settings, rule).enabled:
                 verdict = evaluate(now)
                 if verdict is not None:

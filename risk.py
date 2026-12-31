@@ -222,9 +222,13 @@ def outcome_for(direction):
     raise ValueError("direction must be UP or DOWN, got %r" % (direction,))
 
 
-def client_order_id(ticker, outcome, *, late=False):
-    """Keep opening IDs stable; give each market one late ID regardless of side."""
-    cid = ("b15L:%s" % ticker) if late else ("b15:%s:%s" % (ticker, outcome))
+def client_order_id(ticker, outcome, *, entry_kind="opening"):
+    """Keep existing IDs stable and give the 70–80 rule an independent ID."""
+    if entry_kind == "opening":
+        cid = "b15:%s:%s" % (ticker, outcome)
+    else:
+        prefix = {"late": "b15L", "late70": "b15L70"}[entry_kind]
+        cid = f"{prefix}:{ticker}"
     if not ticker or not isinstance(ticker, str) or outcome not in ("yes", "no") \
             or not kc.CLIENT_ORDER_ID_RE.fullmatch(cid):
         raise ValueError("cannot build a client_order_id from ticker %r and outcome %r" % (ticker, outcome))

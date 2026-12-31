@@ -130,12 +130,75 @@ def enter(t, ticker=TICKER, direction="UP", limit=48, spot=2, quote=1, bid=47, a
     return t.enter(ticker, direction, limit, spot, quote, bid, ask, close)
 
 
-def late_order(rig, direction="UP"):
-    bid, ask = ("0.84", "0.85") if direction == "UP" else ("0.15", "0.16")
+def late_order(rig, direction="UP", *, rule="sniper", price=85, **overrides):
+    bid, ask = (price - 1, price) if direction == "UP" else (100 - price, 101 - price)
+    bid, ask = D(bid) / 100, D(ask) / 100
     row = dict(captured_at=at(rig.ex.now), yes_bid=bid, yes_ask=ask, spot_age_s=1)
-    verdict = late.Verdict("sniper", "trigger", row, direction, D("0.85"))
-    settings = late.Settings.from_env({"BTC_LATE_MODE": "on"})
+    verdict = late.Verdict(rule, "trigger", row, direction, D(price) / 100)
+    settings = late.Settings.from_env({"BTC_LATE_MODE": "on", **overrides})
     return rig.t.enter_late(TICKER, at(T0 + 900), verdict, settings)
+
+
+@pytest.mark.parametrize("with_opening", [False, True])
+def test_distinct_late_slots_reconcile_together_after_restart(tmp_path, caplog, with_opening):
+    caplog.set_level(logging.INFO)
+    rig = Rig(tmp_path)
+    rig.ex.set_book(TICKER, [("0.10", "20")], [("0.10", "20")])
+    if with_opening:
+        opening = enter(rig.t)
+        rig.ex.fill(opening.order_id, fee="0.01")
+    rig.ex.sleep(T0 + 660 - rig.ex.now)
+    leader = late_order(rig, rule="leader", BTC_LATE_CONTRACTS_80="3")
+    assert leader.status == "placed" and leader.client_order_id == "b15L:" + TICKER
+    rig.ex.fill(leader.order_id, fee="0.02")
+
+    rig.ex.sleep(T0 + 810 - rig.ex.now)
+    assert rig.t.manage()["reconciled"] == 0
+    if with_opening:
+        rig.ex.inject("POST", "/portfolio/events/orders", "timeout_after")
+    leader70 = late_order(rig, "DOWN", rule="leader70", price=75, BTC_LATE_CONTRACTS_70="4")
+    assert leader70.status == ("unknown" if with_opening else "placed")
+    assert leader70.client_order_id == "b15L70:" + TICKER
+    [order70] = [o for o in rig.ex.orders.values() if o["client_order_id"] == leader70.client_order_id]
+    rig.ex.fill(order70["order_id"], fee="0.03")
+    rig.ex.sleep(T0 + 840 - rig.ex.now)
+    assert late_order(rig, rule="leader70", price=75, BTC_LATE_CONTRACTS_70="4").reason == "already_attempted"
+    assert late_order(rig).reason == "already_attempted"
+    assert enter(rig.t, NEXT_TICKER).reason == "other_market_open"
+
+    rig.ex.sleep(T0 + 901 - rig.ex.now)
+    rig.ex.settle(TICKER, "yes")
+    restarted = rig.trader()
+    assert restarted.manage()["reconciled"] == 2 + with_opening
+    assert restarted.manage()["reconciled"] == 0
+    assert restarted.blocked() is None
+    orders = {r["entry_kind"]: r for r in rig.sql("SELECT * FROM trader_orders")}
+    assert all(r["reconciled_at"] for r in orders.values())
+    assert (orders["late"]["contracts"], orders["late70"]["contracts"]) == (3, 4)
+    assert len(rig.sql("SELECT * FROM trader_fills")) == 2 + with_opening
+    pnl = {key: D(value) for key, value in restarted.status()["pnl_today_live_by_entry"].items()}
+    assert pnl == {"opening": D("0.51") if with_opening else D(0), "late": D("0.43"), "late70": D("-3.03")}
+    assert rig.ex.balances[2] == 20 + sum(pnl.values())
+    assert "80/sniper trades=1 pnl=+0.43 | 70 trades=1 pnl=-3.03" in caplog.text
+
+
+def test_migration_replaces_current_slot_constraint_and_preserves_existing_late_order(tmp_path):
+    rig = Rig(tmp_path)
+    rig.sql("DROP TABLE trader_orders")
+    rig.sql(tr.SCHEMA[0].replace(tr.ENTRY_KIND_CHECK, "CHECK (entry_kind IN ('opening', 'late'))"))
+    rig.sql("CREATE UNIQUE INDEX trader_order_slot ON trader_orders (ticker, entry_kind)")
+    rig.seed(ticker=TICKER, mode="paper", status="paper", reconciled=T0)
+    rig.sql("UPDATE trader_orders SET entry_kind = 'late', client_order_id = ?",
+            ("b15L:" + TICKER,))
+    rig.t = rig.trader(live=False)
+    rig.ex.sleep(T0 + 810 - rig.ex.now)
+    assert late_order(rig, rule="leader70", price=75, BTC_LATE_CONTRACTS_70="4").status == "paper"
+    with rig.trader()._db():
+        pass
+    assert rig.sql("SELECT entry_kind, client_order_id FROM trader_orders ORDER BY entry_kind") == [
+        {"entry_kind": "late", "client_order_id": "b15L:" + TICKER},
+        {"entry_kind": "late70", "client_order_id": "b15L70:" + TICKER},
+    ]
 
 
 @pytest.mark.parametrize("direction,result,late_pnl,timeout,drift", [

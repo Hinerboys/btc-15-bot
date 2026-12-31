@@ -415,6 +415,7 @@ def test_startup_says_when_the_defaults_leave_trading_off_and_the_key_missing(ca
 def test_startup_logs_effective_late_settings(monkeypatch, caplog):
     settings = {
         "BTC_LATE_MODE": "on", "BTC_LATE_CONTRACTS": "12", "BTC_LATE_MIN_REST_S": "7",
+        "BTC_LATE_CONTRACTS_80": "9", "BTC_LATE_CONTRACTS_70": "8",
         "BTC_LATE_LEADER_ENABLED": "0", "BTC_LATE_LEADER_START_S_TO_CLOSE": "280",
         "BTC_LATE_LEADER_END_S_TO_CLOSE": "130", "BTC_LATE_LEADER_MIN_PRICE_CENTS": "78",
         "BTC_LATE_LEADER_MAX_PRICE_CENTS": "91", "BTC_LATE_LEADER_RANGE_WINDOW_S": "175",
@@ -430,7 +431,7 @@ def test_startup_logs_effective_late_settings(monkeypatch, caplog):
         live_hook.startup()
     [line] = [message for message in caplog.messages if message.startswith("trade late rules |")]
     assert dict(field.split("=", 1) for field in line.split(" | ")[1:]) == dict(
-        settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on")
+        settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on", BTC_LATE_LEADER70_ENABLED="on")
 
 
 def test_startup_does_not_report_invalid_late_settings_as_armed(monkeypatch, caplog):

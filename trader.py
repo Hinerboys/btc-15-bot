@@ -51,9 +51,12 @@ VERIFY_TRIES = 3
 STATEMENT_TIMEOUT_MS = 20000  # a stalled database must not freeze the bot's cycle inside a trade call
 ORDERS_LOCK = 1550001502
 _TS = "%Y-%m-%dT%H:%M:%S.%fZ"
+ENTRY_KINDS = ("opening", "late", "late70")
+ENTRY_KIND_CHECK = f"CONSTRAINT trader_entry_kind_slots CHECK (entry_kind IN {ENTRY_KINDS})"
+ENTRY_KIND_COLUMN = f"TEXT NOT NULL DEFAULT 'opening' {ENTRY_KIND_CHECK}"
 
 SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS trader_orders (
+    f"""CREATE TABLE IF NOT EXISTS trader_orders (
         client_order_id TEXT PRIMARY KEY,
         ticker TEXT NOT NULL,
         direction TEXT NOT NULL,
@@ -82,7 +85,7 @@ SCHEMA = (
         cancel_requested_at TEXT,
         mismatch_since TEXT,
         mismatch_kind TEXT,
-        entry_kind TEXT NOT NULL DEFAULT 'opening' CHECK (entry_kind IN ('opening', 'late'))
+        entry_kind {ENTRY_KIND_COLUMN}
     )""",
     """CREATE TABLE IF NOT EXISTS trader_fills (
         fill_id TEXT PRIMARY KEY,
@@ -108,7 +111,7 @@ SCHEMA = (
 # each (table, column, type) is added when missing; running this again changes nothing.
 COLUMNS_ADDED_LATER = (
     ("trader_orders", "mismatch_kind", "TEXT"),
-    ("trader_orders", "entry_kind", "TEXT NOT NULL DEFAULT 'opening' CHECK (entry_kind IN ('opening', 'late'))"),
+    ("trader_orders", "entry_kind", ENTRY_KIND_COLUMN),
 )
 
 
@@ -247,8 +250,9 @@ class _Db:
         self.add_missing_columns(COLUMNS_ADDED_LATER)
         if self.lite:
             unique_ticker = any(r[3] == "u" for r in self.run("PRAGMA index_list(trader_orders)").fetchall())
-            if unique_ticker:
-                # SQLite cannot drop an inline UNIQUE constraint; both schemas have the same columns by name.
+            ddl = self.run("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trader_orders'").fetchone()[0]
+            if unique_ticker or "CONSTRAINT trader_entry_kind_slots" not in ddl:
+                # SQLite cannot drop inline constraints; copy the existing order history by column name.
                 names = ", ".join(r[1] for r in self.run("PRAGMA table_info(trader_orders)").fetchall())
                 self.run("ALTER TABLE trader_orders RENAME TO trader_orders_legacy")
                 self.run(SCHEMA[0])
@@ -259,6 +263,12 @@ class _Db:
                               "AND conname = 'trader_orders_ticker_key'").fetchone()
             if legacy:
                 self.run("ALTER TABLE trader_orders DROP CONSTRAINT trader_orders_ticker_key")
+            constraints = {r[0] for r in self.run(
+                "SELECT conname FROM pg_constraint WHERE conrelid = 'trader_orders'::regclass").fetchall()}
+            if "trader_orders_entry_kind_check" in constraints:
+                self.run("ALTER TABLE trader_orders DROP CONSTRAINT trader_orders_entry_kind_check")
+            if "trader_entry_kind_slots" not in constraints:
+                self.run(f"ALTER TABLE trader_orders ADD {ENTRY_KIND_CHECK}")
         self.run("DROP INDEX IF EXISTS trader_one_open_live")
         self.run("CREATE UNIQUE INDEX IF NOT EXISTS trader_order_slot ON trader_orders (ticker, entry_kind)")
         self.run("CREATE INDEX IF NOT EXISTS trader_open_live ON trader_orders (ticker) "
@@ -271,6 +281,7 @@ class LateOrder:
     cap: int
     contracts: int
     min_rest: int
+    kind: str
 
 
 class LateSendBlocked(Exception):
@@ -392,9 +403,10 @@ class Trader:
                     return False
                 if known_slots is not None:
                     current = db.run(
-                        "SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live'",
+                        "SELECT client_order_id, reconciled_at FROM trader_orders WHERE ticker = %s AND mode = 'live'",
                         (row["ticker"],)).fetchall()
-                    if {r[0] for r in current} != known_slots:
+                    # Do not use a cash read taken across another order's reconciliation.
+                    if set(current) != known_slots:
                         return False
             return db.run(sql, [row[c] for c in cols]).rowcount == 1
 
@@ -534,7 +546,9 @@ class Trader:
                         book_at=None if elapsed is None else now - timedelta(seconds=elapsed),
                         spot_age_s=_older(age, elapsed) if elapsed is not None and elapsed >= 0 else None,
                         close_time=close)
-        late = LateOrder(rule.low, rule.high, settings.contracts, settings.min_rest)
+        size = settings.size_for(verdict.rule)
+        late = LateOrder(rule.low, rule.high, size, settings.min_rest,
+                         "late70" if verdict.rule == "leader70" else "late")
         try:
             return self._enter_decision(ticker, decision, late=late)
         except Exception as exc:
@@ -618,7 +632,7 @@ class Trader:
         outcome, observed = risk.outcome_for(direction), risk.as_cents(limit_price_cents)
         limit = min(observed + s.entry_buffer_cents, self._band(late)[1])
         try:
-            cid = risk.client_order_id(ticker, outcome, late=bool(late))
+            cid = risk.client_order_id(ticker, outcome, entry_kind=late.kind if late else "opening")
         except ValueError:
             return self._skip(ticker, "bad_ticker", mode)
 
@@ -642,7 +656,7 @@ class Trader:
 
     def _attempted(self, ticker, late):
         return self._q("SELECT 1 AS one FROM trader_orders WHERE ticker = %s AND entry_kind = %s",
-                       (ticker, "late" if late else "opening"))
+                       (ticker, late.kind if late else "opening"))
 
     def _new_row(self, ticker, direction, outcome, cid, limit, mode, status, now, expires, close_dt, balance_before,
                  contracts=None, late=None):
@@ -659,17 +673,20 @@ class Trader:
             "balance_before": balance_before, "result": None, "cost": None, "fees": None, "payout": None,
             "pnl": None, "reconciled_at": None, "error": None, "cancel_attempts": 0,
             "cancel_requested_at": None, "mismatch_since": None, "mismatch_kind": None,
-            "entry_kind": "late" if late else "opening",
+            "entry_kind": late.kind if late else "opening",
         }
 
     @staticmethod
     def _open_problem(rows, ticker):
+        prior_unreconciled = False
         for market, state in rows:
             if market == ticker and state in ("unknown", "submitting"):
                 return "unresolved_sibling"
             if market != ticker:
-                return "other_market_open" if state in ACTIVE else "previous_unreconciled"
-        return None
+                if state in ACTIVE:
+                    return "other_market_open"
+                prior_unreconciled = True
+        return "previous_unreconciled" if prior_unreconciled else None
 
     def _live_open_problem(self, ticker):
         open_rows = self._q("SELECT ticker, status FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL")
@@ -725,8 +742,8 @@ class Trader:
         except kc.KalshiError as exc:
             LOG.error("trade error | ticker=%s | cannot start the Kalshi client: %s", ticker, exc)
             return EntryResult("error", "no_credentials", ticker, cid, "", "live")
-        known_slots = {r["client_order_id"] for r in self._q(
-            "SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live'", (ticker,))}
+        known_slots = {(r["client_order_id"], r["reconciled_at"]) for r in self._q(
+            "SELECT client_order_id, reconciled_at FROM trader_orders WHERE ticker = %s AND mode = 'live'", (ticker,))}
         try:
             market = self._api(client.get_market, ticker, auth=False)
             close_dt = parse_time(market.get("close_time"))
@@ -1315,14 +1332,18 @@ class Trader:
                     COALESCE(SUM(CASE WHEN filled = 4 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN filled = 5 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN complete = 1 AND is_late = 1 THEN pnl ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN complete = 1 THEN is_late ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN complete = 1 THEN is_late ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 AND is_late70 = 1 THEN pnl ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN complete = 1 THEN is_late70 ELSE 0 END), 0)
                     FROM (SELECT result, outcome, pnl, fees, filled,
-                                 CASE WHEN substr(client_order_id, 1, 5) = 'b15L:' THEN 1 ELSE 0 END AS is_late,
+                                 CASE WHEN substr(client_order_id, 1, 5) = 'b15L:'
+                                           OR substr(client_order_id, 1, 7) = 'b15L70:' THEN 1 ELSE 0 END AS is_late,
+                                 CASE WHEN substr(client_order_id, 1, 7) = 'b15L70:' THEN 1 ELSE 0 END AS is_late70,
                                  CASE WHEN result IN ('yes', 'no') AND outcome IN ('yes', 'no')
                                            AND pnl IS NOT NULL AND fees IS NOT NULL
                                       THEN 1 ELSE 0 END AS complete
                           FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NOT NULL AND filled > 0) settled""")
-                total, count, wins, pnl, fees, filled, *sizes, late_pnl, late_count = cur.fetchone()
+                total, count, wins, pnl, fees, filled, *sizes, late_pnl, late_count, late70_pnl, late70_count = cur.fetchone()
             finally:
                 cur.close()
             pnl, fees = Decimal(str(pnl)), Decimal(str(fees))
@@ -1336,6 +1357,10 @@ class Trader:
             late_pnl = Decimal(str(late_pnl))
             LOG.info("trade totals by entry | opening trades=%d pnl=%+.2f | late trades=%d pnl=%+.2f",
                      count - late_count, pnl - late_pnl, late_count, late_pnl)
+            if late70_count:
+                late70_pnl = Decimal(str(late70_pnl))
+                LOG.info("trade late totals by slot | 80/sniper trades=%d pnl=%+.2f | 70 trades=%d pnl=%+.2f",
+                         late_count - late70_count, late_pnl - late70_pnl, late70_count, late70_pnl)
         except Exception as exc:
             LOG.error("trade totals | unavailable | %s", type(exc).__name__)
         finally:
@@ -1355,7 +1380,7 @@ class Trader:
         today = self._q("SELECT entry_kind, pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
                         "AND reconciled_at >= %s", (iso(risk.et_day_start(now)),))
         pnl = {kind: sum((num(r["pnl"]) for r in today if r["entry_kind"] == kind), Decimal(0))
-               for kind in ("opening", "late")}
+               for kind in ENTRY_KINDS}
         return {
             "mode": self._mode(),
             "settings": s.describe(),

@@ -56,7 +56,7 @@ not implemented here: no new database writes or trading-schema semantics are int
 
 Files: `kalshi_client.py` (signed Kalshi REST), `risk.py` (the rules), `trader.py` (entry, cancel, reconcile, plus a small CLI), `live_hook.py` (the bridge from `bot.py`: which signal is traded and when), `check_kalshi.py` (connection check). `fake_exchange.py` is a strict local stand-in for Kalshi that the trading tests use. `bot.py` calls the trader only through `live_hook.py`, described under "Calling it from bot.py".
 
-**Safety model.** Opening and late entry are off by default. Without `BTC_SAFETY_LIVE=1`, enabled entry paths record paper intent without order API calls. Live entry also needs credentials, no kill switch and no halt. `Trader._enter_live` writes the order row before sending. The bot allows one opening order and one late order per ticker, and manages one live ticker at a time. Both paths use expiring taker limit orders capped at the applicable price ceiling.
+**Safety model.** Opening and late entry are off by default. Without `BTC_SAFETY_LIVE=1`, enabled entry paths record paper intent without order API calls. Live entry also needs credentials, no kill switch and no halt. `Trader._enter_live` writes the order row before sending. The bot manages one live ticker at a time. On a ticker, the opening entry and the opt-in 70–80¢ rule each have their own slot; the 80–90¢ rule and sniper keep sharing the original late slot. All paths use expiring taker limit orders capped at the applicable price ceiling.
 
 ### Settings guide
 
@@ -96,12 +96,15 @@ Set the canonical name in Railway. An old name still works on its own and is log
 
 #### Late entry
 
-These are new settings with no old names and are not yet deployed. Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` attempts at most one late order in addition to the opening order on the same ticker. `BTC_SAFETY_LIVE=1` is still required to send orders. Enable capture and use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required to evaluate the rules. Orders still use the usual live preflight.
+Late mode is independent of the opening signal and skip filter. `shadow` logs and persists each enabled rule's verdict in `late_entry_verdicts` without calling order entry. `on` can submit up to two late orders on the same ticker: one for the 80–90¢ rule or sniper, and one for the opt-in 70–80¢ rule. `BTC_SAFETY_LIVE=1` is still required to send orders. Use `BTC_CAPTURE_LATE_INTERVAL_S=5` for the paper-tested cadence. No new market-data polling is required; orders still use the usual live preflight.
 
 | Setting | Old name | Default | Known current | What it does |
 |---|---|---|---|---|
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
-| `BTC_LATE_CONTRACTS` | None | `10` | Not yet deployed | Requested late contracts, reduced to what the balance covers. |
+| `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Sniper size and the fallback size for enabled leader rules. The balance check may reduce each order. |
+| `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Requested size for the 80–90¢ calm rule. |
+| `BTC_LATE_CONTRACTS_70` | None | `0` unless explicitly enabled | Not yet deployed | A positive size enables the 70–80¢ rule; `0` disables it. Buys the leader at the first qualifying snapshot with 90–45 seconds left, without a calm check. |
+| `BTC_LATE_LEADER70_ENABLED` | None | Off | Not yet deployed | Set to `on` to enable the 70–80¢ rule using `BTC_LATE_CONTRACTS` when `_70` is unset. An explicit `_70` size takes precedence. |
 | `BTC_LATE_MIN_REST_S` | None | `5` | Not yet deployed | Minimum usable seconds before actual exchange expiry at send time. |
 | `BTC_LATE_LEADER_ENABLED` | None | On | Not yet deployed | Evaluate the first qualifying leader quote in the configured window. |
 | `BTC_LATE_LEADER_START_S_TO_CLOSE` | None | `300` | Not yet deployed | Inclusive start, seconds before close. |
@@ -240,7 +243,7 @@ If the caller already has whole-cent numbers it can call `trader.enter(ticker, d
 - Paper mode doubles as a shadow run: with `LIVE` unset every `enter_decision` call writes a `trader_orders` row (`mode = 'paper'`) or logs why it skipped, and no request is made. Run it that way on Railway first and read the rows and `trade skip` lines before setting `LIVE=1`.
 
 ### What is stored and logged
-Created on first use (`manage()` runs every cycle, so the first cycle after a deploy creates them, empty, even with `TRADE_SIGNAL` off): `trader_orders` (one row per ticker and entry kind, with intent, status, fills, result, cost, fees, payout, P&L, errors and reconciliation state), `trader_fills` (one row per Kalshi fill) and `trader_state` (the halt and kill flags). The first-run migration preserves old order IDs, classifies existing orders as opening and changes the uniqueness rules to allow a separate `b15L:` order. Do not run older and newer trader workers against the same account and database during rollout. Startup totals and `status` split late P&L from opening P&L.
+Created on first use (`manage()` runs every cycle): `trader_orders` holds one row per ticker and slot, `trader_fills` holds one row per exchange fill, and `trader_state` holds the halt and kill flags. The migration preserves existing IDs and adds a `late70` slot with `b15L70:` IDs. Do not run older and newer trader workers against the same account and database during rollout. Startup totals and `status` distinguish the opening, original late, and new 70–80¢ slots.
 
     SELECT ticker, direction, mode, status, price_cents, filled, result, pnl, error
     FROM trader_orders ORDER BY created_at DESC LIMIT 20;
