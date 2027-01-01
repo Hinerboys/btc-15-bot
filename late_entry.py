@@ -10,6 +10,8 @@ from risk import BalancePercent
 LOG = logging.getLogger("btc15.late")
 LEADER70_START, LEADER70_END = 90, 45
 LEADER70_MIN, LEADER70_MAX = 70, 80
+ANTISPIKE_LOOKBACK_S = 60       # Late 80 anti-spike compares with the leader side's price this long before
+ANTISPIKE_TOLERANCE_S = 10      # using the snapshot nearest that moment, at most this far from it
 
 
 def _decimal(value):
@@ -48,6 +50,7 @@ class Settings:
     sniper_tolerance: int
     sniper_gap: Decimal
     leader_require_calm: bool = True
+    antispike_cents: int = 0
 
     @property
     def leader70(self):
@@ -75,6 +78,7 @@ class Settings:
             "BTC_LATE_LEADER_MAX_RANGE_USD": self.range_max,
             "BTC_LATE_LEADER_RANGE_MIN_SPOTS": self.range_spots,
             "BTC_LATE_LEADER_RANGE_MAX_START_GAP_S": self.range_gap,
+            "BTC_LATE_ANTISPIKE_CENTS": self.antispike_cents or "off",
             "BTC_LATE_SNIPER_ENABLED": "on" if self.sniper.enabled else "off",
             "BTC_LATE_SNIPER_TARGET_S_TO_CLOSE": self.sniper_target,
             "BTC_LATE_SNIPER_TOLERANCE_S": self.sniper_tolerance,
@@ -133,7 +137,8 @@ class Settings:
                    number("LEADER_RANGE_MAX_START_GAP_S", 10, 0, window),
                    rule("SNIPER", 50, 95), target,
                    number("SNIPER_TOLERANCE_S", 6, 0, min(target, 900 - target)),
-                   number("SNIPER_MAX_STRIKE_GAP_USD", 20, Decimal("0.0001"), 1000000, Decimal))
+                   number("SNIPER_MAX_STRIKE_GAP_USD", 20, Decimal("0.0001"), 1000000, Decimal),
+                   antispike_cents=number("ANTISPIKE_CENTS", 0, 0, 50))
 
 
 def _describe_size(size):
@@ -158,6 +163,7 @@ class Evaluator:
         self.strike = None
         self.rows = []
         self.done = set()
+        self.spike_logged = set()
 
     def observe(self, row):
         if self.settings.mode == "off":
@@ -181,23 +187,54 @@ class Evaluator:
     def _leader(self, now):
         s = self.settings
         return self._leader_in_window(now, "leader", s.leader, s.leader_start, s.leader_end,
-                                      calm=s.leader_require_calm)
+                                      calm=s.leader_require_calm, antispike=s.antispike_cents)
 
     def _leader70(self, now):
         return self._leader_in_window(now, "leader70", self.settings.leader70, LEADER70_START, LEADER70_END, calm=False)
 
-    def _leader_in_window(self, now, name, rule, start_s, end_s, *, calm):
+    def _rise(self, at, direction, ask):
+        """How far the side being bought rose over the last ANTISPIKE_LOOKBACK_S: its price now minus its price in the
+        snapshot nearest that far back (within ANTISPIKE_TOLERANCE_S). None when no usable snapshot exists."""
+        target = at - ANTISPIKE_LOOKBACK_S
+        earlier = [(abs(t - target), t, row) for t, _, row in self.rows if abs(t - target) <= ANTISPIKE_TOLERANCE_S]
+        if not earlier:
+            return None
+        _, _, row = min(earlier, key=lambda p: (p[0], p[1]))
+        price = _decimal(row.get("yes_ask" if direction == "UP" else "yes_bid"))
+        if price is None or not 0 < price < 1:
+            return None
+        return ask - (price if direction == "UP" else 1 - price)
+
+    def _antispike_blocks(self, name, at, direction, ask, limit):
+        """True when this snapshot must not trigger because the leader's price spiked. Missing history allows it."""
+        rise = self._rise(at, direction, ask)
+        if (name, at) not in self.spike_logged:
+            self.spike_logged.add((name, at))
+            if rise is None:
+                LOG.info("late antispike | rule=%s | at=%ss | side=%s | ask=%s | reason=late_antispike_missing | "
+                         "no snapshot %d+/-%ds earlier | allowed", name, at, direction, ask,
+                         ANTISPIKE_LOOKBACK_S, ANTISPIKE_TOLERANCE_S)
+            elif rise * 100 >= limit:
+                LOG.info("late antispike | rule=%s | at=%ss | side=%s | ask=%s | reason=late_antispike | "
+                         "rise_cents=%s | limit_cents=%d | skipped", name, at, direction, ask,
+                         _cents(rise), limit)
+        return rise is not None and rise * 100 >= limit
+
+    def _leader_in_window(self, now, name, rule, start_s, end_s, *, calm, antispike=0):
         s = self.settings
         start = self.duration - start_s
         end = self.duration - end_s
         window = [(at, spot, row) for at, spot, row in self.rows if start <= at <= end]
-        missing_range = False
+        missing_range = spiked = False
         if self.strike is not None:
             for at, spot, row in window:
                 if spot == self.strike:
                     continue
                 direction, ask = self._quote(spot, row)
                 if not _in_band(ask, rule):
+                    continue
+                if antispike and self._antispike_blocks(name, at, direction, ask, antispike):
+                    spiked = True
                     continue
                 if not calm:
                     return Verdict(name, "trigger", row, direction, ask, self.strike)
@@ -211,7 +248,7 @@ class Evaluator:
                     return Verdict(name, "trigger", row, direction, ask, self.strike, width)
         if now > end or now >= self.duration:
             reason = ("missing_strike" if self.strike is None else "missing_snapshots" if not window else
-                      "missing_range" if missing_range else "no_trigger")
+                      "late_antispike" if spiked else "missing_range" if missing_range else "no_trigger")
             return Verdict(name, reason, strike=self.strike)
         return None
 
@@ -246,6 +283,10 @@ class Evaluator:
                     self.done.add(rule)
                     verdicts.append(verdict)
         return verdicts
+
+
+def _cents(value):
+    return format((value * 100).normalize(), "f")
 
 
 def _in_band(ask, rule):

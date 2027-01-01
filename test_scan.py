@@ -239,3 +239,80 @@ def test_invalid_mode_fails_closed(monkeypatch):
     monkeypatch.setenv("ENTRY_MODE", "typo")
     monkeypatch.setattr(live_hook, "_on_decision", lambda *args: pytest.fail("invalid mode must not trade"))
     assert live_hook.on_decision({"ticker": "KXBTC15M-TEST"}) is None
+
+
+def rise_scan(cents=None, marks=(60,)):
+    clock, entries = Clock(), []
+    extra = {} if cents is None else {"skip_rise_cents": cents}
+    scan = live_hook.Scan("KXBTC15M-TEST", OPEN, clock, Decimal("50"), Decimal("180"), risk.Settings(),
+                          config=(5, 60, 5, marks), submit=lambda d, mark: entries.append(mark), **extra)
+    return scan, clock, entries
+
+
+@pytest.mark.parametrize("cents,distance,early,late,traded", [
+    (None, "50", ("0.48", "0.50"), ("0.58", "0.60"), True),     # off by default
+    (10, "50", ("0.48", "0.50"), ("0.58", "0.60"), False),      # yes rose exactly 10c since the 30 s check
+    (11, "50", ("0.48", "0.50"), ("0.58", "0.60"), True),       # 10c is below an 11c limit
+    (10, "-50", ("0.50", "0.52"), ("0.40", "0.42"), False),     # no side: 1 - bid rose from 50c to 60c
+    (10, "50", ("0.58", "0.60"), ("0.48", "0.50"), True),       # a fall never skips
+])
+def test_entry_skip_rise_compares_the_mark_with_the_30_second_check(caplog, cents, distance, early, late, traded):
+    caplog.set_level(logging.INFO)
+    scan, clock, entries = rise_scan(cents)
+    for second in range(5, 60, 5):
+        bid, ask = early if second <= 30 else late
+        check(scan, clock, second, distance=distance, bid=bid, ask=ask)
+    check(scan, clock, 60, distance=distance, bid=late[0], ask=late[1])
+    assert entries == ([60] if traded else [])
+    assert ("reason=entry_skip_rise" in caplog.text) == (not traded)
+    if not traded:
+        assert "earlier_seconds=30 | rise_cents=10.00 | limit_cents=10" in caplog.text
+        assert "scan_no_qualifying_entry" not in caplog.text and scan.done
+
+
+def test_entry_skip_rise_ignores_checks_newer_than_30_seconds(caplog):
+    caplog.set_level(logging.INFO)
+    scan, clock, entries = rise_scan(5)
+    for second in range(5, 60, 5):                          # a jump at 35 s counts; 35-55 s are not the reference
+        check(scan, clock, second, bid="0.38" if second <= 30 else "0.53", ask="0.40" if second <= 30 else "0.55")
+    check(scan, clock, 60, bid="0.53", ask="0.55")
+    assert entries == [] and "earlier_seconds=30 | rise_cents=15.00" in caplog.text
+
+
+def test_entry_skip_rise_without_an_earlier_check_trades_and_says_so(caplog):
+    caplog.set_level(logging.INFO)
+    scan, clock, entries = rise_scan(1, marks=(20,))
+    for second in (5, 10, 15):
+        check(scan, clock, second, bid="0.38", ask="0.40")
+    check(scan, clock, 20)
+    assert entries == [20]
+    assert "reason=entry_skip_rise_missing" in caplog.text and "reason=entry_skip_rise |" not in caplog.text
+
+
+def test_entry_skip_rise_at_an_earlier_mark_leaves_later_marks_open(caplog):
+    caplog.set_level(logging.INFO)
+    scan, clock, entries = rise_scan(10, marks=(40, 60))
+    for second in range(5, 30, 5):
+        check(scan, clock, second, bid="0.38", ask="0.40")
+    check(scan, clock, 30)
+    check(scan, clock, 35)
+    check(scan, clock, 40)                                  # 50c vs 40c at the 10 s check: skipped
+    for second in (45, 50, 55, 60):
+        check(scan, clock, second)                          # 50c vs 50c at the 30 s check: traded
+    assert entries == [60] and caplog.text.count("reason=entry_skip_rise |") == 1
+
+
+@pytest.mark.parametrize("value,expected", [(None, 0), ("", 0), ("0", 0), ("50", 50)])
+def test_entry_skip_rise_setting(configured_scan, monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("BTC_ENTRY_SKIP_RISE_CENTS", raising=False)
+    else:
+        monkeypatch.setenv("BTC_ENTRY_SKIP_RISE_CENTS", value)
+    assert configured_scan[1]().skip_rise_cents == expected
+
+
+@pytest.mark.parametrize("value", ["-1", "51", "2.5", "x"])
+def test_invalid_entry_skip_rise_keeps_trading_off(configured_scan, monkeypatch, caplog, value):
+    monkeypatch.setenv("BTC_ENTRY_SKIP_RISE_CENTS", value)
+    assert configured_scan[1]() is None
+    assert "BTC_ENTRY_SKIP_RISE_CENTS must be a whole number from 0 to 50" in caplog.text

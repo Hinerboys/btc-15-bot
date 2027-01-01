@@ -82,6 +82,7 @@ Set the canonical name in Railway. An old name still works on its own and is log
 | `BTC_LOCKOUT_END_S` | `LOCKOUT_END_S` | `60` | `60` | Last allowed lockout check, seconds after open. |
 | `BTC_LOCKOUT_INTERVAL_S` | `LOCKOUT_INTERVAL_S` | `5` | `2` | Seconds between lockout checks. |
 | `BTC_LOCKOUT_MAX_PRICE_CENTS` | `LOCKOUT_MAX_CENTS` | Opening price cap | `70` | An ask above this cap at a scheduled lockout check skips the opening entry. |
+| `BTC_ENTRY_SKIP_RISE_CENTS` | None | `0` (off) | Not set | 0–50 cents. Skip the opening entry if the side being bought rose by at least this much since the check 30 seconds before the buy mark (`entry_skip_rise`). No earlier check: trade. |
 
 `MAX_ENTRY_CENTS_STRONG` and `STRONG_TAKER` are obsolete and still ignored.
 
@@ -108,6 +109,7 @@ The contract-size settings accept either a fixed count or a percentage of availa
 |---|---|---|---|---|
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
 | `BTC_LATE_PRICE_BUFFER_CENTS` | None | `0` | Not set | Add 0–10 whole cents to the late taker limit, capped by the rule's maximum. |
+| `BTC_LATE_ANTISPIKE_CENTS` | None | `0` (off) | Not set | Late 80 only, 0–50 cents. Skip a qualifying snapshot when the leader's price rose by at least this much over the prior 60 seconds (`late_antispike`); later snapshots can still trade. No snapshot near 60 s back: trade. |
 | `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Shared fallback size for enabled late rules. The balance check may reduce each order. |
 | `BTC_LATE_CONTRACTS_SNIPER` | None | `BTC_LATE_CONTRACTS` | Not set | Sniper size, as a whole count or cash percentage. |
 | `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Requested size for the 80–90¢ calm rule. |

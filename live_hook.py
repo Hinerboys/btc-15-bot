@@ -82,6 +82,23 @@ def _lockout_max_cents(env, entry_cap):
     raise ValueError("LOCKOUT_MAX_CENTS must be a whole number from 1 to 99, got %r" % text)
 
 
+RISE_LOOKBACK_S = 30    # BTC_ENTRY_SKIP_RISE_CENTS compares the buy mark with the check this long before it
+
+
+def _skip_rise_cents(env):
+    """BTC_ENTRY_SKIP_RISE_CENTS: 0 (off) to 50. Raises ValueError for anything else."""
+    text = (Environment(env).get("BTC_ENTRY_SKIP_RISE_CENTS") or "").strip()
+    if not text:
+        return 0
+    try:
+        cents = int(text)
+    except ValueError:
+        cents = -1
+    if not 0 <= cents <= 50:
+        raise ValueError("BTC_ENTRY_SKIP_RISE_CENTS must be a whole number from 0 to 50, got %r" % text)
+    return cents
+
+
 def _decimal(value):
     """A finite Decimal from an int, float or Decimal (not a bool, text or None), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
@@ -229,7 +246,7 @@ class Scan:
     """Consume the capture loop's observations; never trade after a missing or late check."""
 
     def __init__(self, ticker, opened, clock, min_distance, max_seconds, rules, config=(5, 60, 5, (60,)),
-                 submit=None, *, lockout_max_cents=None, filter_rules=None):
+                 submit=None, *, lockout_max_cents=None, filter_rules=None, skip_rise_cents=0):
         self.ticker, self.opened, self.clock = ticker, opened, clock
         self.min_distance, self.max_seconds, self.rules = min_distance, max_seconds, rules
         self.lockout_max_cents = rules.max_entry_cents if lockout_max_cents is None else lockout_max_cents
@@ -239,6 +256,18 @@ class Scan:
         self.index, self.done = 0, False
         self.submit = submit or self._submit
         self.filter_rules = entry_filter.settings() if filter_rules is None else filter_rules
+        self.skip_rise_cents = skip_rise_cents
+        self.quotes = {}                 # check second -> (yes_bid, yes_ask) for every check that was observed
+
+    def _rise(self, mark, direction, price):
+        """(rise, earlier check) for the side being bought: its price now minus its price at the latest observed
+        check at or before mark - RISE_LOOKBACK_S. (None, None) when no such check was observed."""
+        earlier = [second for second in self.quotes if second <= mark - RISE_LOOKBACK_S]
+        if not earlier:
+            return None, None
+        second = max(earlier)
+        bid, ask = self.quotes[second]
+        return price - (ask if direction == "UP" else 1 - bid), second
 
     def _stop(self, reason, **fields):
         self.done = True
@@ -272,12 +301,25 @@ class Scan:
         if not (0 <= spot_age <= self.rules.max_spot_age_s and 0 <= quote_age <= self.rules.max_quote_age_s):
             self._stop("scan_stale_data", seconds=mark)
             return
+        self.quotes[mark] = (bid, ask)
         distance = spot - strike
         direction = "UP" if distance > 0 else "DOWN"
         price = ask if direction == "UP" else 1 - bid
         lockout = mark in self.lock_checks and price * 100 > self.lockout_max_cents
         eligible = (not lockout and abs(distance) >= self.min_distance
                     and self.rules.min_entry_cents <= price * 100 <= self.rules.max_entry_cents)
+        rose = False
+        if eligible and self.skip_rise_cents and mark in self.marks:
+            rise, earlier = self._rise(mark, direction, price)
+            side = "yes" if direction == "UP" else "no"
+            if rise is None:
+                LOG.info("trade rise check | ticker=%s | reason=entry_skip_rise_missing | seconds=%s | side=%s | "
+                         "no check at or before %ss | allowed", _clean(self.ticker), mark, side, mark - RISE_LOOKBACK_S)
+            elif rise * 100 >= self.skip_rise_cents:
+                rose, eligible = True, False
+                _skip("entry_skip_rise", self.ticker, "spot_vs_strike", seconds=mark, side=side,
+                      price_cents=price * 100, earlier_seconds=earlier, rise_cents=rise * 100,
+                      limit_cents=self.skip_rise_cents)
         if mark in self.marks and (eligible or self.filter_rules.mode == "shadow"):
             opened = datetime.fromtimestamp(self.opened, timezone.utc)
             decision = dict(ticker=self.ticker, decision=direction, spot=spot, strike=strike,
@@ -292,6 +334,9 @@ class Scan:
                 entry_filter.allow(decision, direction, self.filter_rules, mark=mark, eligible=eligible)
             if eligible:
                 return
+        if rose and self.index + 1 == len(self.events):
+            self.done = True              # entry_skip_rise was already logged as this market's reason
+            return
         if lockout:
             self._stop("scan_lockout", seconds=mark, side="yes" if direction == "UP" else "no",
                        price_cents=price * 100, lockout_max_cents=self.lockout_max_cents)
@@ -334,11 +379,12 @@ def new_scan(ticker, opened, clock, config):
         import risk
         rules = risk.Settings.from_env()
         lockout_max_cents = _lockout_max_cents(os.environ, rules.max_entry_cents)
+        skip_rise_cents = _skip_rise_cents(os.environ)
     except ValueError as exc:
         LOG.error("trade hook | invalid scan settings: %s; trading stays off", _clean(exc))
         return None
     return Scan(ticker, opened, clock, minimum, maximum, rules, config=config,
-                lockout_max_cents=lockout_max_cents)
+                lockout_max_cents=lockout_max_cents, skip_rise_cents=skip_rise_cents)
 
 
 def enter_late(ticker, close, verdict, settings):
@@ -398,11 +444,18 @@ def startup():
                 threshold = "invalid"
                 LOG.error("trade hook | %s; trading stays off", _clean(exc))
             fields["LOCKOUT_MAX_CENTS"] = "unavailable" if threshold is None else threshold
+            try:
+                rise = _skip_rise_cents(os.environ)
+            except ValueError as exc:
+                rise = "invalid"
+                LOG.error("trade hook | %s; trading stays off", _clean(exc))
+            fields["BTC_ENTRY_SKIP_RISE_CENTS"] = rise or "off"
         fields["kalshi_key"] = ("set" if os.environ.get("KALSHI_API_KEY_ID")
                                 and os.environ.get("KALSHI_PRIVATE_KEY") else "missing")
         fields.update(entry_filter.settings().describe())
-        LOG.info("trade setup | %s | Early=%s/%s | skip filter=%s | Kalshi key=%s",
-                 fields["mode"], signal, mode, fields["SKIP_FILTER"], fields["kalshi_key"])
+        LOG.info("trade setup | %s | Early=%s/%s | skip filter=%s | rise skip=%s | Kalshi key=%s",
+                 fields["mode"], signal, mode, fields["SKIP_FILTER"], fields.get("BTC_ENTRY_SKIP_RISE_CENTS", "off"),
+                 fields["kalshi_key"])
         LOG.debug("trade hook | %s", " | ".join(f"{ALIASES.get(key, key)}={value}" for key, value in fields.items()))
         try:
             late = late_entry.Settings.from_env()
@@ -410,10 +463,11 @@ def startup():
             LOG.error("trade late rules | invalid settings: %s; late entry disabled", _clean(exc))
         else:
             LOG.info("trade late setup | BTC_LATE_MODE=%s | Late 80=%s | Late 70=%s | Sniper=%s | "
-                     "BTC_LATE_PRICE_BUFFER_CENTS=%d", late.mode,
+                     "BTC_LATE_PRICE_BUFFER_CENTS=%d | Late 80 antispike=%s", late.mode,
                      late.contracts_80 if late.leader.enabled else "off",
                      late.contracts_70 if late.leader70.enabled else "off",
-                     late.contracts_sniper if late.sniper.enabled else "off", late.price_buffer_cents)
+                     late.contracts_sniper if late.sniper.enabled else "off", late.price_buffer_cents,
+                     late.antispike_cents or "off")
             LOG.debug("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
             LOG.info("trade safety | Early size=%s | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",

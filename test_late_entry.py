@@ -1,3 +1,4 @@
+import logging
 from decimal import Decimal as D
 
 import pytest
@@ -161,3 +162,65 @@ def test_aliases_keep_legacy_behavior_and_reject_conflicts(caplog):
     assert sum("legacy LIVE is set | use BTC_SAFETY_LIVE" in r.message for r in caplog.records) == 1
     with pytest.raises(ValueError, match="SKIP_FILTER.*BTC_SKIP_MODE"):
         risk.Settings.from_env({"SKIP_FILTER": "", "BTC_SKIP_MODE": "on"})
+
+
+def calm_history(ev, skip=(), spike_at=None, spike_ask="0.70"):
+    for t in range(420, 600, 5):
+        if t not in skip:
+            assert ev.observe(snapshot(t, ask=spike_ask if t == spike_at else "0.79")) == []
+
+
+@pytest.mark.parametrize("limit,traded", [(None, True), ("15", False), ("16", True)])
+def test_late80_antispike_skips_a_rise_of_at_least_the_limit(caplog, limit, traded):
+    caplog.set_level(logging.INFO)
+    extra = {} if limit is None else {"BTC_LATE_ANTISPIKE_CENTS": limit}
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", **extra)
+    calm_history(ev, spike_at=540)                          # 70c at 540 s, 85c at 600 s: up 15c in 60 s
+    verdicts = ev.observe(snapshot(600))
+    assert [v.reason for v in verdicts] == (["trigger"] if traded else [])
+    assert ("reason=late_antispike |" in caplog.text) == (not traded)
+    if not traded:
+        assert "rise_cents=15 | limit_cents=15 | skipped" in caplog.text
+        [v] = ev.observe(snapshot(605))                     # 85c vs 79c at 545 s: up 6c, so it triggers
+        assert (v.reason, v.row["seconds_from_open"]) == ("trigger", 605)
+
+
+def test_late80_antispike_reason_when_every_band_snapshot_spiked():
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", BTC_LATE_ANTISPIKE_CENTS="5")
+    calm_history(ev)
+    assert ev.observe(snapshot(600, ask="0.85")) == []      # 79c -> 85c
+    for t in range(605, 785, 5):
+        ev.observe(snapshot(t, ask="0.79"))
+    assert [v.reason for v in ev.advance(781)] == ["late_antispike"]
+
+
+def test_late80_antispike_uses_the_leader_side_for_no():
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", BTC_LATE_ANTISPIKE_CENTS="10")
+    for t in range(420, 600, 5):                            # spot below strike: NO leads at 1 - yes_bid
+        ev.observe(snapshot(t, spot=999, bid="0.30" if t == 540 else "0.20", ask="0.32"))
+    assert ev.observe(snapshot(600, spot=999, bid="0.15", ask="0.17")) == []   # NO 70c -> 85c
+
+
+def test_late80_antispike_without_a_snapshot_60s_back_trades_and_logs(caplog):
+    caplog.set_level(logging.INFO)
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", BTC_LATE_ANTISPIKE_CENTS="1")
+    calm_history(ev, skip=range(525, 555))                  # nothing within 10 s of 540 s
+    [v] = ev.observe(snapshot(600))
+    assert v.reason == "trigger" and "reason=late_antispike_missing" in caplog.text
+
+
+def test_antispike_applies_to_late80_only():
+    ev = evaluator(BTC_LATE_LEADER_ENABLED="off", BTC_LATE_CONTRACTS_70="2", BTC_LATE_ANTISPIKE_CENTS="1")
+    for t in range(700, 810, 5):
+        ev.observe(snapshot(t, ask="0.50"))
+    assert [(v.rule, v.reason) for v in ev.observe(snapshot(810, ask="0.75"))] == [("leader70", "trigger")]
+    sniper = evaluator(BTC_LATE_LEADER_ENABLED="off", BTC_LATE_ANTISPIKE_CENTS="1")
+    for t in range(780, 840, 5):
+        sniper.observe(snapshot(t, ask="0.50"))
+    assert [(v.rule, v.reason) for v in sniper.observe(snapshot(840, ask="0.85"))] == [("sniper", "trigger")]
+
+
+@pytest.mark.parametrize("value", ["-1", "51", "2.5"])
+def test_antispike_setting_range(value):
+    with pytest.raises(ValueError, match="BTC_LATE_ANTISPIKE_CENTS must be between 0 and 50"):
+        late.Settings.from_env({"BTC_LATE_ANTISPIKE_CENTS": value})

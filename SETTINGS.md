@@ -18,8 +18,11 @@ Set the canonical name in Railway. An old name still works on its own and is log
 | `BTC_LOCKOUT_END_S` | `LOCKOUT_END_S` | `60` | `60` | Last allowed lockout check, seconds after open. |
 | `BTC_LOCKOUT_INTERVAL_S` | `LOCKOUT_INTERVAL_S` | `5` | `2` | Seconds between lockout checks. |
 | `BTC_LOCKOUT_MAX_PRICE_CENTS` | `LOCKOUT_MAX_CENTS` | Opening price cap | `70` | An ask above this cap at a scheduled lockout check skips the opening entry. |
+| `BTC_ENTRY_SKIP_RISE_CENTS` | None | `0` (off) | Not set | 0–50 whole cents. At a buy mark, skip the opening entry if the side being bought rose by at least this much since the check 30 seconds earlier. Logged as `entry_skip_rise`. |
 
 `MAX_ENTRY_CENTS_STRONG` and `STRONG_TAKER` are obsolete and still ignored.
+
+Rise skip (`BTC_ENTRY_SKIP_RISE_CENTS`) uses the scan's own checks. It compares the price of the side being bought at the buy mark (YES ask, or 100¢ minus the YES bid for NO) with that side's price at the latest check at or before 30 seconds earlier. With the usual 5-second checks and the 60-second mark, that is the 30-second check. For example, with `10`, a YES price of 50¢ at 30 s and 60¢ at 60 s skips the entry, while 59¢ trades. A falling price never skips. If no check exists that early (a mark under 30 s plus the first check), the entry is allowed and `entry_skip_rise_missing` is logged. If another buy mark follows, it can still trade. The startup `trade setup` line shows `rise skip=off` or the cents.
 
 ## Opening skip filter
 
@@ -57,12 +60,15 @@ The contract-size settings accept percentages greater than `0%` and up to `100%`
 | `BTC_LATE_LEADER_MAX_RANGE_USD` | None | `53` | Not yet deployed | BTC spot range must be strictly below this amount. |
 | `BTC_LATE_LEADER_RANGE_MIN_SPOTS` | None | `20` | Not yet deployed | Minimum number of captured spots in the lookback. |
 | `BTC_LATE_LEADER_RANGE_MAX_START_GAP_S` | None | `10` | Not yet deployed | Maximum seconds from the lookback start to its first usable spot. |
+| `BTC_LATE_ANTISPIKE_CENTS` | None | `0` (off) | Not set | Late 80 only (not Late 70 or Sniper), 0–50 whole cents. Skip a qualifying snapshot when the leader's price rose by at least this much over the prior 60 seconds. Logged as `late_antispike`. |
 | `BTC_LATE_SNIPER_ENABLED` | None | On | Not yet deployed | Evaluate one snapshot nearest the target. |
 | `BTC_LATE_SNIPER_TARGET_S_TO_CLOSE` | None | `60` | Not yet deployed | Target seconds remaining. |
 | `BTC_LATE_SNIPER_TOLERANCE_S` | None | `6` | Not yet deployed | Inclusive window on either side; ties select the earlier snapshot. |
 | `BTC_LATE_SNIPER_MAX_STRIKE_GAP_USD` | None | `20` | Not yet deployed | Absolute spot-to-strike distance must be strictly below this amount. |
 | `BTC_LATE_SNIPER_MIN_PRICE_CENTS` | None | `50` | Not yet deployed | Inclusive sniper ask floor. |
 | `BTC_LATE_SNIPER_MAX_PRICE_CENTS` | None | `95` | Not yet deployed | Inclusive sniper ask ceiling and taker limit cap. |
+
+Late 80 anti-spike compares the leader side's price at the qualifying snapshot with the same side's price in the late snapshot nearest 60 seconds earlier, within 10 seconds either way. The late snapshots are already captured every 5 seconds. For example, with `10`, a leader that went from 75¢ to 85¢ in the last minute is skipped, while 76¢ to 85¢ can trade. A skipped snapshot is not final: the rule keeps watching and can buy a later snapshot in its window that has not spiked. If every qualifying snapshot spiked, the verdict is `late_antispike`. If no snapshot exists near 60 seconds earlier, the entry is allowed and `late_antispike_missing` is logged. The startup `trade late setup` line shows `Late 80 antispike=off` or the cents.
 
 Both rules pick the side favored by BTC spot versus strike. An exact tie has no leader. Incomplete range coverage is never treated as calm. A selected sniper snapshot can become too old during evaluation or live preflight; it is skipped rather than replaced. With the current `30s` cancel buffer, a sniper sent at `60s` remaining has about `30s` before expiry, even with a `45s` TTL. A late submission without enough time before expiry is skipped as `late_too_late`. The opening entry still requires the cancel buffer plus `30s`.
 
