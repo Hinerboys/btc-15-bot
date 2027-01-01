@@ -59,7 +59,30 @@ LIVE_EARLY_CHECKS = tuple(range(5, 61, 5))
 SHADOW_EARLY_STRATEGIES = {
     "early_frozen_20261231_cap70": (35, .70, .70, LIVE_EARLY_CHECKS, (4, 360)),
     "early_frozen_20261231_cap69": (35, .69, .70, LIVE_EARLY_CHECKS, (4, 360)),
+    # Approved 2027-01-01: bigger gap, cheaper entry, skip only strong 1-hour trends. |gap| >= $60 at +60s,
+    # 40c <= price < 65c (whole-cent ticks in this range, so at most 64c), same 70c lockout every 5s from +5s.
+    # Skip when the 1-hour move (spot at +60s minus the Coinbase 1-minute close one hour earlier) exceeds $360
+    # in the entry direction; a missing move trades, as live's missing-data setting does.
+    "early_gap60_under65_trend360": (60, .64, .70, LIVE_EARLY_CHECKS, (4, 360, ("move_1h_with_entry",))),
 }
+
+
+def skip_only(skip):
+    """Skip rules that may block an arm: None means every rule (streak, 3h range, 1h move)."""
+    return skip[2] if skip and len(skip) > 2 else None
+
+
+def restrict_skip(arm, only):
+    """Keep only the allowed skip rules; others are recorded as ignored. Re-opens the entry if nothing fires."""
+    detail = arm.get("skip_filter")
+    if only is None or not detail:
+        return arm
+    detail["ignored"] = [rule for rule in detail["fired"] if rule not in only]
+    detail["fired"] = [rule for rule in detail["fired"] if rule in only]
+    detail["unavailable"] = [rule for rule in detail["unavailable"] if rule in only]
+    if not detail["fired"] and arm.get("skip_reason") == "skip_filter":
+        arm.update(simulated_entry=arm["trigger"]["price"], skip_reason=None)
+    return arm
 SHADOW_MARK, SHADOW_ALLOWANCE = 60, 2
 # When the previous 3 results all match, buy the opposite side at 60s at its ask, 5c-95c.
 FADE_STRATEGY, FADE_FLOOR, FADE_CAP = "fade_streak3", .05, .95
@@ -571,7 +594,8 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
     for name, (threshold, cap, lock_cap, lock_checks, skip) in SHADOW_EARLY_STRATEGIES.items():
         base = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
         if skip:
-            base = skipf_arm(base, candles, priors[skip[0]], int(opened.timestamp()), skip[1])
+            base = restrict_skip(skipf_arm(base, candles, priors[skip[0]], int(opened.timestamp()), skip[1]),
+                                 skip_only(skip))
         result["strategies"][name] = base
     return result
 
@@ -627,6 +651,7 @@ def backfill_shadow_arms(payload, snapshots, candles=None):
                 arm["skip_filter"] = detail
                 if detail["fired"]:
                     arm.update(simulated_entry=None, skip_reason="skip_filter")
+                restrict_skip(arm, skip_only(skip))
         arm["backfilled"] = True
         added[name] = arm
     return added

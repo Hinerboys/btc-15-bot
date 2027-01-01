@@ -3,7 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 from research.paper import (LIVE_EARLY_CHECKS, SHADOW_EARLY_STRATEGIES, backfill_shadow_arms,
                             live_scan_arm, needs_candles)
-from research.shadow import (AUTO_MIN_ARM, arm_stats, auto_lines, auto_replay, auto_summary,
+from research.shadow import (ARMS, AUTO_MIN_ARM, COMPARISONS, FAMILIES, arm_stats, auto_lines, auto_replay,
+                             auto_summary,
                              contracts_setting, decide, learn, market_rows, mode_setting, paired,
                              record_auto, verdict)
 
@@ -27,7 +28,8 @@ class LiveScanArm(unittest.TestCase):
     def test_railway_checks_are_every_5s_through_60(self):
         self.assertEqual(LIVE_EARLY_CHECKS, tuple(range(5, 61, 5)))
         self.assertEqual({v[:4] for v in SHADOW_EARLY_STRATEGIES.values()},
-                         {(35, .70, .70, LIVE_EARLY_CHECKS), (35, .69, .70, LIVE_EARLY_CHECKS)})
+                         {(35, .70, .70, LIVE_EARLY_CHECKS), (35, .69, .70, LIVE_EARLY_CHECKS),
+                          (60, .64, .70, LIVE_EARLY_CHECKS)})
 
     def test_buys_at_60_inside_caps(self):
         arm = live_scan_arm(snaps(), 35, .70, .70, LIVE_EARLY_CHECKS)
@@ -77,6 +79,60 @@ class Backfill(unittest.TestCase):
         candles = [(opened + 60 - 3 * 3600 + 60 * k, STRIKE, STRIKE - 400, STRIKE + 400) for k in range(180)]
         arm = backfill_shadow_arms(payload, snaps(), candles)[BASE]
         self.assertIn("streak4_same_side", arm["skip_filter"]["fired"])
+
+
+GAP60 = "early_gap60_under65_trend360"
+
+
+class BigGapArm(unittest.TestCase):
+    def arm(self, price_at=None, spot=STRIKE + 70):
+        return live_scan_arm(snaps(price_at, spot), *SHADOW_EARLY_STRATEGIES[GAP60][:4])
+
+    def test_needs_a_60_dollar_gap_and_a_price_under_65c(self):
+        self.assertEqual(self.arm(spot=STRIKE + 59)["skip_reason"], "below_threshold")
+        self.assertEqual(self.arm({60: .64})["simulated_entry"], .64)
+        self.assertEqual(self.arm({60: .65})["skip_reason"], "above_cap")
+        self.assertEqual(self.arm({60: .39})["skip_reason"], "below_floor")
+        self.assertEqual(self.arm({30: .71})["skip_reason"], "locked_out")  # same 70c lockout as live
+        self.assertEqual(self.arm({30: .70})["simulated_entry"], .60)
+
+    def payload(self, move_1h, streak="yes"):
+        sibling = {"direction": "yes", "simulated_entry": None, "trigger": {"spot": STRIKE + 70, "side": "yes"},
+                   "skip_filter": {"range_low": STRIKE - 500, "range_high": STRIKE + 71, "move_1h": move_1h}}
+        return {"strategies": {"early5_lockout_gap35_cap70_skip_streak4": sibling},
+                "prior_results_4": {"length": 4, "known": True, "value": streak}}
+
+    def test_only_a_strong_1h_trend_with_the_entry_skips(self):
+        calm = backfill_shadow_arms(self.payload(100.0), snaps(spot=STRIKE + 70))
+        self.assertEqual(calm[CAP69]["skip_reason"], "skip_filter")  # streak and 3h range fire for live
+        self.assertEqual(calm[GAP60]["simulated_entry"], .60)
+        self.assertEqual(set(calm[GAP60]["skip_filter"]["ignored"]), {"streak4_same_side", "range_3h_extreme"})
+        strong = backfill_shadow_arms(self.payload(400.0), snaps(spot=STRIKE + 70))[GAP60]
+        self.assertEqual((strong["skip_reason"], strong["skip_filter"]["fired"]),
+                         ("skip_filter", ["move_1h_with_entry"]))
+        against = backfill_shadow_arms(self.payload(-400.0), snaps(spot=STRIKE + 70))[GAP60]
+        self.assertEqual(against["simulated_entry"], .60)  # strong move against a YES entry does not skip
+
+    def test_live_path_uses_candles_for_the_trend(self):
+        opened = 1798761600
+        def candles(hour_ago_close):
+            rows = [(opened + 60 - 3 * 3600 + 60 * k, STRIKE, STRIKE - 400, STRIKE + 400) for k in range(180)]
+            return [(s, hour_ago_close if s == opened + 60 - 3600 else c, lo, hi) for s, c, lo, hi in rows]
+        payload = {"open_time": "2027-01-01T00:00:00+00:00", "strategies": {},
+                   "prior_results_4": {"length": 4, "known": True, "value": None}}
+        up = backfill_shadow_arms(dict(payload, strategies={}), snaps(spot=STRIKE + 70), candles(STRIKE - 300))
+        self.assertEqual(up[GAP60]["skip_reason"], "skip_filter")  # +$370 in the last hour, entry YES
+        flat = backfill_shadow_arms(dict(payload, strategies={}), snaps(spot=STRIKE + 70), candles(STRIKE))
+        self.assertEqual(flat[GAP60]["simulated_entry"], .60)
+
+    def test_compared_with_69c_baseline_and_an_auto_candidate(self):
+        self.assertEqual(COMPARISONS["Early big gap"], (CAP69, [GAP60]))
+        self.assertIn(GAP60, FAMILIES["early"])
+        self.assertEqual(ARMS[GAP60]["size"], "early")
+        before = ARMS[GAP60]["since"] - timedelta(hours=1)
+        row = market_rows([("T", before, before + timedelta(minutes=15), "yes",
+                            {"strategies": {GAP60: {"direction": "yes", "simulated_entry": .60}}}, None)])
+        self.assertFalse(row[0]["arms"][GAP60]["prospective"])  # before the arm existed: replay only
 
 
 START = datetime(2027, 1, 2, tzinfo=PST)

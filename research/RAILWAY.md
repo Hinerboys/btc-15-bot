@@ -221,6 +221,7 @@ The same paper worker runs the four approved side-by-side comparisons and the sh
 | Late 70 | `late_leader_70_80_last90` (70-80c, 1:30-0:45 left, as live through 2026-12-31) | `late_leader_70_80_early_calm` (calm 70-80c, 5:00-4:00 left) |
 | Late 80 | `late_leader_80_90_calm` (calm, 5:00-2:00 left) | `late_leader_80_90_early_calm` (calm, 5:00-4:00 left) |
 | Sniper | none (compared with not trading) | `late_sniper_gap20_60s` |
+| Early big gap | `early_frozen_20261231_cap69` | `early_gap60_under65_trend360`: \|gap\| >= $60 at +60s, 40c to under 65c, 70c lockout every 5s from +5s, skip only when the 1-hour move (spot at +60s minus the Coinbase 1-minute close one hour earlier) exceeds $360 in the entry direction; a missing move trades. Prospective from 2027-01-01 05:30 UTC (21:30 PST Dec 31); earlier markets are replay only. |
 
 The two `early_frozen_*` arms replay `live_hook.Scan`: each check uses the first snapshot at or after it within
 2s, and a missing or invalid check stops the market. They are recorded for every new market. Observations

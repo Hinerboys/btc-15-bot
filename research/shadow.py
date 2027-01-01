@@ -41,6 +41,10 @@ ARMS = {
     "early5_lockout_gap35_cap70": {
         "label": "Early reference: $35 / +60s / 70c lockout every 5s, no skip filter (paper sampling)",
         "since": utc("2026-12-27T00:47:56+00:00"), "size": "early"},
+    "early_gap60_under65_trend360": {
+        "label": "Early candidate (approved 2027-01-01): |gap| >= $60 at +60s, 40c to under 65c, 70c lockout "
+                 "every 5s from +5s, skip only if the 1h move is > $360 in the entry direction",
+        "since": utc("2027-01-01T05:30:00+00:00"), "size": "early"},
     "late_leader_70_80_last90": {
         "label": "Late 70 baseline as live through 2026-12-31: 70-80c leader, first snapshot 1:30-0:45 left, "
                  "no calm check", "since": utc("2026-12-31T04:42:51+00:00"), "size": "late70"},
@@ -60,6 +64,7 @@ ARMS = {
 # name -> (baseline arm, [challenger arms]); Sniper is compared with not trading.
 COMPARISONS = {
     "Early": ("early_frozen_20261231_cap70", ["early_frozen_20261231_cap69", "early5_lockout_gap35_cap70"]),
+    "Early big gap": ("early_frozen_20261231_cap69", ["early_gap60_under65_trend360"]),
     "Late 70": ("late_leader_70_80_last90", ["late_leader_70_80_early_calm"]),
     "Late 80": ("late_leader_80_90_calm", ["late_leader_80_90_early_calm"]),
     "Sniper": (None, ["late_sniper_gap20_60s"]),
@@ -69,7 +74,8 @@ MIN_ENTRIES, MIN_DAYS = 100, 14  # prospective evidence before human review; nev
 
 # Order slots as in the live bot: Late 80 and Sniper share one slot but are sized separately.
 FAMILIES = {
-    "early": ["early_frozen_20261231_cap69", "early_frozen_20261231_cap70", "early5_lockout_gap35_cap70"],
+    "early": ["early_frozen_20261231_cap69", "early_frozen_20261231_cap70", "early5_lockout_gap35_cap70",
+              "early_gap60_under65_trend360"],
     "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_sniper_gap20_60s"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],
 }
