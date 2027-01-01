@@ -114,7 +114,7 @@ Create a separate Railway service named `crypto-15-bot`, sourced from the review
 | `COIN_KILL_SWITCH` | `0` | `1` stops new coin orders while continuing to manage existing ones. |
 | `COIN_KALSHI_ENV` | `prod` | Use a separate, nonproduction database if testing on `demo`. The allocator requires `prod`. |
 | `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY` | Unset for fresh paper DB; required for live/allocator/management of any existing live orders | Use Railway secrets; the allocator needs an unrestricted key authorized to transfer between subaccounts. |
-| `COIN_ETH_ENABLED`, `COIN_SOL_ENABLED`, `COIN_XRP_ENABLED` | `0`, `1`, `1` | Per-coin switches. Turning a signal off does not stop its order management. |
+| `COIN_ETH_ENABLED`, `COIN_SOL_ENABLED`, `COIN_XRP_ENABLED` | `1`, `1`, `1` | Per-coin switches. Turning a signal off does not stop its order management. |
 | `COIN_ETH_CONTRACTS`, `COIN_SOL_CONTRACTS`, `COIN_XRP_CONTRACTS` | `1` each | Positive whole count, or a percentage such as `1%` of available Subaccount 1 cash at entry. Percentage sizing requires live balance. |
 | `COIN_DAILY_LOSS_LIMIT_USD`, `COIN_DEPLOY_LOSS_LIMIT_USD` | `5`, `5` | Shared realized P&L stops across all coin rules; Eastern calendar day and process lifetime, respectively. Both accept `off`. |
 | `COIN_MAX_SPREAD_CENTS` | `2` | Maximum entry spread, in cents. |
@@ -122,9 +122,52 @@ Create a separate Railway service named `crypto-15-bot`, sourced from the review
 | `ALLOCATOR_TARGETS` | `0:100,1:0` | Percent of combined Exchange 2 cash held by BTC (0) and coins (1). Do not set `0:90,1:10` without approval. |
 | `ALLOCATOR_MAX_TRANSFER_CENTS`, `ALLOCATOR_MAX_DAILY_CENTS` | `1000`, `2500` | Gross transfer caps per move and per Eastern day, including uncertain attempts. |
 
-For each `<COIN>` (`ETH`, `SOL`, or `XRP`), `COIN_<COIN>_EARLY`, `COIN_<COIN>_LATE80`, `COIN_<COIN>_LATE80_CALM`, `COIN_<COIN>_LATE70`, and `COIN_<COIN>_SNIPER` are `0`/`1` switches. Only `LATE80` is on by default for SOL and XRP, with `LATE80_CALM=0` (no range filter). Optional distance overrides in dollars are `COIN_<COIN>_EARLY_GAP_USD`, `COIN_<COIN>_CALM_RANGE_USD`, and `COIN_<COIN>_SNIPER_GAP_USD`. Early uses the 1:00 scan, 40–69¢ and 70¢ lockout, without BTC-specific historical skip filters. Pacific logs show startup settings, signal verdicts, and per-coin/per-rule live totals. The separate collector remains the source of historical snapshots.
+For each `<COIN>` (`ETH`, `SOL`, or `XRP`), `COIN_<COIN>_EARLY`, `COIN_<COIN>_LATE80`, `COIN_<COIN>_LATE80_CALM`, `COIN_<COIN>_LATE70`, and `COIN_<COIN>_SNIPER` are `0`/`1` switches. Defaults follow the replay below: ETH has only `EARLY` on (gap $1.1428); SOL and XRP have only `LATE80` on, with `LATE80_CALM=0` (no range filter). Optional distance overrides in dollars are `COIN_<COIN>_EARLY_GAP_USD`, `COIN_<COIN>_CALM_RANGE_USD`, and `COIN_<COIN>_SNIPER_GAP_USD`. Early uses the 1:00 scan, 40–69¢ and 70¢ lockout, without BTC-specific historical skip filters. Pacific logs show startup settings, signal verdicts, and per-coin/per-rule live totals. The separate collector remains the source of historical snapshots.
 
-The 360-settlement-per-coin replay supported SOL and XRP Late 80 without the calm filter (net +3.49¢ and +4.22¢ per contract, respectively, after one-contract taker fees; both halves positive). XRP Late 70 was also positive but had only 10 qualifying trades in each half. No ETH rule justified enabling it in live trading. The historical cadence did not support a complete timed early scan or the calm filter, and replay did not model live slippage.
+### Rule replay (collector data, Dec 28 04:30 – Jan 1 00:45 UTC)
+
+`RESEARCH_DB_URL=<read-only URL> python coin_replay.py` reproduces this table. The replay uses one contract, the ceiling ask plus the taker fee `ceil(7·p·(1−p))`¢, and the live 2¢ spread guard. Halves split each coin's 361 settled markets by close time. BTC distances are scaled by coin volatility: the 1x early gap, $35 on BTC, is about half of each coin's median 15-minute move (ETH $2.31, SOL $0.098, XRP $0.0012). The calm range ($53 on BTC) and sniper gap ($20 on BTC) use the same ratio. Net is in cents per contract; each half shows n / net.
+
+| Coin | Rule | n | Win % | Net ¢ | 1st half | 2nd half |
+|---|---|---|---|---|---|---|
+| ETH | Early 1:00, gap 0.5x ($0.57) | 148 | 62.8 | +0.10 | 67 / −5.04 | 81 / +4.36 |
+| ETH | **Early 1:00, gap 1x ($1.14)** | 63 | 73.0 | **+7.41** | 26 / +7.27 | 37 / +7.51 |
+| ETH | Early 1:00, gap 1.5x ($1.71) | 25 | 76.0 | +9.08 | 10 / +2.60 | 15 / +13.40 |
+| ETH | Early 1:00, gap 2x ($2.29) | 8 | 87.5 | +21.50 | 2 / −19.50 | 6 / +35.17 |
+| ETH | Late 80, non-calm | 151 | 85.4 | −1.40 | 78 / −4.92 | 73 / +2.37 |
+| ETH | Late 80, calm (<$1.73) | 97 | 86.6 | −0.22 | 51 / −2.59 | 46 / +2.41 |
+| ETH | Late 70 | 34 | 70.6 | −6.71 | 24 / −6.54 | 10 / −7.10 |
+| ETH | Sniper, gap <$0.65 | 36 | 80.6 | −3.17 | 25 / −4.52 | 11 / −0.09 |
+| ETH | Sniper, gap <$1.31 | 45 | 80.0 | −4.71 | 30 / −5.13 | 15 / −3.87 |
+| SOL | Early 1:00, gap 0.5x ($0.024) | 162 | 61.7 | −1.06 | 72 / −5.26 | 90 / +2.31 |
+| SOL | Early 1:00, gap 1x ($0.048) | 68 | 67.6 | +2.94 | 24 / +9.21 | 44 / −0.48 |
+| SOL | Early 1:00, gap 1.5x ($0.072) | 16 | 68.8 | +3.31 | 4 / +32.00 | 12 / −6.25 |
+| SOL | Early 1:00, gap 2x ($0.096) | 6 | 66.7 | +0.00 | 1 / +30.00 | 5 / −6.00 |
+| SOL | **Late 80, non-calm** | 176 | 89.8 | **+3.56** | 83 / +3.04 | 93 / +4.02 |
+| SOL | Late 80, calm (<$0.073) | 114 | 90.4 | +4.01 | 55 / +0.91 | 59 / +6.90 |
+| SOL | Late 70 | 21 | 81.0 | +2.29 | 13 / +6.08 | 8 / −3.88 |
+| SOL | Sniper, gap <$0.028 | 34 | 88.2 | +7.26 | 24 / +7.04 | 10 / +7.80 |
+| SOL | Sniper, gap <$0.055 | 41 | 85.4 | +2.29 | 28 / +3.46 | 13 / −0.23 |
+| XRP | Early 1:00, gap 0.5x ($0.0003) | 166 | 61.4 | −0.78 | 88 / +3.10 | 78 / −5.17 |
+| XRP | Early 1:00, gap 1x ($0.0006) | 71 | 66.2 | +0.83 | 44 / +5.32 | 27 / −6.48 |
+| XRP | Early 1:00, gap 1.5x ($0.0009) | 17 | 70.6 | +3.88 | 8 / −4.25 | 9 / +11.11 |
+| XRP | Early 1:00, gap 2x ($0.0012) | 4 | 100.0 | +33.00 | 0 / – | 4 / +33.00 |
+| XRP | **Late 80, non-calm** | 177 | 90.4 | **+4.22** | 94 / +4.47 | 83 / +3.94 |
+| XRP | Late 80, calm (<$0.00091) | 119 | 89.9 | +3.50 | 66 / +4.71 | 53 / +1.98 |
+| XRP | Late 70 | 15 | 93.3 | +14.20 | 7 / +21.29 | 8 / +8.00 |
+| XRP | Sniper, gap <$0.00034 | 22 | 77.3 | −6.32 | 12 / −12.25 | 10 / +0.80 |
+| XRP | Sniper, gap <$0.00069 | 26 | 80.8 | −3.88 | 14 / −9.43 | 12 / +2.58 |
+
+Enabled by default (bold): **ETH Early 1:00 at 1x**, **SOL Late 80 non-calm**, and **XRP Late 80 non-calm**. Each has at least 63 trades and a positive net in both halves. Left off:
+- ETH Late 80, Late 70, and sniper: negative overall.
+- SOL and XRP early: one half is negative at 1x, and wider gaps have too few trades.
+- SOL sniper (+7.26¢): only 10 trades in the second half, it drops to +3.10¢ without the spread guard, and it turns negative at 2x.
+- XRP Late 70 (+14.20¢): only 15 trades.
+- Late 80 calm: similar to non-calm but with fewer trades.
+
+These are candidates to revisit once more data exists.
+
+Limits: collector snapshots are about 6 s apart for the first 2 minutes, then about 30 s apart. The calm filter therefore uses at least 6 spots in the prior 180 s, not BTC's 20. The sniper uses the snapshot nearest 60 s to close, within ±15 s. Late 80 uses the first qualifying 30 s snapshot, so live entries, which are checked every 5 s, can trigger earlier at slightly different prices. The sample covers only four days, and the replay does not model live slippage or depth.
 
 ### Before approving production trading or transfers
 

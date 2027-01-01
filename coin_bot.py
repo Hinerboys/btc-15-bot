@@ -89,7 +89,7 @@ def settings(env):
                 prefix + "SNIPER_GAP_USD", env, Decimal(sniper_gap))),
         })
         late = replace(late, leader_require_calm=on("LATE80_CALM"))
-        coins.append(Coin(symbol, on("ENABLED", symbol in ("SOL", "XRP")), size, on("EARLY"), early_gap, late))
+        coins.append(Coin(symbol, on("ENABLED", True), size, on("EARLY", symbol == "ETH"), early_gap, late))
     return rules, coins
 
 
