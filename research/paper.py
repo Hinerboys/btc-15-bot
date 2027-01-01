@@ -51,17 +51,15 @@ SKIPF2_STRATEGIES = {
     "early5_lockout_gap35_cap70_streak3_no55_60": ("early5_lockout_gap35_cap70", 3, 360, (.55, .60)),
     "early5_lockout_gap35_cap70_streak3_gap50": ("early5_lockout_gap50_cap70", 3, 360, None),
 }
-# Approved side-by-side Early shadow (2027-01): exact replicas of live Scan. Live checks lockout every
-# LOCKOUT_INTERVAL_S=2 from +5s through +59s and buys at +60s with 40c <= ask <= MAX_ENTRY_CENTS; the
-# lockout cap (LOCKOUT_MAX_CENTS=70) is separate from the entry cap. name -> (gap, entry cap,
-# lockout cap, lockout checks, skip filter (streak, 1h trend $) or None).
-LIVE_EARLY_CHECKS = tuple(range(5, 60, 2))
+# Approved side-by-side Early shadow: replicas of live_hook.Scan frozen at the Railway settings read on
+# 2026-12-31 (BTC_LOCKOUT_START_S=5, _END_S=60, _INTERVAL_S=5, _MAX_PRICE_CENTS=70; buy at +60s, $35,
+# 40-70c; skip filter on, missing data = trade, 3h range 20%, streak 4, 1h trend $360). The lockout cap is
+# separate from the entry cap. name -> (gap, entry cap, lockout cap, lockout checks, (streak, trend $) or None).
+LIVE_EARLY_CHECKS = tuple(range(5, 61, 5))
 SHADOW_EARLY_STRATEGIES = {
-    "shadow_early_live_current": (35, .70, .70, LIVE_EARLY_CHECKS, (4, 360)),
-    "shadow_early_live_cap69": (35, .69, .70, LIVE_EARLY_CHECKS, (4, 360)),
-    "shadow_early_cand_gap35_l70_cap69": (35, .69, .70, tuple(range(5, 61, 5)), None),
+    "early_frozen_20261231_cap70": (35, .70, .70, LIVE_EARLY_CHECKS, (4, 360)),
+    "early_frozen_20261231_cap69": (35, .69, .70, LIVE_EARLY_CHECKS, (4, 360)),
 }
-# The candidate at a 70c cap is the existing early5_lockout_gap35_cap70 arm.
 SHADOW_MARK, SHADOW_ALLOWANCE = 60, 2
 # When the previous 3 results all match, buy the opposite side at 60s at its ask, 5c-95c.
 FADE_STRATEGY, FADE_FLOOR, FADE_CAP = "fade_streak3", .05, .95

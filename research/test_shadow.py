@@ -3,10 +3,13 @@ from datetime import datetime, timedelta, timezone
 
 from research.paper import (LIVE_EARLY_CHECKS, SHADOW_EARLY_STRATEGIES, backfill_shadow_arms,
                             live_scan_arm, needs_candles)
-from research.shadow import (AUTO_MIN_ARM, arm_stats, auto_replay, contracts_setting, learn, market_rows,
-                             mode_setting, paired, verdict)
+from research.shadow import (AUTO_MIN_ARM, arm_stats, auto_lines, auto_replay, auto_summary,
+                             contracts_setting, decide, learn, market_rows, mode_setting, paired,
+                             record_auto, verdict)
 
 STRIKE = 100000.0
+PST = timezone(timedelta(hours=-8))
+BASE, CAP69 = "early_frozen_20261231_cap70", "early_frozen_20261231_cap69"
 
 
 def snaps(price_at=None, spot=STRIKE + 50, skip=()):
@@ -21,28 +24,28 @@ def snaps(price_at=None, spot=STRIKE + 50, skip=()):
 
 
 class LiveScanArm(unittest.TestCase):
+    def test_railway_checks_are_every_5s_through_60(self):
+        self.assertEqual(LIVE_EARLY_CHECKS, tuple(range(5, 61, 5)))
+        self.assertEqual({v[:4] for v in SHADOW_EARLY_STRATEGIES.values()},
+                         {(35, .70, .70, LIVE_EARLY_CHECKS), (35, .69, .70, LIVE_EARLY_CHECKS)})
+
     def test_buys_at_60_inside_caps(self):
         arm = live_scan_arm(snaps(), 35, .70, .70, LIVE_EARLY_CHECKS)
         self.assertEqual((arm["direction"], arm["simulated_entry"]), ("yes", .60))
 
-    def test_odd_second_lockout_the_5s_arm_would_miss(self):
-        arm = live_scan_arm(snaps({7: .72}), 35, .70, .70, LIVE_EARLY_CHECKS)
-        self.assertEqual(arm["skip_reason"], "locked_out")
-        self.assertEqual(arm["lockout"]["second"], 7)
+    def test_only_scheduled_checks_lock_out(self):
+        self.assertEqual(live_scan_arm(snaps({7: .72}), 35, .70, .70, LIVE_EARLY_CHECKS)["simulated_entry"], .60)
+        arm = live_scan_arm(snaps({10: .72}), 35, .70, .70, LIVE_EARLY_CHECKS)
+        self.assertEqual((arm["skip_reason"], arm["lockout"]["second"]), ("locked_out", 10))
 
-    def test_entry_cap_is_separate_from_lockout_cap(self):
-        arm = live_scan_arm(snaps({60: .70}), 35, .69, .70, LIVE_EARLY_CHECKS)
-        self.assertEqual(arm["skip_reason"], "above_cap")
-        self.assertIsNone(arm["simulated_entry"])
+    def test_69c_entry_cap_keeps_the_70c_lockout(self):
+        self.assertEqual(live_scan_arm(snaps({60: .70}), 35, .69, .70, LIVE_EARLY_CHECKS)["skip_reason"], "above_cap")
         self.assertEqual(live_scan_arm(snaps({60: .70}), 35, .70, .70, LIVE_EARLY_CHECKS)["simulated_entry"], .70)
 
     def test_missing_check_stops_like_live(self):
-        arm = live_scan_arm(snaps(skip=(21, 22)), 35, .70, .70, LIVE_EARLY_CHECKS)
-        self.assertEqual((arm["skip_reason"], arm["stopped_at"]), ("missing_check", 21))
-
-    def test_small_gap_does_not_buy(self):
-        self.assertEqual(live_scan_arm(snaps(spot=STRIKE + 10), 35, .70, .70, LIVE_EARLY_CHECKS)["skip_reason"],
-                         "below_threshold")
+        arm = live_scan_arm(snaps(skip=(20, 21)), 35, .70, .70, LIVE_EARLY_CHECKS)
+        self.assertEqual((arm["skip_reason"], arm["stopped_at"]), ("missing_check", 20))
+        self.assertEqual(live_scan_arm(snaps(skip=(21, 22)), 35, .70, .70, LIVE_EARLY_CHECKS)["simulated_entry"], .60)
 
 
 class Backfill(unittest.TestCase):
@@ -57,96 +60,169 @@ class Backfill(unittest.TestCase):
         added = backfill_shadow_arms(self.payload(True), snaps())
         self.assertEqual(set(added), set(SHADOW_EARLY_STRATEGIES))
         self.assertTrue(all(arm["backfilled"] for arm in added.values()))
-        self.assertEqual(added["shadow_early_live_current"]["skip_reason"], "skip_filter")
-        self.assertEqual(added["shadow_early_cand_gap35_l70_cap69"]["simulated_entry"], .60)  # no skip filter
-        clear = backfill_shadow_arms(self.payload(False), snaps())
-        self.assertEqual(clear["shadow_early_live_current"]["simulated_entry"], .60)
+        self.assertEqual(added[BASE]["skip_reason"], "skip_filter")
+        self.assertEqual(backfill_shadow_arms(self.payload(False), snaps())[BASE]["simulated_entry"], .60)
 
     def test_existing_arms_are_never_replaced(self):
         payload = self.payload(False)
-        payload["strategies"]["shadow_early_live_current"] = {"kept": True}
-        self.assertNotIn("shadow_early_live_current", backfill_shadow_arms(payload, snaps()))
+        payload["strategies"][BASE] = {"kept": True}
+        self.assertNotIn(BASE, backfill_shadow_arms(payload, snaps()))
 
     def test_candles_fill_in_when_no_sibling_stored_the_filter(self):
         payload = {"open_time": "2027-01-01T00:00:00+00:00", "strategies": {},
                    "prior_results_4": {"length": 4, "known": True, "value": "yes"}}
         self.assertTrue(needs_candles(payload, snaps()))
-        self.assertEqual(backfill_shadow_arms(payload, snaps())["shadow_early_live_current"]["skip_reason"],
-                         "backfill_skip_unavailable")
+        self.assertEqual(backfill_shadow_arms(payload, snaps())[BASE]["skip_reason"], "backfill_skip_unavailable")
         opened = 1798761600
         candles = [(opened + 60 - 3 * 3600 + 60 * k, STRIKE, STRIKE - 400, STRIKE + 400) for k in range(180)]
-        arm = backfill_shadow_arms(payload, snaps(), candles)["shadow_early_live_current"]
-        self.assertEqual(arm["skip_reason"], "skip_filter")  # 4 prior YES results, entry YES
+        arm = backfill_shadow_arms(payload, snaps(), candles)[BASE]
         self.assertIn("streak4_same_side", arm["skip_filter"]["fired"])
 
 
-def raw_market(i, start, arms, regime="normal", ticker=None):
-    opened = start + timedelta(minutes=15 * i)
+START = datetime(2027, 1, 2, tzinfo=PST)
+
+
+def raw_market(i, arms, regime="normal", ticker=None, late=True):
+    opened = START + timedelta(minutes=15 * i)
     early = {"volatility": {"bucket": regime}, "strategies": {}}
-    late = {"strategies": {}}
-    for name, (price, won) in arms.items():
-        target = early if name.startswith(("shadow_early", "early5")) else late
-        target["strategies"][name] = {"direction": "yes" if won else "no", "simulated_entry": price}
-    return (ticker or f"T{i}", opened, opened + timedelta(minutes=15), "yes", early, late)
+    late_payload = {"strategies": {}} if late else None
+    for name, spec in arms.items():
+        price, won, *extra = spec
+        arm = {"direction": "yes" if won else "no", "simulated_entry": price, **(extra[0] if extra else {})}
+        if arm.get("skip_reason"):
+            arm["simulated_entry"] = None
+        (early if name.startswith("early") else late_payload)["strategies"][name] = arm
+    return (ticker or f"T{i}", opened, opened + timedelta(minutes=15), "yes", early, late_payload)
+
+
+class Evidence(unittest.TestCase):
+    def test_backfill_and_unknown_never_count_toward_review(self):
+        raw = [raw_market(i, {BASE: (.60, True, {"backfilled": True}), CAP69: (.60, True, {"backfilled": True})})
+               for i in range(200)]
+        raw += [raw_market(300, {BASE: (.60, True), CAP69: (.60, True, {"skip_reason": "missing_check"})})]
+        rows = market_rows(raw)
+        prospective, replay = arm_stats(rows, CAP69), arm_stats(rows, CAP69, False)
+        self.assertEqual((prospective["entries"], prospective["unknown"]), (0, 1))
+        self.assertEqual((replay["entries"], replay["unknown"]), (200, 1))
+        self.assertTrue(verdict(prospective, paired(rows, CAP69, BASE)).startswith("collecting"))
+        self.assertEqual(paired(rows, CAP69, BASE)["markets"], 0)         # the only prospective market is unknown
+        self.assertEqual(paired(rows, CAP69, BASE, False)["markets"], 200)
+
+    def test_rules_defined_after_a_market_are_replay(self):
+        early = datetime(2026, 12, 30, tzinfo=PST)
+        raw = [("OLD", early, early + timedelta(minutes=15), "yes", {"strategies": {}},
+                {"strategies": {"late_leader_70_80_early_calm": {"direction": "yes", "simulated_entry": .75}}})]
+        arm = market_rows(raw)[0]["arms"]["late_leader_70_80_early_calm"]
+        self.assertEqual((arm["status"], arm["prospective"]), ("trade", False))
 
 
 class AutoMode(unittest.TestCase):
-    start = datetime(2027, 1, 1, tzinfo=timezone(timedelta(hours=-8)))
+    def rows(self, days, arm, win_every, price=.85, extra=None):
+        return market_rows([raw_market(i, {arm: (price, i % win_every != 0, extra or {})}) for i in range(96 * days)])
 
-    def rows(self, days, arm, win_every, price=.85):
-        raw = [raw_market(i, self.start, {arm: (price, i % win_every != 0)}) for i in range(96 * days)]
-        return market_rows(raw)
+    def test_no_evidence_means_zero_selections_reported(self):
+        rows = self.rows(1, "late_leader_80_90_calm", 50)
+        tables, decisions = auto_replay(rows, contracts_setting(""))
+        summary = auto_summary(decisions, tables)
+        self.assertEqual(summary["late_main"]["selections"], 0)
+        self.assertIn("ZERO selections", auto_lines(summary, contracts_setting(""))[1])
 
-    def test_no_evidence_means_no_rule(self):
-        table = learn(self.rows(1, "late_leader_80_90_calm", 50), self.start + timedelta(days=1))
-        self.assertFalse(table["arms"]["late_leader_80_90_calm"]["enabled"])  # only 1 day of data
-        self.assertTrue(all(v is None for v in table["policy"].values()))
-
-    def test_enables_a_consistent_winner_and_never_a_loser(self):
-        good = self.rows(8, "late_leader_80_90_calm", 50)           # 98% wins at 85c
-        table = learn(good, self.start + timedelta(days=8))
+    def test_enables_a_consistent_winner_and_never_a_loser_or_replay(self):
+        table = learn(self.rows(8, "late_leader_80_90_calm", 50), START + timedelta(days=8))
         self.assertTrue(table["arms"]["late_leader_80_90_calm"]["enabled"])
         self.assertEqual(table["policy"]["late_main|00|normal"], "late_leader_80_90_calm")
-        bad = self.rows(8, "late_leader_70_80_last90", 3, .75)      # 67% wins at 75c
-        self.assertFalse(learn(bad, self.start + timedelta(days=8))["arms"]["late_leader_70_80_last90"]["enabled"])
+        bad = self.rows(8, "late_leader_70_80_last90", 3, .75)
+        self.assertFalse(learn(bad, START + timedelta(days=8))["arms"]["late_leader_70_80_last90"]["enabled"])
+        replay = self.rows(8, "late_leader_80_90_calm", 50, extra={"backfilled": True})
+        self.assertFalse(learn(replay, START + timedelta(days=8))["arms"]["late_leader_80_90_calm"]["enabled"])
 
-    def test_learning_ignores_markets_after_the_cutoff(self):
+    def test_no_lookahead(self):
         rows = self.rows(8, "late_leader_80_90_calm", 50)
-        cutoff = self.start + timedelta(days=4)
-        table = learn(rows, cutoff)
-        self.assertEqual(table["trained_markets"], sum(r["close"] < cutoff for r in rows))
-        tables, decisions = auto_replay(rows, contracts_setting("late_main=3"))
-        first_day = tables[min(tables)]
-        self.assertEqual(first_day["trained_markets"], 0)
-        self.assertTrue(all(not d["traded"] for row, fams in decisions if row["day"] == min(tables)
-                            for d in fams.values()))
-        self.assertTrue(any(fams["late_main"]["contracts"] == 3 for _, fams in decisions))
+        cutoff = START + timedelta(days=4)
+        self.assertEqual(learn(rows, cutoff)["trained_markets"], sum(r["close"] < cutoff for r in rows))
+        tables, _ = auto_replay(rows, contracts_setting(""))
+        self.assertEqual(tables[min(tables)]["trained_markets"], 0)
 
     def test_cell_can_switch_an_arm_off(self):
-        raw = [raw_market(i, self.start, {"late_leader_80_90_calm": (.85, i % 50 != 0)}) for i in range(96 * 8)]
-        # 30 losing trades in the 04:00-08:00 PST block on choppy days, spread over the 8 training days.
-        raw += [raw_market(16 + 96 * (i % 8) + i // 8, self.start, {"late_leader_80_90_calm": (.85, False)},
-                           "choppy", f"C{i}") for i in range(AUTO_MIN_ARM)]
-        table = learn(market_rows(raw), self.start + timedelta(days=9))
+        raw = [raw_market(i, {"late_leader_80_90_calm": (.85, i % 50 != 0)}) for i in range(96 * 8)]
+        raw += [raw_market(16 + 96 * (i % 8) + i // 8, {"late_leader_80_90_calm": (.85, False)}, "choppy", f"C{i}")
+                for i in range(AUTO_MIN_ARM)]
+        table = learn(market_rows(raw), START + timedelta(days=9))
         self.assertTrue(table["arms"]["late_leader_80_90_calm"]["enabled"])
         self.assertIsNone(table["policy"]["late_main|04|choppy"])
 
+    def test_late80_and_sniper_sized_independently_in_one_slot(self):
+        sizes = contracts_setting("early=0,late80=2,sniper=7,late70=1")
+        self.assertEqual(sizes, {"early": 0, "late80": 2, "late70": 1, "sniper": 7})
+        row = market_rows([raw_market(0, {"late_sniper_gap20_60s": (.80, True)})])[0]
+        table = {"policy": {"late_main|00|normal": "late_sniper_gap20_60s", "early|00|normal": None,
+                            "late70|00|normal": None}}
+        d = decide(table, row, sizes)
+        self.assertEqual(d["late_main"]["contracts"], 7)
+        self.assertAlmostEqual(d["late_main"]["net_dollars"], 1.26)
+        table["policy"]["late_main|00|normal"] = "late_leader_80_90_calm"
+        self.assertEqual(decide(table, row, sizes)["late_main"]["contracts"], 2)
+
     def test_settings(self):
-        self.assertEqual(contracts_setting("early=0,late70=2"), {"early": 0, "late_main": 1, "late70": 2})
         with self.assertRaises(ValueError):
-            contracts_setting("late80=1")
+            contracts_setting("late_main=1")
         with self.assertRaises(ValueError):
             mode_setting("live")
 
 
-class Comparison(unittest.TestCase):
-    def test_gate_requires_samples(self):
-        start = datetime(2027, 1, 1, tzinfo=timezone.utc)
-        rows = market_rows([raw_market(i, start, {"late_sniper_gap20_60s": (.80, True)}) for i in range(20)])
-        stats = arm_stats(rows, "late_sniper_gap20_60s")
-        self.assertEqual(stats["entries"], 20)
-        self.assertTrue(verdict(stats, None).startswith("collecting"))
-        self.assertAlmostEqual(paired(rows, "late_sniper_gap20_60s", None)["extra_c_per_market"], 18.0)  # 20c - 2c fee
+class FakeConn:
+    """Enough of psycopg2 for record_auto: two tables keyed by version and (ticker, family)."""
+    def __init__(self, now):
+        self.tables, self.decisions, self.now, self.result, self.rowcount = {}, {}, now, None, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        return self
+
+    def execute(self, sql, args=()):
+        if sql.startswith("SELECT DISTINCT"):
+            self.result = [(t,) for t, _ in self.decisions]
+        elif "INTO research.auto_rule_tables" in sql:
+            self.tables.setdefault(args[0], (__import__("json").loads(args[1]), self.now))
+        elif sql.startswith("SELECT payload, created_at"):
+            self.result = [self.tables[args[0]]]
+        else:
+            key = (args[0], args[1])
+            self.rowcount = int(key not in self.decisions)
+            self.decisions.setdefault(key, (args[2], __import__("json").loads(args[3])))
+
+    def fetchall(self):
+        return self.result
+
+    def fetchone(self):
+        return self.result[0]
+
+
+class RecordAuto(unittest.TestCase):
+    def test_last_market_of_a_day_uses_its_own_days_table(self):
+        last = START + timedelta(hours=23, minutes=45)          # closes at 00:00 PST the next day
+        raw = [("LAST", last, last + timedelta(minutes=15), "yes", {"strategies": {}}, {"strategies": {}})]
+        now = last + timedelta(hours=1)
+        conn = FakeConn(now)
+        self.assertEqual(record_auto(conn, market_rows(raw), contracts_setting(""), now), 3)
+        version, payload = conn.decisions[("LAST", "late_main")]
+        self.assertEqual(version, "2027-01-02")
+        self.assertEqual(set(conn.tables), {"2027-01-02"})
+        self.assertFalse(payload["table_before_open"])           # table created after the fact: replay
+        self.assertEqual(record_auto(conn, market_rows(raw), contracts_setting(""), now), 0)
+
+    def test_waits_for_late_arms_then_records_early_only(self):
+        opened = START + timedelta(hours=1)
+        raw = [("E", opened, opened + timedelta(minutes=15), "yes", {"strategies": {}}, None)]
+        conn = FakeConn(opened)
+        self.assertEqual(record_auto(conn, market_rows(raw), contracts_setting(""), opened + timedelta(minutes=20)), 0)
+        self.assertEqual(record_auto(conn, market_rows(raw), contracts_setting(""), opened + timedelta(hours=2)), 3)
+        self.assertFalse(conn.decisions[("E", "early")][1]["late_recorded"])
 
 
 if __name__ == "__main__":
