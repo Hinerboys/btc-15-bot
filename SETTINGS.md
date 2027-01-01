@@ -84,12 +84,21 @@ Both rules pick the side favored by BTC spot versus strike. An exact tie has no 
 | `BTC_SAFETY_MAX_QUOTE_AGE_S` | `MAX_QUOTE_AGE_S` | `5` | Default | Maximum book quote age, in seconds. |
 | `BTC_SAFETY_ORDER_TTL_S` | `ORDER_TTL_S` | `45` | `45` | Maximum order lifetime, enforced by exchange expiry and cancellation. |
 | `BTC_SAFETY_CANCEL_BEFORE_CLOSE_S` | `CANCEL_BEFORE_CLOSE_S` | `30` | `30` | End resting orders by this many seconds before close. |
-| `BTC_SAFETY_DAILY_LOSS_LIMIT_USD` | `DAILY_LOSS_LIMIT` | Off | Default | Stop new entries once realized live loss reaches this amount in the US Eastern day. |
+| `BTC_SAFETY_DAILY_LOSS_LIMIT_USD` | `DAILY_LOSS_LIMIT` | Off | `400` (startup log) | Stop new entries once net realized live P&L reaches this loss in the US Eastern day, which starts at 9 PM Pacific. It is read from saved trades, so restarts and redeploys do not reset it. Logged as `trade totals \| Today \| net ... \| room ... \| limit ...` next to the `Deploy` line, at startup and after each settled trade. |
 | `BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD` | None | Off | Not yet deployed | Block all new live entries until restart when net P&L from live trades reconciled since process start reaches this loss. Use a positive dollar amount (e.g. `200`), or `off`. Wins offset losses: $400 won and $200 lost leaves +$200 and $400 of room before a $200 loss limit. Existing orders continue to be managed. |
 | `BTC_SAFETY_MAX_CONSECUTIVE_LOSSES` | `MAX_CONSECUTIVE_LOSSES` | Off | Default | Halt after this many sequential losing live trades until resumed. |
 | `BTC_SAFETY_BALANCE_TOLERANCE_CENTS` | `BALANCE_TOLERANCE_CENTS` | `5` | Default | Account balance reconciliation tolerance, plus one cent per requested contract for rounding. |
 | `BTC_SAFETY_MAX_API_ERRORS` | `MAX_API_ERRORS` | `3` | Default | Halt after this many successive unexplained failures of an operation. |
 | `BTC_SAFETY_MAX_CLOCK_SKEW_S` | `MAX_CLOCK_SKEW_S` | `10` | Default | Refuse signed requests if measured skew exceeds this many seconds. |
+
+Example of the two loss lines together:
+
+```
+trade totals | Today | net -$35.20 | room $364.80 | limit $400.00 | since Dec 31 9:00 PM PST
+trade totals | Deploy | net +$12.00 | room $212.00 | limit $200.00
+```
+
+`Today` counts every live trade settled since the last 9 PM Pacific, across all deploys; `Deploy` counts only trades settled since this process started. Both are net: wins offset losses. `python trader.py status` also shows `pnl_today_live`, `pnl_today_since` and `daily_loss_limit`.
 
 ## Capture, exchange and integrations
 

@@ -38,7 +38,7 @@ from typing import Optional
 import kalshi_client as kc
 import allocator
 import risk
-from log_config import PROCESS_STARTED_AT, configure_logging
+from log_config import PACIFIC, PROCESS_STARTED_AT, configure_logging
 from settings_env import Environment
 
 LOG = logging.getLogger("btc15.trader")
@@ -770,6 +770,13 @@ class Trader:
                        "AND reconciled_at >= %s", (iso(self._deploy_started_at),))
         return sum((num(row["pnl"]) for row in rows), Decimal(0))
 
+    def _daily_pnl(self, now):
+        """Net P&L of live orders settled since midnight New York time (9 PM Pacific), read from trader_orders, so a
+        restart or redeploy does not reset it."""
+        rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
+                       "AND reconciled_at >= %s", (iso(risk.et_day_start(now)),))
+        return sum((num(r["pnl"]) for r in rows), Decimal(0))
+
     def _check_deploy_loss(self, pnl):
         limit = self.settings.deploy_loss_limit
         if not self._deploy_loss_blocked and risk.daily_loss_hit(limit, pnl):
@@ -787,10 +794,7 @@ class Trader:
         if problem:
             return "skipped", problem
         if s.daily_loss_limit is not None:
-            rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL "
-                           "AND reconciled_at >= %s", (iso(risk.et_day_start(now)),))
-            today = sum((num(r["pnl"]) for r in rows), Decimal(0))
-            if risk.daily_loss_hit(s.daily_loss_limit, today):
+            if risk.daily_loss_hit(s.daily_loss_limit, self._daily_pnl(now)):
                 return "skipped", "daily_loss_limit"
         if s.max_consecutive_losses is not None:
             rows = self._q("SELECT pnl FROM trader_orders WHERE mode = 'live' AND pnl IS NOT NULL AND filled > 0 "
@@ -1475,6 +1479,17 @@ class Trader:
                                       for group, count, wins, pnl, filled, incomplete in cur.fetchall()}
                 finally:
                     cur.close()
+            now = self._now()
+            started = risk.et_day_start(now).astimezone(PACIFIC)
+            today, daily_limit = self._daily_pnl(now), self.settings.daily_loss_limit
+            daily = f"Today | net {_money(today)} | "
+            if daily_limit is None:
+                daily += "limit off"
+            elif risk.daily_loss_hit(daily_limit, today):
+                daily += f"room $0.00 | limit ${daily_limit:.2f} | blocked until 9 PM Pacific"
+            else:
+                daily += f"room ${daily_limit + today:.2f} | limit ${daily_limit:.2f}"
+            daily += f" | since {started:%b} {started.day} {started.hour % 12 or 12}:{started:%M %p %Z}"
             deploy = None
             limit = self.settings.deploy_loss_limit
             if limit is not None:
@@ -1492,6 +1507,7 @@ class Trader:
                 for group, label in enumerate(TOTAL_LABELS):
                     if group < 4 or group in stats:
                         self._log_total_row(prefix + label, stats.get(group, empty))
+            LOG.info("trade totals | %s", daily)
             if deploy:
                 LOG.info("trade totals | %s", deploy)
         except Exception as exc:
@@ -1723,6 +1739,8 @@ class Trader:
             "recent": self._q("SELECT %s FROM trader_orders ORDER BY created_at DESC LIMIT 10" % columns),
             "pnl_today_live": str(sum(pnl.values(), Decimal(0))),
             "pnl_today_live_by_entry": {kind: str(value) for kind, value in pnl.items()},
+            "pnl_today_since": risk.et_day_start(now).astimezone(PACIFIC).strftime("%Y-%m-%d %H:%M %Z"),
+            "daily_loss_limit": None if s.daily_loss_limit is None else str(s.daily_loss_limit),
         }
 
 

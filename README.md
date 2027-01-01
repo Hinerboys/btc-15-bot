@@ -146,7 +146,7 @@ Both rules pick the side favored by BTC spot versus strike. An exact tie has no 
 | `BTC_SAFETY_MAX_QUOTE_AGE_S` | `MAX_QUOTE_AGE_S` | `5` | Default | Maximum book quote age, in seconds. |
 | `BTC_SAFETY_ORDER_TTL_S` | `ORDER_TTL_S` | `45` | `45` | Maximum order lifetime, enforced by exchange expiry and cancellation. |
 | `BTC_SAFETY_CANCEL_BEFORE_CLOSE_S` | `CANCEL_BEFORE_CLOSE_S` | `30` | `30` | End resting orders by this many seconds before close. |
-| `BTC_SAFETY_DAILY_LOSS_LIMIT_USD` | `DAILY_LOSS_LIMIT` | Off | Default | Stop new entries once realized live loss reaches this amount in the US Eastern day. |
+| `BTC_SAFETY_DAILY_LOSS_LIMIT_USD` | `DAILY_LOSS_LIMIT` | Off | `400` (startup log) | Stop new entries once net realized live P&L reaches this loss in the US Eastern day, which starts at 9 PM Pacific. It is read from saved trades, so restarts and redeploys do not reset it. Logged as `trade totals \| Today \| net ... \| room ... \| limit ...` next to the `Deploy` line, at startup and after each settled trade. |
 | `BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD` | None | Off | Not yet deployed | Block all new live entries until restart when the net live P&L realized since process start reaches this loss. Wins offset losses. The startup and settlement totals show deploy net P&L and the room before the limit. |
 | `BTC_SAFETY_MAX_CONSECUTIVE_LOSSES` | `MAX_CONSECUTIVE_LOSSES` | Off | Default | Halt after this many sequential losing live trades until resumed. |
 | `BTC_SAFETY_BALANCE_TOLERANCE_CENTS` | `BALANCE_TOLERANCE_CENTS` | `5` | Default | Account balance reconciliation tolerance, plus one cent per requested contract for rounding. |

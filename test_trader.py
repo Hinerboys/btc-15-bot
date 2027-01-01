@@ -1056,6 +1056,32 @@ def test_settlement_latches_deploy_loss_before_the_next_entry(tmp_path, caplog):
     assert rig.halt_text() is None
 
 
+
+def test_totals_show_the_daily_loss_beside_the_deploy_loss_across_redeploys(tmp_path, caplog):
+    config = {"DAILY_LOSS_LIMIT": "400", "BTC_SAFETY_DEPLOY_LOSS_LIMIT_USD": "200"}
+    rig = Rig(tmp_path, **config)
+    day = risk.et_day_start(datetime.fromtimestamp(rig.ex.now, timezone.utc)).timestamp()
+    rig.seed(pnl="-500", reconciled=day - 1)               # before 9 PM Pacific: yesterday
+    rig.seed(pnl="-150", reconciled=day)                   # today, settled under an earlier deploy
+    rig.seed(pnl="-900", mode="paper", reconciled=day)
+    rig.ex.sleep(1)
+    rig.t = rig.trader(**config)                           # a redeploy resets only the deploy counter
+    rig.seed(pnl="-50", reconciled=rig.ex.now)
+    with caplog.at_level(logging.INFO):
+        rig.t.log_totals()
+    assert messages(caplog, "totals")[-2:] == [
+        "trade totals | Today | net -$200.00 | room $200.00 | limit $400.00 | since Dec 23 9:00 PM PST",
+        "trade totals | Deploy | net -$50.00 | room $150.00 | limit $200.00"]
+    status = rig.t.status()
+    assert (status["pnl_today_live"], status["pnl_today_since"], status["daily_loss_limit"]) == (
+        "-200", "2026-12-23 21:00 PST", "400")
+    rig.seed(pnl="-200", reconciled=rig.ex.now)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rig.t.log_totals()
+    assert "Today | net -$400.00 | room $0.00 | limit $400.00 | blocked until 9 PM Pacific | since Dec 23" in caplog.text
+    assert enter(rig.t).reason == "deploy_loss_limit"
+
 def test_consecutive_loss_limit_halts_until_resumed(tmp_path):
     rig = Rig(tmp_path, MAX_CONSECUTIVE_LOSSES=2)
     rig.seed(pnl="-0.48", reconciled=T0 - 3000)
@@ -1375,7 +1401,7 @@ def test_totals_split_legacy_late_orders_without_guessing(tmp_path, caplog):
         f"trade totals | {label} | {count} trades | W/L {count}/0 (100.0%) | P&L +${pnl}.00 | {pnl} contracts filled"
         for label, count, pnl in [("All-time", 5, 15), ("Early", 1, 1), ("Late 80", 1, 2), ("Late 70", 1, 3),
                                   ("Sniper", 1, 4), ("Late 80/sniper (pre-split)", 1, 5)]
-    ]
+    ] + ["trade totals | Today | net +$15.00 | limit off | since Dec 23 9:00 PM PST"]
 
 
 def test_totals_read_failure_does_not_change_reconciliation(tmp_path, monkeypatch, caplog):

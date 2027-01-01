@@ -484,7 +484,8 @@ def test_startup_logs_existing_live_totals_once(tmp_path, monkeypatch, caplog):
     live_hook.startup()
     assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("trade totals |")] == [
         f"trade totals | {label} | 0 trades | W/L 0/0 (N/A) | P&L +$0.00 | 0 contracts filled"
-        for label in ("All-time", "Early", "Late 80", "Late 70", "Sniper")]
+        for label in ("All-time", "Early", "Late 80", "Late 70", "Sniper")] + [
+        "trade totals | Today | net +$0.00 | limit off | since Dec 23 9:00 PM PST"]
 
 
 # ---- through bot.hand_to_trader into the real trader, on the fake exchange (no network)
