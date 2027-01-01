@@ -35,6 +35,7 @@ ORDER_COLUMNS = ("client_order_id, ticker, direction, outcome, price_cents, cont
                  "created_at, close_time, result, cost, fees, payout, pnl, reconciled_at, error, entry_kind, late_rule")
 LOG_LIMIT = 300
 RECENT_LIMIT = 50
+STALE_S = 3600
 UPDATES_SCHEMA = """CREATE TABLE IF NOT EXISTS dashboard_updates (
     id BIGSERIAL PRIMARY KEY,
     bot TEXT NOT NULL CHECK (bot IN ('btc', 'coins')),
@@ -181,13 +182,22 @@ def load_orders(cur, bot, mode):
     return out
 
 
+def stale(order):
+    """A filled order still unsettled long after its market closed; the bot's own settle grace is 10 minutes."""
+    close = parse_time(order["close_time"])
+    return order["pnl"] is None and close is not None and (datetime.now(timezone.utc) - close).total_seconds() > STALE_S
+
+
 def tally(orders):
-    """Counts and money over the orders that filled (live) or were recorded (paper)."""
+    """Counts and money over the orders that filled (live) or were recorded (paper). Stale unsettled orders are
+    left out of every figure and only counted as `incomplete`."""
     took = [o for o in orders if (num(o["filled"]) or 0) > 0]
+    incomplete = [o for o in took if stale(o)]
+    took = [o for o in took if not stale(o)]
     settled = [o for o in took if o["pnl"] is not None]
     wins = sum(1 for o in settled if o["won"])
-    return {"orders": len(orders), "filled": len(took), "settled": len(settled), "wins": wins,
-            "losses": len(settled) - wins, "pending": len(took) - len(settled),
+    return {"orders": len(orders) - len(incomplete), "filled": len(took), "settled": len(settled), "wins": wins,
+            "losses": len(settled) - wins, "pending": len(took) - len(settled), "incomplete": len(incomplete),
             "win_rate": flt(Decimal(wins) / len(settled)) if settled else None,
             "pnl": flt(sum((num(o["pnl"]) for o in settled), Decimal(0))),
             "fees": flt(sum((num(o["fees"]) or Decimal(0) for o in settled), Decimal(0)))}
