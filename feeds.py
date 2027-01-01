@@ -266,10 +266,10 @@ class Spot:
         return (when - self.time).total_seconds()
 
 
-def fetch_spot(timeout=5.0):
+def fetch_spot(timeout=5.0, *, product=cfg.PRODUCT):
     """Latest BTC-USD trade from Coinbase's REST ticker (CDN-cached for about 1 s)."""
     started = time.perf_counter()
-    data = coinbase_get("/products/%s/ticker" % cfg.PRODUCT, timeout=timeout, code="spot_unavailable")
+    data = coinbase_get("/products/%s/ticker" % product, timeout=timeout, code="spot_unavailable")
     latency = (time.perf_counter() - started) * 1000
     received = CLOCK.now()
     try:
@@ -417,24 +417,24 @@ def normalize(m):
             "volume": to_decimal(m.get("volume_fp")), "open_interest": to_decimal(m.get("open_interest_fp"))}
 
 
-def market_ticker(open_time):
+def market_ticker(open_time, *, series=SERIES):
     """Ticker of the market that opens at `open_time`. The event is named for the CLOSE time in US Eastern, e.g.
     KXBTC15M-26DEC241045-45 closes 10:45 ET on Dec 24 2026. Markets exist about 18 h before they open, so the next
     one can be looked up by ticker instead of discovered through the cached market list."""
     from zoneinfo import ZoneInfo
     close = (open_time + timedelta(minutes=cfg.MARKET_MINUTES)).astimezone(ZoneInfo("America/New_York"))
-    return "%s-%02d%s%02d%02d%02d-%02d" % (SERIES, close.year % 100, _MONTHS[close.month - 1], close.day,
+    return "%s-%02d%s%02d%02d%02d-%02d" % (series, close.year % 100, _MONTHS[close.month - 1], close.day,
                                            close.hour, close.minute, close.minute)
 
 
-def resolve_market(open_time, timeout=5.0):
+def resolve_market(open_time, timeout=5.0, *, series=SERIES):
     """The Kalshi market object that opens at `open_time`, or None. The computed ticker is always verified against the
     market's open_time: /orderbook answers 200 with an empty book even for a ticker that does not exist."""
     def opens_then(market):
         return abs((parse_time(market["open_time"]) - open_time).total_seconds()) < 2
 
     try:
-        ticker = market_ticker(open_time)
+        ticker = market_ticker(open_time) if series == SERIES else market_ticker(open_time, series=series)
     except Exception as exc:  # e.g. no tz database installed: use the close-time lookup below
         LOG.warning("ticker computation failed | %s: %s", type(exc).__name__, exc)
         ticker = None
@@ -446,7 +446,7 @@ def resolve_market(open_time, timeout=5.0):
         except NotFound:
             pass
     close_ts = int((open_time + timedelta(minutes=cfg.MARKET_MINUTES)).timestamp())
-    page, _ = kalshi_markets_page({"series_ticker": SERIES, "min_close_ts": close_ts, "max_close_ts": close_ts,
+    page, _ = kalshi_markets_page({"series_ticker": series, "min_close_ts": close_ts, "max_close_ts": close_ts,
                                    "limit": 5}, timeout)
     return next((m for m in page if opens_then(m)), None)
 

@@ -1,4 +1,4 @@
-"""Order lifecycle for KXBTC15M: entry, cancel and reconcile one live ticker at a time. Paper by default.
+"""Order lifecycle for 15-minute markets: entry, cancel and reconciliation. Paper by default.
 
 With LIVE unset nothing in here calls Kalshi. Live needs LIVE=1, credentials and no kill switch. Every live
 order is sent from Trader._enter_live, after its database row is written, so a crash or timeout can never lose
@@ -23,6 +23,8 @@ import argparse
 import json
 import logging
 import math
+import os
+import re
 import sys
 import time
 from contextlib import contextmanager
@@ -32,6 +34,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Optional
 
 import kalshi_client as kc
+import allocator
 import risk
 from log_config import PROCESS_STARTED_AT, configure_logging
 from settings_env import Environment
@@ -50,6 +53,7 @@ MAX_CANCEL_ATTEMPTS = 3
 VERIFY_TRIES = 3
 STATEMENT_TIMEOUT_MS = 20000  # a stalled database must not freeze the bot's cycle inside a trade call
 ORDERS_LOCK = 1550001502
+COIN_RELATION = re.compile(r"\btrader_(?=(?:orders|fills|state|order_slot|open_live|one_open_live)\b|orders_)")
 _TS = "%Y-%m-%dT%H:%M:%S.%fZ"
 ENTRY_KINDS = ("opening", "late", "late70")
 ENTRY_KIND_CHECK = f"CONSTRAINT trader_entry_kind_slots CHECK (entry_kind IN {ENTRY_KINDS})"
@@ -221,11 +225,14 @@ def _default_client(settings):
 class _Db:
     """One connection. SQL uses %s placeholders (psycopg2 in production); sqlite3 is converted for tests."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, coins=False):
         self.conn = conn
+        self.coins = coins
         self.lite = type(conn).__module__.split(".")[0] == "sqlite3"
 
     def run(self, sql, params=()):
+        if self.coins:
+            sql = COIN_RELATION.sub("coin_trader_", sql)
         params = list(params)
         if self.lite:
             sql = sql.replace("%s", "?")
@@ -242,7 +249,8 @@ class _Db:
             else:
                 have = {r[0] for r in self.run(
                     "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = current_schema() AND table_name = %s", (table,)).fetchall()}
+                    "WHERE table_schema = current_schema() AND table_name = %s",
+                    (f"coin_{table}" if self.coins else table,)).fetchall()}
             if column not in have:      # checked first: ALTER TABLE takes a lock even when it changes nothing
                 self.run("ALTER TABLE %s ADD COLUMN %s%s %s" % (table, "" if self.lite else "IF NOT EXISTS ",
                                                                 column, kind))
@@ -329,8 +337,19 @@ class EntryResult:
 # ---- trader ---------------------------------------------------------------------------------------------
 
 class Trader:
-    def __init__(self, settings=None, *, connect=None, client_factory=None, clock=None, sleep=time.sleep):
+    def __init__(self, settings=None, *, connect=None, client_factory=None, clock=None, sleep=time.sleep,
+                 coin_sizes=None, btc_allocation=False):
         self.settings = settings or risk.Settings.from_env()
+        self._coin_sizes = dict(coin_sizes or {})
+        if self._coin_sizes and (self.settings.subaccount != 1 or self.settings.exchange_index != 2
+                                 or kc.SERIES in self._coin_sizes):
+            raise ValueError("coin trader requires non-BTC series on subaccount 1 / exchange 2")
+        if btc_allocation and (self._coin_sizes or not self.settings.live or self.settings.subaccount != 0
+                               or self.settings.exchange_index != 2 or self.settings.env != "prod"):
+            raise ValueError("BTC_ALLOCATOR_COORDINATION requires live prod BTC on explicit subaccount 0 / exchange 2")
+        self._btc_allocation = btc_allocation
+        self._funding = bool(self._coin_sizes) or btc_allocation
+        self._allocator_lease = None
         self._connect = connect or _default_connect
         self._client_factory = client_factory or _default_client
         self._clock, self._sleep = time.time if clock is None else clock, sleep
@@ -360,12 +379,14 @@ class Trader:
     def _db(self):
         conn = self._connect()
         try:
-            db = _Db(conn)
+            db = _Db(conn, coins=bool(self._coin_sizes))
             if not self._ready:
                 db.order_lock()
                 for ddl in SCHEMA:
                     db.run(ddl)
                 db.migrate_orders()
+                if self._funding:
+                    db.run(allocator.DDL)
                 conn.commit()
                 self._ready = True
             yield db
@@ -401,13 +422,22 @@ class Trader:
                 "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                 (name, value, iso(self._now())))
 
-    def _insert(self, row, *, known_slots=None):
+    def _wallet_scope_ready(self, db):
+        if not self._coin_sizes or self.settings.env != "prod":
+            return True
+        return not db.lite and allocator.btc_ready(db)
+
+    def _insert(self, row, *, known_slots=None, funding_epoch=None):
         cols = list(row)
         sql = "INSERT INTO trader_orders (%s) VALUES (%s) ON CONFLICT DO NOTHING" % (
             ", ".join(cols), ", ".join(["%s"] * len(cols)))
         with self._db() as db:
             if row["mode"] == "live":
                 db.order_lock()
+                if self._funding and allocator.fence(db) != (funding_epoch, False):
+                    return False
+                if not self._wallet_scope_ready(db):
+                    return False
                 open_rows = db.run(
                     "SELECT ticker, status FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL"
                 ).fetchall()
@@ -594,6 +624,9 @@ class Trader:
         if late is not None:
             return self._enter(ticker, direction, limit, _seconds(d.get("spot_age_s")), quote_age, bid, ask,
                                d.get("close_time"), late=late)
+        if self._coin_sizes:
+            return self._enter(ticker, direction, limit, _seconds(d.get("spot_age_s")), quote_age, bid, ask,
+                               d.get("close_time"), contracts, deadline=d.get("scan_deadline"))
         return self.enter(ticker, direction, limit, _seconds(d.get("spot_age_s")),
                           quote_age, bid, ask, d.get("close_time"), contracts)
 
@@ -628,18 +661,23 @@ class Trader:
         return risk.check_entry(s, direction, observed, *ages, to_close)
 
     def _enter(self, ticker, direction, limit_price_cents, spot_age_s, quote_age_s, best_bid, best_ask, close_time,
-               contracts=None, *, late=None):
+               contracts=None, *, late=None, deadline=None):
         s, now, mode = self.settings, self._now(), self._mode()
         if contracts is not None and (isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1):
             return self._skip(ticker, "bad_contracts", mode)
-        size = late.contracts if late else s.contracts
+        series = ticker.partition("-")[0] if isinstance(ticker, str) else ""
+        size = late.contracts if late else self._coin_sizes.get(series, s.contracts)
         percent = size if isinstance(size, risk.BalancePercent) else None
         if isinstance(size, int):
             contracts = size if contracts is None else min(contracts, size)
         close_dt = parse_time(close_time)
         ages = (spot_age_s, quote_age_s, best_bid, best_ask)
         problem = self._check_price_and_time(direction, limit_price_cents, ages, close_dt, now, late)
-        if not problem and not (isinstance(ticker, str) and ticker.startswith(SERIES_PREFIX)):
+        if deadline is not None and now.timestamp() >= deadline:
+            problem = "scan_entry_late"
+        permitted = (series in self._coin_sizes and "-" in ticker if self._coin_sizes else
+                     isinstance(ticker, str) and ticker.startswith(SERIES_PREFIX))
+        if not problem and not permitted:
             problem = "wrong_series"
         if problem:
             return self._entry_skip(ticker, problem, mode, direction, limit_price_cents, best_bid, best_ask, late)
@@ -647,7 +685,8 @@ class Trader:
         buffer = late.price_buffer_cents if late else s.entry_buffer_cents
         limit = min(observed + buffer, self._band(late)[1])
         try:
-            cid = risk.client_order_id(ticker, outcome, entry_kind=late.kind if late else "opening")
+            cid = risk.client_order_id(ticker, outcome, entry_kind=late.kind if late else "opening",
+                                       namespace="c15" if self._coin_sizes else "b15")
         except ValueError:
             return self._skip(ticker, "bad_ticker", mode)
 
@@ -665,7 +704,7 @@ class Trader:
                     return EntryResult("halted", reason, ticker, cid, mode=mode)
                 return self._skip(ticker, reason, mode)
             return self._enter_live(ticker, direction.upper(), outcome, cid, observed, limit, now,
-                                    ages, contracts, late, percent=percent)
+                                    ages, contracts, late, percent=percent, deadline=deadline)
         if percent is not None:
             return self._skip(ticker, "size_requires_live_balance", mode, size_pct=percent)
         return self._enter_paper(ticker, direction.upper(), outcome, cid, observed, limit, now, close_dt, contracts,
@@ -694,10 +733,13 @@ class Trader:
             "late_rule": late.rule if late else None,
         }
 
-    @staticmethod
-    def _open_problem(rows, ticker):
+    def _open_problem(self, rows, ticker):
         prior_unreconciled = False
         for market, state in rows:
+            if self._coin_sizes:
+                if market.partition("-")[0] == ticker.partition("-")[0]:
+                    return "coin_slot_unreconciled"
+                continue
             if market == ticker and state in ("unknown", "submitting"):
                 return "unresolved_sibling"
             if market != ticker:
@@ -770,8 +812,17 @@ class Trader:
         return EntryResult(status, reason, ticker, cid, "", "live")
 
     def _enter_live(self, ticker, direction, outcome, cid, observed, limit, now, ages, contracts, late=None,
-                    *, percent=None):
+                    *, percent=None, deadline=None):
         s = self.settings
+        funding_epoch = None
+        if self._funding:
+            with self._db() as db:
+                funding_epoch, pending = allocator.fence(db)
+                ready = self._wallet_scope_ready(db)
+            if pending:
+                return self._skip(ticker, "allocation_pending", "live")
+            if not ready:
+                return self._skip(ticker, "btc_wallet_isolation_unverified", "live")
         try:
             client = self._get_client()
         except kc.KalshiError as exc:
@@ -831,6 +882,10 @@ class Trader:
             contracts = low
         cost = required(contracts)
         if balance < cost:
+            if self._funding:
+                with self._db() as db:
+                    if allocator.fence(db) != (funding_epoch, False):
+                        return self._skip(ticker, "allocation_changed_balance", "live")
             self.halt("insufficient_funds", "balance $%s is below the $%s cost of one entry" % (balance, cost))
             return EntryResult("halted", "insufficient_funds", ticker, cid, "", "live")
         # the preflight calls took time: judge the caller's ages and the time to the close again, as of now
@@ -839,6 +894,8 @@ class Trader:
         problem = self._check_price_and_time(direction, observed,
                                              (_older(ages[0], elapsed), _older(ages[1], elapsed), *ages[2:]),
                                              close_dt, later, late)
+        if deadline is not None and later.timestamp() >= deadline:
+            problem = "scan_entry_late"
         if problem:
             return self._entry_skip(ticker, problem, "live", direction, observed, ages[2], ages[3], late)
         expiration_ts = risk.order_expiry(later.timestamp(), close_dt.timestamp(), s)
@@ -851,7 +908,7 @@ class Trader:
 
         row = self._new_row(ticker, direction, outcome, cid, limit, "live", "submitting", later,
                             datetime.fromtimestamp(expiration_ts, timezone.utc), close_dt, balance, contracts, late)
-        if not self._insert(row, known_slots=known_slots):
+        if not self._insert(row, known_slots=known_slots, funding_epoch=funding_epoch):
             reason = ("already_attempted" if self._attempted(ticker, late) else
                       self._live_open_problem(ticker) or "entry_reservation_changed")
             return self._skip(ticker, reason, "live")
@@ -870,7 +927,8 @@ class Trader:
             sending_at = self._now()
             elapsed = max(0, (sending_at - now).total_seconds())
             exchange_now = sending_at.timestamp() + max(0, -(client.skew_s or 0))
-            problem = ("late_too_late" if expiration_ts - exchange_now < late.min_rest else
+            problem = ("scan_entry_late" if deadline is not None and sending_at.timestamp() >= deadline else
+                       "late_too_late" if late and expiration_ts - exchange_now < late.min_rest else
                        self._check_price_and_time(direction, observed,
                                                  (_older(ages[0], elapsed), _older(ages[1], elapsed), *ages[2:]),
                                                  close_dt, sending_at, late))
@@ -878,7 +936,7 @@ class Trader:
                 raise LateSendBlocked(problem)
 
         try:
-            send_guard = {"before_send": check_late_send} if late else {}
+            send_guard = {"before_send": check_late_send} if late or deadline is not None else {}
             resp = self._api(client.create_order, ticker, outcome, limit, contracts, cid,
                              expiration_ts=expiration_ts, post_only=False, **send_guard)
         except LateSendBlocked as exc:
@@ -1028,7 +1086,8 @@ class Trader:
         for row in rows:
             try:
                 self._advance(client, row, now, blocked, summary,
-                              reconcile=row["client_order_id"] == last_by_ticker[row["ticker"]])
+                              reconcile=(row is rows[-1] if self._coin_sizes else
+                                         row["client_order_id"] == last_by_ticker[row["ticker"]]))
             except kc.KalshiError as exc:
                 _log(logging.WARNING, "error", ticker=row["ticker"], stage="manage", error=exc)
             except Exception as exc:
@@ -1240,27 +1299,28 @@ class Trader:
     def _reconcile(self, client, row, now, summary):
         """Check each order's fills, then reconcile the market against its earliest open cash baseline."""
         s, ticker = self.settings, row["ticker"]
-        all_rows = self._q("SELECT * FROM trader_orders WHERE ticker = %s AND mode = 'live' "
-                           "ORDER BY created_at, entry_kind DESC", (ticker,))
+        group_filter, group_params = self._reconcile_scope(ticker)
+        order_by = " ORDER BY created_at, entry_kind DESC"
+        all_rows = self._q("SELECT * FROM trader_orders WHERE mode = 'live'" + group_filter + order_by, group_params)
         rows = [r for r in all_rows if r["reconciled_at"] is None]
         if not rows or any(r["status"] not in ("filled", "canceled", "not_found") for r in rows):
             return
         first = rows[0]
         orders = {r["exchange_order_id"]: r for r in rows if r["exchange_order_id"]}
         fills = {r["client_order_id"]: [] for r in rows}
-        recorded = {f["fill_id"]: f["exchange_order_id"] for f in self._q(
-            "SELECT fill_id, exchange_order_id FROM trader_fills WHERE ticker = %s", (ticker,))}
+        recorded = {f["fill_id"]: (f["exchange_order_id"], f["ticker"]) for f in self._q(
+            "SELECT fill_id, exchange_order_id, ticker FROM trader_fills WHERE 1=1" + group_filter, group_params)}
         foreign = []
         for fill in self._fills_since_creation(client, first):
             oid = fill.get("order_id")
-            if oid in orders and fill.get("ticker") == ticker:
+            if oid in orders and fill.get("ticker") == orders[oid]["ticker"]:
                 fills[orders[oid]["client_order_id"]].append(fill)
-            elif not oid or recorded.get(fill.get("fill_id")) != oid or fill.get("ticker") != ticker:
+            elif not oid or recorded.get(fill.get("fill_id")) != (oid, fill.get("ticker")):
                 foreign.append(fill)
         if foreign:
             # A sibling may have been reserved by another process during the fill request.
-            if self._q("SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live' "
-                       "AND reconciled_at IS NULL ORDER BY created_at, entry_kind DESC", (ticker,)) != [
+            if self._q("SELECT client_order_id FROM trader_orders WHERE mode = 'live' "
+                       "AND reconciled_at IS NULL" + group_filter + order_by, group_params) != [
                            {"client_order_id": r["client_order_id"]} for r in rows]:
                 return
             seen = sorted({"%s on %s" % (f.get("order_id") or "no order id", f.get("ticker")) for f in foreign})
@@ -1277,27 +1337,35 @@ class Trader:
                 return self._finish_group(rows, fills, summary, now, issue="fills_mismatch")
             self._clear_mismatch(order, "fills_mismatch")
 
-        result = None
-        if any(num(order["filled"]) for order in rows):
-            market = self._api(client.get_market, ticker, auth=False)
+        results = {}
+        for market_ticker in dict.fromkeys(order["ticker"] for order in rows if num(order["filled"])):
+            market = self._api(client.get_market, market_ticker, auth=False)
             result = market.get("result") or ""
             if market.get("status") != "finalized" or result not in ("yes", "no"):
-                close = parse_time(first["close_time"])
+                close = parse_time(next(order["close_time"] for order in rows if order["ticker"] == market_ticker))
                 if close is not None and (now - close).total_seconds() > SETTLE_GRACE_S:
                     self.halt("settlement_overdue", "%s is %s with result %r, %d s after the close"
-                              % (ticker, market.get("status"), result, (now - close).total_seconds()))
+                              % (market_ticker, market.get("status"), result, (now - close).total_seconds()))
                 return
+            results[market_ticker] = result
 
         totals = {}
         for order in rows:
             cid = order["client_order_id"]
             filled = num(order["filled"]) or Decimal(0)
+            result = results.get(order["ticker"])
             cost, fees = self._fill_totals(fills[cid], order["outcome"])
             payout = filled if result == order["outcome"] else Decimal(0)
             totals[cid] = dict(result=result if filled else None, cost=cost, fees=fees, payout=payout,
                                pnl=payout - cost - fees)
         before, balance, issue = num(first["balance_before"]), None, None
         if before is not None:
+            if self._funding:
+                with self._db() as db:
+                    _, pending = allocator.fence(db)
+                if pending:
+                    LOG.error("trade reconcile | allocation ledger pending while orders remain | %s", ticker)
+                    return
             balance = self._api(client.get_balance, s.exchange_index, force=True)["dollars"]
             expected = before + sum(t["pnl"] for t in totals.values())
             if not risk.balance_matches(expected, balance, s, sum(r["contracts"] for r in rows)):
@@ -1307,13 +1375,17 @@ class Trader:
                 issue = "balance_mismatch"
         self._finish_group(rows, fills, summary, now, totals=totals, balance=balance, issue=issue)
 
+    def _reconcile_scope(self, ticker):
+        # Coin markets share one wallet: settle the entire overlapping cohort against its first baseline.
+        return ("", ()) if self._coin_sizes else (" AND ticker = %s", (ticker,))
+
     def _finish_group(self, rows, fills, summary, now, *, totals=None, balance=None, issue=None):
         totals = totals or {}
+        group_filter, group_params = self._reconcile_scope(rows[0]["ticker"])
         with self._db() as db:
             db.order_lock()
-            live = db.run("SELECT client_order_id FROM trader_orders WHERE ticker = %s AND mode = 'live' "
-                          "AND reconciled_at IS NULL ORDER BY created_at, entry_kind DESC",
-                          (rows[0]["ticker"],)).fetchall()
+            live = db.run("SELECT client_order_id FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL"
+                          + group_filter + " ORDER BY created_at, entry_kind DESC", group_params).fetchall()
             if [r[0] for r in live] != [r["client_order_id"] for r in rows]:
                 return
             for row in rows:
@@ -1366,9 +1438,11 @@ class Trader:
         conn = None
         try:
             conn = self._connect()
-            cur = conn.cursor()
-            try:
-                cur.execute("""SELECT
+            db = _Db(conn, coins=bool(self._coin_sizes))
+            blocks = {}
+            for series in self._coin_sizes or (None,):
+                scope = " AND ticker LIKE %s" if series else ""
+                cur = db.run("""SELECT
                     CASE WHEN entry_kind = 'opening' THEN 0 WHEN entry_kind = 'late70' THEN 2
                          WHEN late_rule = 'leader' THEN 1 WHEN late_rule = 'sniper' THEN 3 ELSE 4 END,
                     SUM(complete), SUM(CASE WHEN complete = 1 AND result = outcome THEN 1 ELSE 0 END),
@@ -1378,12 +1452,13 @@ class Trader:
                                  CASE WHEN reconciled_at IS NOT NULL AND result IN ('yes', 'no')
                                            AND outcome IN ('yes', 'no') AND pnl IS NOT NULL AND fees IS NOT NULL
                                       THEN 1 ELSE 0 END AS complete
-                          FROM trader_orders WHERE mode = 'live' AND filled > 0) orders
-                    GROUP BY 1""")
-                stats = {group: (count, wins, num(pnl), num(filled), incomplete)
-                         for group, count, wins, pnl, filled, incomplete in cur.fetchall()}
-            finally:
-                cur.close()
+                          FROM trader_orders WHERE mode = 'live' AND filled > 0""" + scope + """) orders
+                    GROUP BY 1""", (series + "-%",) if series else ())
+                try:
+                    blocks[series] = {group: (count, wins, num(pnl), num(filled), incomplete)
+                                      for group, count, wins, pnl, filled, incomplete in cur.fetchall()}
+                finally:
+                    cur.close()
             deploy = None
             limit = self.settings.deploy_loss_limit
             if limit is not None:
@@ -1394,11 +1469,13 @@ class Trader:
                 if blocked:
                     deploy += " | blocked until restart"
             empty = (0, 0, Decimal(0), Decimal(0), 0)
-            total = tuple(map(sum, zip(empty, *stats.values())))
-            self._log_total_row("All-time", total)
-            for group, label in enumerate(TOTAL_LABELS):
-                if group < 4 or group in stats:
-                    self._log_total_row(label, stats.get(group, empty))
+            for series, stats in blocks.items():
+                total = tuple(map(sum, zip(empty, *stats.values())))
+                prefix = f"{series} | " if series else ""
+                self._log_total_row(prefix + "All-time", total)
+                for group, label in enumerate(TOTAL_LABELS):
+                    if group < 4 or group in stats:
+                        self._log_total_row(prefix + label, stats.get(group, empty))
             if deploy:
                 LOG.info("trade totals | %s", deploy)
         except Exception as exc:
@@ -1421,6 +1498,22 @@ class Trader:
     def initialize(self):
         with self._db():
             pass
+
+    def join_allocator(self):
+        if not self._btc_allocation or self._allocator_lease is not None:
+            return
+        self.initialize()
+        conn = self._connect()
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(allocator.LEASE_SQL, (allocator.BTC_LEASE,))
+                if not cur.fetchone()[0]:
+                    raise RuntimeError("BTC allocator coordination lease already held")
+        except BaseException:
+            conn.close()
+            raise
+        self._allocator_lease = conn
+        LOG.info("trade settings | BTC allocator coordination lease acquired")
 
     # ---- status
 
@@ -1456,7 +1549,10 @@ _default = None
 def get_trader():
     global _default
     if _default is None:
-        _default = Trader()
+        value = os.getenv("BTC_ALLOCATOR_COORDINATION", "0").strip()
+        if value not in ("0", "1"):
+            raise ValueError("BTC_ALLOCATOR_COORDINATION must be 0 or 1")
+        _default = Trader(btc_allocation=value == "1")
     return _default
 
 

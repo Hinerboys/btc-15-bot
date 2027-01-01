@@ -47,6 +47,7 @@ class Settings:
     sniper_target: int
     sniper_tolerance: int
     sniper_gap: Decimal
+    leader_require_calm: bool = True
 
     @property
     def leader70(self):
@@ -179,7 +180,8 @@ class Evaluator:
 
     def _leader(self, now):
         s = self.settings
-        return self._leader_in_window(now, "leader", s.leader, s.leader_start, s.leader_end, calm=True)
+        return self._leader_in_window(now, "leader", s.leader, s.leader_start, s.leader_end,
+                                      calm=s.leader_require_calm)
 
     def _leader70(self, now):
         return self._leader_in_window(now, "leader70", self.settings.leader70, LEADER70_START, LEADER70_END, calm=False)

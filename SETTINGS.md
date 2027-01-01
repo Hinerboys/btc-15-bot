@@ -101,3 +101,37 @@ Both rules pick the side favored by BTC spot versus strike. An exact tie has no 
 | `TEST_DATABASE_URL` | Unchanged | Unset | Unknown | Test-only PostgreSQL connection; see README for local testing. |
 
 `prod` and `demo` credentials and balances are separate. A key restricted to one subaccount must leave the subaccount setting unset or name its own. If an unrestricted key uses a non-primary subaccount, set the subaccount explicitly: Kalshi can return a combined balance if the field is omitted even though orders go to the primary account.
+## Coin worker and allocator
+
+### Railway setup (paper first)
+
+Create a separate Railway service named `crypto-15-bot`, sourced from the reviewed feature branch with automatic deploys disabled until approved. Use the repo root, one replica, no public domain, and set the **Start Command** to `python coin_bot.py` (overrides the BTC `Procfile`). Python 3.12 and `requirements.txt` are shared. Leave the collector and `btc-15-bot` services unchanged for this paper stage.
+
+| Variable on `crypto-15-bot` | Paper setup / default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` (use the actual shared Postgres service name) | The same database **and search path** used by BTC for coordination. The coin worker uses separate `coin_trader_orders`, `coin_trader_fills`, and `coin_trader_state` tables. |
+| `COIN_LIVE` | `0` | `1` explicitly permits real coin orders. |
+| `COIN_KILL_SWITCH` | `0` | `1` stops new coin orders while continuing to manage existing ones. |
+| `COIN_KALSHI_ENV` | `prod` | Use a separate, nonproduction database if testing on `demo`. The allocator requires `prod`. |
+| `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY` | Unset for fresh paper DB; required for live/allocator/management of any existing live orders | Use Railway secrets; the allocator needs an unrestricted key authorized to transfer between subaccounts. |
+| `COIN_ETH_ENABLED`, `COIN_SOL_ENABLED`, `COIN_XRP_ENABLED` | `0`, `1`, `1` | Per-coin switches. Turning a signal off does not stop its order management. |
+| `COIN_ETH_CONTRACTS`, `COIN_SOL_CONTRACTS`, `COIN_XRP_CONTRACTS` | `1` each | Positive whole count, or a percentage such as `1%` of available Subaccount 1 cash at entry. Percentage sizing requires live balance. |
+| `COIN_DAILY_LOSS_LIMIT_USD`, `COIN_DEPLOY_LOSS_LIMIT_USD` | `5`, `5` | Shared realized P&L stops across all coin rules; Eastern calendar day and process lifetime, respectively. Both accept `off`. |
+| `COIN_MAX_SPREAD_CENTS` | `2` | Maximum entry spread, in cents. |
+| `ALLOCATOR_ENABLED` | `0` | Explicit `1` allows same-shard transfers independently of `COIN_LIVE`. |
+| `ALLOCATOR_TARGETS` | `0:100,1:0` | Percent of combined Exchange 2 cash held by BTC (0) and coins (1). Do not set `0:90,1:10` without approval. |
+| `ALLOCATOR_MAX_TRANSFER_CENTS`, `ALLOCATOR_MAX_DAILY_CENTS` | `1000`, `2500` | Gross transfer caps per move and per Eastern day, including uncertain attempts. |
+
+For each `<COIN>` (`ETH`, `SOL`, or `XRP`), `COIN_<COIN>_EARLY`, `COIN_<COIN>_LATE80`, `COIN_<COIN>_LATE80_CALM`, `COIN_<COIN>_LATE70`, and `COIN_<COIN>_SNIPER` are `0`/`1` switches. Only `LATE80` is on by default for SOL and XRP, with `LATE80_CALM=0` (no range filter). Optional distance overrides in dollars are `COIN_<COIN>_EARLY_GAP_USD`, `COIN_<COIN>_CALM_RANGE_USD`, and `COIN_<COIN>_SNIPER_GAP_USD`. Early uses the 1:00 scan, 40–69¢ and 70¢ lockout, without BTC-specific historical skip filters. Pacific logs show startup settings, signal verdicts, and per-coin/per-rule live totals. The separate collector remains the source of historical snapshots.
+
+The 360-settlement-per-coin replay supported SOL and XRP Late 80 without the calm filter (net +3.49¢ and +4.22¢ per contract, respectively, after one-contract taker fees; both halves positive). XRP Late 70 was also positive but had only 10 qualifying trades in each half. No ETH rule justified enabling it in live trading. The historical cadence did not support a complete timed early scan or the calm filter, and replay did not model live slippage.
+
+### Before approving production trading or transfers
+
+1. Keep `COIN_LIVE=0` and `ALLOCATOR_ENABLED=0`. Verify there are no unreconciled BTC orders before changing BTC's subaccount scope. An unset BTC subaccount can aggregate cash and fills across both wallets.
+2. After separate approval, run the reviewed code on the existing `btc-15-bot` service, still using `python bot.py`. Keep its strategy, sizing and other settings; set `BTC_KALSHI_SUBACCOUNT=0` (remove or align legacy `KALSHI_SUBACCOUNT`), verify `BTC_KALSHI_EXCHANGE_INDEX=2`, and set `BTC_ALLOCATOR_COORDINATION=1`. Keep only one upgraded BTC worker running; do not overlap with or roll back to an uncoordinated worker while coins trade or the allocator is active. Verify the log `BTC allocator coordination lease acquired`. Production coin entries and new allocations require that lease.
+3. With user approval, configure the target split and enable the allocator if needed. Verify Exchange 2 Subaccount 1 has sufficient confirmed cash before setting `COIN_LIVE=1`, and verify the intended coins are enabled with one contract each. Only Subaccount 1 / Exchange 2 is traded by the coin bot. Do not trade or move money manually in either wallet while the workers are active.
+
+The allocator runs in the coin worker, avoiding an extra service or competing writer. It runs between 2:00 and 9:00 after the market opens, uses the shared order reservation lock, and skips if either bot has an unreconciled live order. It only reallocates cash already on Exchange 2; it does not move cash across shards. A transfer is durably journaled before one Kalshi POST. Both traders reject stale pre-transfer balance baselines and pause new live reservations until both account balances reflect the journaled changes.
+
+If a transfer is `prepared` after a timeout, rejection, or process stop, **never resend or delete the row**. Consult Kalshi transfer history and both balances before resolving the exact journal entry. Keep both workers coordinated; a pending row intentionally blocks new live entries even when new allocations are disabled. A conclusively completed but unacknowledged move can be advanced to `submitted` after operator verification so the allocator can confirm the balances. Use `verified_not_sent` only if nonexecution is conclusively verified; if uncertain, leave the gate closed.

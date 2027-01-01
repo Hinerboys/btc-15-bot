@@ -110,6 +110,7 @@ class FakeExchange:
         self.restricted_to = None        # a key locked to one subaccount: it may omit the field or name that one
         self.markets, self.books = {}, {}
         self.orders, self.fills, self.positions = {}, [], {}
+        self.transfers = set()
         self.sub_positions = {}          # contracts held by other subaccounts: {number: {ticker: {yes, no}}}
         self.log, self.faults = [], []
         self.accept_preopen = False      # take orders on a market that is still 'initialized'
@@ -357,6 +358,13 @@ class FakeExchange:
                 return self._get_book(parts[1])
             if endpoint == "/portfolio/balance":
                 return self._balance(params)
+            if endpoint == "/portfolio/subaccounts/balances":
+                subs = [0, *self.sub_balances] if self.restricted_to is None else [self.restricted_to]
+                return self._resp(200, {"subaccount_balances": [
+                    {"subaccount_number": sub, "exchange_index": shard, "balance": money(amount),
+                     "updated_ts": int(self.now)}
+                    for sub in subs for shard, amount in self.wallet(sub).items()
+                ]})
             if endpoint == "/portfolio/orders":
                 return self._list_orders(params)
             if parts[:2] == ["portfolio", "orders"] and len(parts) == 3:
@@ -367,6 +375,18 @@ class FakeExchange:
                 return self._list_positions(params)
         if method == "POST" and endpoint == "/portfolio/events/orders":
             return self._create(body)
+        if method == "POST" and endpoint == "/portfolio/subaccounts/transfer":
+            cid, index = body["client_transfer_id"], body["exchange_index"]
+            source, dest = body["from_subaccount"], body["to_subaccount"]
+            amount = D(body["amount_cents"]) / 100
+            assert source != dest and index >= 0 and amount > 0
+            if cid not in self.transfers:
+                if self.wallet(source)[index] < amount:
+                    return self._error(400, "insufficient_balance")
+                self.wallet(source)[index] -= amount
+                self.wallet(dest)[index] += amount
+                self.transfers.add(cid)
+            return self._resp(200, {})
         if method == "DELETE" and parts[:3] == ["portfolio", "events", "orders"] and len(parts) == 4:
             return self._cancel_route(parts[3], params)
         raise AssertionError("the fake exchange does not model %s %s" % (method, endpoint))

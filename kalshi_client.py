@@ -559,14 +559,15 @@ class KalshiClient:
 
     # ---- authenticated reads
 
-    def get_balance(self, exchange_index=None, *, force=False):
+    def get_balance(self, exchange_index=None, *, force=False, subaccount=None):
         """Available balance. Kalshi allows 1 call/s, so results are cached briefly and calls are spaced.
 
         Returns {'dollars': Decimal, 'cents': int, 'breakdown': {exchange_index: Decimal dollars}, ...}.
         With exchange_index the figure is that shard's balance; without it, all shards combined.
         """
+        cache_key = exchange_index if subaccount is None else (exchange_index, check_subaccount(subaccount))
         now = self._clock()
-        cached = self._balance_cache.get(exchange_index)
+        cached = self._balance_cache.get(cache_key)
         if cached is not None and not force and now - cached[0] < self._balance_ttl:
             return cached[1]
         if self._balance_last is not None:
@@ -574,7 +575,8 @@ class KalshiClient:
             if wait > 0:
                 self._sleep(wait)
         data = self._request("GET", "/portfolio/balance",
-                             params={"exchange_index": exchange_index, "subaccount": self.subaccount})
+                             params={"exchange_index": exchange_index,
+                                     "subaccount": self.subaccount if subaccount is None else subaccount})
         self._balance_last = self._clock()
         if data.get("balance_dollars") not in (None, ""):
             amount = dec(data["balance_dollars"])
@@ -585,8 +587,39 @@ class KalshiClient:
         breakdown = {int(e["exchange_index"]): dec(e["balance"]) for e in data.get("balance_breakdown") or []}
         result = {"dollars": amount, "cents": int((amount * 100).to_integral_value(ROUND_FLOOR)),
                   "breakdown": breakdown, "updated_ts": data.get("updated_ts"), "exchange_index": exchange_index}
-        self._balance_cache[exchange_index] = (self._balance_last, result)
+        self._balance_cache[cache_key] = (self._balance_last, result)
         return result
+
+    def subaccount_balances(self):
+        data = self._request("GET", "/portfolio/subaccounts/balances")
+        try:
+            rows = data["subaccount_balances"]
+            if not isinstance(rows, list):
+                raise TypeError
+            balances = {}
+            for row in rows:
+                sub, shard, raw = row["subaccount_number"], row["exchange_index"], row["balance"]
+                if type(sub) is not int or type(shard) is not int or shard < 0 or not isinstance(raw, str) or not raw:
+                    raise ValueError
+                check_subaccount(sub)
+                balance = Decimal(raw)
+                if not balance.is_finite() or balance < 0 or (sub, shard) in balances:
+                    raise ValueError
+                balances[(sub, shard)] = balance
+            return balances
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            raise KalshiError("unexpected /portfolio/subaccounts/balances reply") from None
+
+    def transfer_subaccounts(self, source, destination, cents, transfer_id, exchange_index):
+        """One authenticated write; the caller must persist the id before attempting it."""
+        check_subaccount(source)
+        check_subaccount(destination)
+        if source is None or destination is None or source == destination or type(cents) is not int or cents <= 0:
+            raise ValueError("transfer requires distinct subaccounts and positive whole cents")
+        return self._request("POST", "/portfolio/subaccounts/transfer", body={
+            "from_subaccount": source, "to_subaccount": destination, "amount_cents": cents,
+            "client_transfer_id": transfer_id, "exchange_index": exchange_index,
+        })
 
     def get_order(self, order_id):
         """One order. Reads are eventually consistent, so a brand-new order can briefly 404."""

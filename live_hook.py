@@ -229,7 +229,7 @@ class Scan:
     """Consume the capture loop's observations; never trade after a missing or late check."""
 
     def __init__(self, ticker, opened, clock, min_distance, max_seconds, rules, config=(5, 60, 5, (60,)),
-                 submit=None, *, lockout_max_cents=None):
+                 submit=None, *, lockout_max_cents=None, filter_rules=None):
         self.ticker, self.opened, self.clock = ticker, opened, clock
         self.min_distance, self.max_seconds, self.rules = min_distance, max_seconds, rules
         self.lockout_max_cents = rules.max_entry_cents if lockout_max_cents is None else lockout_max_cents
@@ -238,7 +238,7 @@ class Scan:
         self.events = sorted(self.lock_checks | set(self.marks))
         self.index, self.done = 0, False
         self.submit = submit or self._submit
-        self.filter_rules = entry_filter.settings()
+        self.filter_rules = entry_filter.settings() if filter_rules is None else filter_rules
 
     def _stop(self, reason, **fields):
         self.done = True
@@ -385,6 +385,8 @@ def startup():
             try:
                 with _trade_lock:
                     instance = trader.get_trader()
+                    if os.getenv("BTC_ALLOCATOR_COORDINATION", "0").strip() == "1":
+                        instance.join_allocator()
                 rules = instance.settings
                 fields["mode"] = "live" if rules.live else "paper"
             except ValueError as exc:

@@ -12,6 +12,8 @@ Run tests: `pip install -r requirements.txt pytest pgserver && python -m pytest 
 - Each Kalshi `KXBTC15M` market gets one prediction ~1 minute after it opens (UP / DOWN / STAY), graded against Kalshi's official result. STAY is not graded.
 - **Deploying a version that adds columns or tables.** The first start runs a one-time, idempotent schema upgrade (see "Data capture"). Stop the old running instance before the first deploy of this version: it can leave a session that is idle inside a transaction, and that session can delay the one-time `ALTER TABLE` by up to about 45 seconds (the upgrade retries for that long; if the old session still holds its lock after that, start-up fails with a lock error and Railway restarts the worker). Nothing is lost either way, and later deploys take no table locks.
 
+The ETH/SOL/XRP worker and optional shared cash allocator use a separate Railway service and start command. See [Coin worker and allocator setup](SETTINGS.md#coin-worker-and-allocator).
+
 ## Deploy log
 The bot and trader CLI prefix log lines with Pacific time (`America/Los_Angeles`), including `PST` or `PDT`. This changes only the log prefix; stored timestamps and Kalshi timestamps remain in UTC.
 
