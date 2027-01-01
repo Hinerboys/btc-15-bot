@@ -261,3 +261,74 @@ def test_startup_with_the_lease_held_still_completes(funding, db_url, monkeypatc
         rival.close()
     assert "startup report failed" not in caplog.text
     assert "allocator lease=waiting" in caplog.text and "trade totals | All-time" in caplog.text
+
+
+class _FailsOnCommit:
+    """A real lease connection whose transaction exit raises after the lock query has returned."""
+
+    def __init__(self, conn):
+        self.conn, self.closed = conn, False
+
+    def cursor(self):
+        return self.conn.cursor()
+
+    def __enter__(self):
+        self.conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.conn.__exit__(*exc)
+        raise psycopg2.OperationalError("commit lost")
+
+    def close(self):
+        self.closed = True
+        self.conn.close()
+
+
+def test_a_failed_commit_after_a_granted_lock_is_not_an_acquisition(funding, db_url, caplog):
+    caplog.set_level(logging.INFO)
+    ex, btc, coins, alloc = funding
+    wrapped = []
+    connect = btc._connect
+    btc._connect = lambda: wrapped.append(_FailsOnCommit(connect())) or wrapped[-1]
+    assert btc.join_allocator() is False
+    assert btc.allocator_lease_state() == "waiting" and wrapped[0].closed and _holders(db_url) == 0
+    assert btc._lease_retry_at == ex.now + 5 and "lease acquired" not in caplog.text
+    assert "could not check: OperationalError: commit lost" in caplog.text
+    btc._connect = connect
+    ex.sleep(5)
+    btc.manage()
+    assert btc.allocator_lease_state() == "held" and _holders(db_url) == 1
+
+
+def test_an_unverifiable_lease_is_kept_and_a_rival_holder_is_not_misreported(funding, db_url, caplog):
+    caplog.set_level(logging.INFO)
+    ex, btc, coins, alloc = funding
+    assert btc.join_allocator() is True
+    lease, connect = btc._allocator_lease, btc._connect
+
+    def down():
+        raise psycopg2.OperationalError("database unreachable")
+
+    btc._connect = down
+    ex.sleep(61)
+    btc.manage()
+    assert btc._allocator_lease is lease and "lease check failed | keeping the lease" in caplog.text
+    btc._connect = connect
+    btc.release_allocator()
+    _rival(db_url)
+    caplog.clear()
+    ex.sleep(61)
+    btc.manage()
+    [line] = [r.getMessage() for r in caplog.records if "lease unavailable" in r.getMessage()]
+    assert "another coordinated BTC worker" in line and "BTC trading continues | retry_in=" in line
+    assert "coin" not in line and "transfer" not in line
+
+
+def test_lease_upkeep_runs_after_order_management(funding, monkeypatch):
+    ex, btc, coins, alloc = funding
+    calls = []
+    monkeypatch.setattr(btc, "_manage", lambda now: calls.append("manage") or {"orders": 0})
+    monkeypatch.setattr(btc, "join_allocator", lambda: calls.append("lease"))
+    btc.manage()
+    assert calls == ["manage", "lease"]

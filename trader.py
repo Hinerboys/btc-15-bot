@@ -1066,13 +1066,17 @@ class Trader:
     def manage(self, now=None):
         """Cancel due orders, refresh and reconcile live ones. Cheap and silent when there is nothing to do.
         Call it every cycle. Never raises. Returns a small summary dict."""
-        if self._btc_allocation:
-            self.join_allocator()
         try:
             return self._manage(now or self._now())
         except Exception as exc:
             LOG.exception("trade error | manage failed: %s: %s", type(exc).__name__, exc)
             return {"error": type(exc).__name__}
+        finally:
+            if self._btc_allocation:
+                try:
+                    self.join_allocator()      # after order management, never before it
+                except Exception:
+                    LOG.exception("trade error | allocator lease upkeep failed")
 
     def _manage(self, now):
         rows = self._q("SELECT * FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL "
@@ -1519,23 +1523,30 @@ class Trader:
         if self._allocator_lease is not None:
             if now < self._lease_check_at:
                 return True
-            if self._lease_alive():
-                self._lease_check_at = now + LEASE_CHECK_S
+            self._lease_check_at = now + LEASE_CHECK_S
+            alive = self._lease_alive()
+            if alive is not False:
+                if alive is None:
+                    LOG.warning("trade settings | BTC allocator coordination lease check failed | keeping the "
+                                "lease | recheck_in=%ds", LEASE_CHECK_S)
                 return True
             LOG.warning("trade settings | BTC allocator coordination lease lost | reacquiring")
             self.release_allocator()
         if not force and now < self._lease_retry_at:
             return False
         self._lease_attempts += 1
-        conn, held, problem = None, False, "held by another session (a previous replica may still be stopping)"
+        conn, held, problem = None, False, ("held by another session (another coordinated BTC worker, e.g. a "
+                                             "replica still stopping)")
         try:
-            self.initialize()
+            if not self._ready:
+                self.initialize()
             conn = self._connect()
             with conn, conn.cursor() as cur:
                 cur.execute(allocator.LEASE_SQL, (allocator.BTC_LEASE,))
-                held = bool(cur.fetchone()[0])
+                granted = bool(cur.fetchone()[0])
+            held = granted        # only once the cursor and transaction have both closed cleanly
         except Exception as exc:
-            problem = "%s: %s" % (type(exc).__name__, _clean(exc))
+            held, problem = False, "could not check: %s: %s" % (type(exc).__name__, _clean(exc))
         if held:
             waited = 0 if self._lease_waiting_since is None else now - self._lease_waiting_since
             LOG.info("trade settings | BTC allocator coordination lease acquired | attempts=%d | waited=%ds",
@@ -1557,23 +1568,31 @@ class Trader:
         self._lease_retry_at = now + delay
         level = logging.WARNING if self._lease_attempts in (1, 2) or self._lease_attempts % 15 == 0 else logging.DEBUG
         LOG.log(level, "trade settings | BTC allocator coordination lease unavailable | attempt=%d | %s | "
-                "BTC trading continues; coin entries and transfers wait | retry_in=%ds",
+                "BTC trading continues | retry_in=%ds",
                 self._lease_attempts, problem, delay)
         return False
 
     def _lease_alive(self):
-        """Whether the lease connection is open and its session still holds the advisory lock."""
-        conn = self._allocator_lease
-        try:
-            if conn.closed:
-                return False
-            with conn, conn.cursor() as cur:
-                cur.execute("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted "
-                            "AND pid = pg_backend_pid() AND classid = 0 AND objid = %s AND objsubid = 1)",
-                            (allocator.BTC_LEASE,))
-                return bool(cur.fetchone()[0])
-        except Exception:
+        """True while the lease session still holds the lock, False once it does not, None if that is unknown.
+
+        Checked from a fresh, timeout-bounded connection so a dead lease socket cannot stall the cycle."""
+        lease = self._allocator_lease
+        if lease.closed:
             return False
+        try:
+            pid = lease.get_backend_pid()
+            conn = self._connect()
+            try:
+                with conn, conn.cursor() as cur:
+                    cur.execute("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                                "AND pid = %s AND classid = 0 AND objid = %s AND objsubid = 1)",
+                                (pid, allocator.BTC_LEASE))
+                    alive = bool(cur.fetchone()[0])
+            finally:
+                conn.close()
+        except Exception:
+            return None
+        return alive
 
     def allocator_lease_state(self):
         if not self._btc_allocation:
