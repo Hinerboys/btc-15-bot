@@ -211,14 +211,14 @@ def kalshi_get(path, params=None, timeout=15, *, skip_throttled=False):
             report_throttled()
             raise FeedError("kalshi_format", "%s did not return a JSON object" % path)
         HOSTS.success(base)
-        if problems and len(throttled) == len(problems):
-            # only rate limits, and another host answered: routine, so kept out of the normal log
+        if throttled:
+            # rate limits another host answered are routine, so they and the recovery stay out of the normal log;
+            # any other failure on this read was already logged as a warning when it happened
             for earlier in throttled:
                 LOG.debug("kalshi host failed | %s | HTTP 429 | %s", earlier, path)
             LOG.debug("kalshi host recovered | via=%s | path=%s", host, path)
             RATE_NOTES.recovered()
         elif problems:
-            report_throttled()
             LOG.info("kalshi host recovered | via=%s | path=%s", host, path)
         return payload
     report_throttled()

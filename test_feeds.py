@@ -162,17 +162,19 @@ def test_kalshi_logs_recovery_once_after_failure(monkeypatch, hosts, caplog, fai
     assert feeds.RATE_NOTES.count == (1 if rate_limited else 0)
 
 
-def test_a_recovered_read_that_also_had_a_real_failure_shows_every_failure(monkeypatch, hosts, caplog):
-    caplog.set_level(logging.INFO, logger="btc15.feeds")
+def test_a_recovered_read_keeps_real_failures_visible_but_hides_its_429(monkeypatch, hosts, caplog):
+    caplog.set_level(logging.DEBUG, logger="btc15.feeds")
+    monkeypatch.setattr(feeds, "RATE_NOTES", feeds._RateNotes(lambda: hosts.now))
     monkeypatch.setattr(feeds, "HOSTS", feeds.HostRotation(
         ("https://a.test/v2", "https://b.test/v2", "https://c.test/v2"), 60, lambda: hosts.now))
     answers = {"a.test": FakeResponse(429), "b.test": FakeResponse(503), "c.test": FakeResponse(200, {"ok": 1})}
     install(monkeypatch, lambda url, params: answers[url.split("/")[2]])
     assert feeds.kalshi_get("/markets") == {"ok": 1}
     lines = [(r.levelname, r.getMessage()) for r in caplog.records]
-    assert ("WARNING", "kalshi host failed | a.test | HTTP 429 | /markets") in lines
-    assert ("WARNING", "kalshi host failed | b.test | HTTP 503 | /markets") in lines
-    assert ("INFO", "kalshi host recovered | via=c.test | path=/markets") in lines
+    assert lines == [("WARNING", "kalshi host failed | b.test | HTTP 503 | /markets"),
+                     ("DEBUG", "kalshi host failed | a.test | HTTP 429 | /markets"),
+                     ("DEBUG", "kalshi host recovered | via=c.test | path=/markets")]
+    assert feeds.RATE_NOTES.count == 1
 
 
 def test_rate_limits_on_a_read_that_fails_are_warnings(monkeypatch, hosts, caplog):
