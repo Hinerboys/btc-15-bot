@@ -235,6 +235,13 @@ def main():
                      "calm_range=%s late70=%s sniper=%s sniper_gap=%s", coin.series, coin.enabled, coin.size,
                      coin.early, coin.early_gap, coin.late.leader.enabled, coin.late.leader_require_calm,
                      coin.late.range_max, coin.late.leader70.enabled, coin.late.sniper.enabled, coin.late.sniper_gap)
+        trader.record_settings({
+            "Safety": rules.describe(), "Allocator": vars(allocation_settings),
+            **{coin.symbol: {"enabled": coin.enabled, "contracts": coin.size, "early": coin.early,
+                             "early_gap_usd": coin.early_gap, "late80": coin.late.leader.enabled,
+                             "late80_calm": coin.late.leader_require_calm, "calm_range_usd": coin.late.range_max,
+                             "late70": coin.late.leader70.enabled, "sniper": coin.late.sniper.enabled,
+                             "sniper_gap_usd": coin.late.sniper_gap} for coin in coins}})
         trader.log_totals()
         LOG.info("coin settings | allocator=%s", allocation_settings)
         allocation = None

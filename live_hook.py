@@ -457,8 +457,10 @@ def startup():
                  fields["mode"], signal, mode, fields["SKIP_FILTER"], fields.get("BTC_ENTRY_SKIP_RISE_CENTS", "off"),
                  fields["kalshi_key"])
         LOG.debug("trade hook | %s", " | ".join(f"{ALIASES.get(key, key)}={value}" for key, value in fields.items()))
+        late_fields = {}
         try:
             late = late_entry.Settings.from_env()
+            late_fields = late.describe()
         except ValueError as exc:
             LOG.error("trade late rules | invalid settings: %s; late entry disabled", _clean(exc))
         else:
@@ -476,6 +478,8 @@ def startup():
             LOG.debug("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe(canonical=True).items()))
             with _trade_lock:
                 instance.initialize()
+                instance.record_settings({"Entry and skip filter": fields, "Late entry": late_fields,
+                                          "Safety": rules.describe(canonical=True)})
                 instance.log_totals()
             instance.start_allocator_keeper()
     except Exception:

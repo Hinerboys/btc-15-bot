@@ -1534,6 +1534,13 @@ class Trader:
                    "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                    ("deploy_started_at", iso(self._deploy_started_at), iso(self._now())))
 
+    def record_settings(self, sections):
+        """Store a read-only copy of the active settings (name -> {setting: value}) for the dashboard. Never raises."""
+        try:
+            self._set_state("settings_snapshot", json.dumps(sections, default=str, sort_keys=True))
+        except Exception:
+            LOG.warning("trade settings | could not store the settings snapshot for the dashboard", exc_info=True)
+
     def join_allocator(self, *, force=False):
         """Try once, without waiting, to hold the BTC allocator coordination lease; True while it is held.
 

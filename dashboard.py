@@ -275,6 +275,16 @@ def logs(cur, bot, mode):
     return out
 
 
+def settings(cur, bot):
+    """The settings snapshot the bot stored at startup, or None before it has run the updated code."""
+    if not exists(cur, STATE[bot]):
+        return None
+    found = rows(cur, "SELECT value, updated_at FROM %s WHERE name = 'settings_snapshot'" % STATE[bot])
+    if not found:
+        return None
+    return {"sections": json.loads(found[0]["value"]), "updated_at": found[0]["updated_at"]}
+
+
 def updates(cur, bot, mode):
     if not exists(cur, "dashboard_updates"):
         return []
@@ -350,6 +360,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, GUIDE)
             if url.path == "/api/overview":
                 return self.reply(200, read(self.database_url, overview))
+            if url.path == "/api/settings" and self.choice(query, "bot", BOTS):
+                return self.reply(200, read(self.database_url, settings, self.choice(query, "bot", BOTS)))
             bot, mode = self.choice(query, "bot", BOTS), self.choice(query, "mode", ("live", "paper"))
             if url.path in ("/api/logs", "/api/updates") and bot and mode:
                 fn = logs if url.path == "/api/logs" else updates
