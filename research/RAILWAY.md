@@ -210,6 +210,46 @@ is produced because the snapshots do not contain the necessary historical
 features. Reviewing the same growing sample repeatedly is exploratory; reserve
 later untouched data for a final check.
 
+### Approved shadow comparisons and auto mode (shadow only)
+
+The same paper worker runs the four side-by-side comparisons approved in January 2027 and the
+shadow-only auto mode (`research/shadow.py`). Nothing here submits orders or changes the live bot.
+
+| Comparison | Baseline (live today) | Challenger(s) |
+|---|---|---|
+| Early | `shadow_early_live_current`: exact live Scan replica ($35, buy at +60s, 40-70c, 70c lockout checked every 2s from +5s, skip filter streak 4 / 3h range 20% / 1h move $360) | `shadow_early_live_cap69` (same, 69c entry cap), `early5_lockout_gap35_cap70` ($35 / 1:00 / 70c lockout every 5s, no skip filter), `shadow_early_cand_gap35_l70_cap69` (that rule with a 69c cap) |
+| Late 70 | `late_leader_70_80_last90` (70-80c, 1:30-0:45 left) | `late_leader_70_80_early_calm` (calm 70-80c, 5:00-4:00 left) |
+| Late 80 | `late_leader_80_90_calm` (5:00-2:00 left) | `late_leader_80_90_early_calm` (5:00-4:00 left) |
+| Sniper | none (compared with not trading) | `late_sniper_gap20_60s` |
+
+The three `shadow_early_*` arms are recorded for every new market. Observations recorded before they existed
+are backfilled once from the stored snapshots (flagged `backfilled: true`); the skip filter reuses another
+arm's stored 3-hour range and 1-hour move, or fetches the same public Coinbase candles as `collect()` outside
+the open blackout. The live replica follows `live_hook.Scan`: each check uses the first snapshot at or after it
+within 2s, and a missing check stops the market. Against actual live Early orders since 2026-12-29 it agreed
+on 29 trades; 6 live trades came after a 71-72c print the replica saw as a lockout, and 2 replica trades had no
+live order.
+
+Each summary interval logs one `SHADOW <comparison> <role> <arm>` line per arm (entries, win rate, net per
+contract after the taker fee, halves, extra cents per observed market versus the baseline, and a verdict).
+Verdicts are `collecting` until an arm has 100 entries on 14 PST dates, then `eligible for human review` only
+when both chronological halves are positive and the day-bootstrap 95% lower bounds of its net and of its
+difference from the baseline are above zero. A verdict never changes live settings.
+
+Auto mode learns a rule table once per PST day from markets that settled before that day and records, for each
+later settled market, which arm each order slot (`early`, `late_main` = Late 80 or sniper, `late70`) would have
+used. Arms start disabled; an arm is enabled only with at least 30 entries on 7 dates and positive shrunk mean
+and lower 95% bound. Cells (4-hour PST block x prior-hour volatility bucket) shrink toward their arm with 30
+pseudo-trades and may only switch an enabled arm off. It writes only `research.auto_rule_tables` and
+`research.auto_shadow_decisions` and logs `AUTO SHADOW <slot>` totals.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTO_MODE` | `shadow` | `shadow` records decisions; `off` disables the auto shadow. There is no live value. |
+| `AUTO_CONTRACTS` | `early=1,late_main=1,late70=1` | Contracts per slot, the only user control in auto mode. |
+
+`python -m research.shadow [--json]` prints the comparisons and the walk-forward auto replay read-only.
+
 ## Add a third service for partial research
 
 The **partial researcher** is separate from both the live trading worker and the

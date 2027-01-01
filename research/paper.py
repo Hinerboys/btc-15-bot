@@ -51,12 +51,25 @@ SKIPF2_STRATEGIES = {
     "early5_lockout_gap35_cap70_streak3_no55_60": ("early5_lockout_gap35_cap70", 3, 360, (.55, .60)),
     "early5_lockout_gap35_cap70_streak3_gap50": ("early5_lockout_gap50_cap70", 3, 360, None),
 }
+# Approved side-by-side Early shadow (2027-01): exact replicas of live Scan. Live checks lockout every
+# LOCKOUT_INTERVAL_S=2 from +5s through +59s and buys at +60s with 40c <= ask <= MAX_ENTRY_CENTS; the
+# lockout cap (LOCKOUT_MAX_CENTS=70) is separate from the entry cap. name -> (gap, entry cap,
+# lockout cap, lockout checks, skip filter (streak, 1h trend $) or None).
+LIVE_EARLY_CHECKS = tuple(range(5, 60, 2))
+SHADOW_EARLY_STRATEGIES = {
+    "shadow_early_live_current": (35, .70, .70, LIVE_EARLY_CHECKS, (4, 360)),
+    "shadow_early_live_cap69": (35, .69, .70, LIVE_EARLY_CHECKS, (4, 360)),
+    "shadow_early_cand_gap35_l70_cap69": (35, .69, .70, tuple(range(5, 61, 5)), None),
+}
+# The candidate at a 70c cap is the existing early5_lockout_gap35_cap70 arm.
+SHADOW_MARK, SHADOW_ALLOWANCE = 60, 2
 # When the previous 3 results all match, buy the opposite side at 60s at its ask, 5c-95c.
 FADE_STRATEGY, FADE_FLOOR, FADE_CAP = "fade_streak3", .05, .95
 STRATEGIES = (tuple(GAP_STRATEGIES) + tuple(VOL_STRATEGIES) + tuple(MINUTE3_STRATEGIES)
               + tuple(SCAN_STRATEGIES) + tuple(SINGLE60_STRATEGIES)
               + tuple(EARLY5_STRATEGIES) + tuple(EARLY15_STRATEGIES)
-              + tuple(SKIPF_STRATEGIES) + (FADE_STRATEGY,) + tuple(SKIPF2_STRATEGIES))
+              + tuple(SKIPF_STRATEGIES) + (FADE_STRATEGY,) + tuple(SKIPF2_STRATEGIES)
+              + tuple(SHADOW_EARLY_STRATEGIES))
 HISTORY_SQL = """
 SELECT ticker, open_time, result FROM public.markets
 WHERE ticker LIKE 'KXBTC15M-%%' AND open_time < %s AND open_time >= %s - interval '61 minutes'
@@ -297,6 +310,54 @@ def scan_arm(checks, threshold, cap, seconds=SCAN_CHECKS, marks=SCAN_MARKS):
             "size_gate": False}
 
 
+def live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, mark=SHADOW_MARK):
+    """live_hook.Scan replayed from stored snapshots: each event (lockout checks plus the buy mark) uses the
+    first snapshot at or after it and before it + min(2 s, next event); a missing or invalid event stops
+    the market, as live does. Lockout compares against lock_cap; the buy needs 40c <= price <= cap."""
+    usable = []
+    for at, bid, ask, bid_size, ask_size, spot, strike, known in snapshots or []:
+        at = number(at)
+        if at is not None:
+            usable.append((at, number(bid), number(ask), number(bid_size), number(ask_size),
+                           number(spot), number(strike), known))
+    usable.sort(key=lambda item: item[0])
+    events = sorted(set(lock_checks) | {mark})
+    checked = []
+    for index, second in enumerate(events):
+        allowance = min(SHADOW_ALLOWANCE, events[index + 1] - second) if index + 1 < len(events) \
+            else SHADOW_ALLOWANCE
+        row = next((item for item in usable if second <= item[0] < second + allowance), None)
+        if row is None:
+            return dict(arm_none("missing_check"), stopped_at=second, checks=len(checked))
+        at, bid, ask, bid_size, ask_size, spot, strike, known = row
+        if (not known or not spot or spot <= 0 or not strike or strike <= 0
+                or bid is None or ask is None or not 0 < bid < ask < 1):
+            return dict(arm_none("data_unavailable"), stopped_at=second, checks=len(checked))
+        side = "yes" if spot > strike else "no"
+        price = ask if side == "yes" else round(1 - bid, 6)
+        check = {"second": second, "snapshot_s": at, "spot": spot, "strike": strike, "gap": spot - strike,
+                 "side": side, "price": price, "yes_bid": bid, "yes_ask": ask,
+                 "size": ask_size if side == "yes" else bid_size}
+        checked.append(second)
+        if second in lock_checks and price > lock_cap + 1e-9:
+            return dict(arm_none("locked_out"), lockout={"second": second, "price": price, "gap": spot - strike},
+                        checks=len(checked))
+        if second == mark:
+            reason = buyable(check, threshold, cap)
+            return {"direction": side if reason is None else None,
+                    "observed_ask": price if reason is None else None,
+                    "displayed_size": check["size"] if reason is None else None,
+                    "simulated_entry": price if reason is None else None, "skip_reason": reason,
+                    "lockout": None, "trigger": check if reason is None else None, "check": check,
+                    "checks": len(checked), "size_gate": False}
+    return arm_none("no_trigger")
+
+
+def arm_none(reason):
+    return {"direction": None, "observed_ask": None, "displayed_size": None, "simulated_entry": None,
+            "skip_reason": reason, "lockout": None, "trigger": None}
+
+
 def single60_arm(checks, threshold, cap):
     check = checks.get(60)
     reason = buyable(check, threshold, cap)
@@ -509,7 +570,108 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
     for name, (base, length, move, band) in SKIPF2_STRATEGIES.items():
         result["strategies"][name] = skipf_arm(result["strategies"][base], candles, priors[length],
                                                int(opened.timestamp()), move, band)
+    for name, (threshold, cap, lock_cap, lock_checks, skip) in SHADOW_EARLY_STRATEGIES.items():
+        base = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
+        if skip:
+            base = skipf_arm(base, candles, priors[skip[0]], int(opened.timestamp()), skip[1])
+        result["strategies"][name] = base
     return result
+
+
+def stored_skip(payload, direction, spot, prior, move_dollars):
+    """Skip-filter detail for a backfilled arm, rebuilt from another arm's stored range and 1-hour move
+    (candles are not stored). None when no sibling arm recorded them."""
+    source = next((arm["skip_filter"] for arm in payload.get("strategies", {}).values()
+                   if isinstance(arm, dict) and (arm.get("skip_filter") or {}).get("range_low") is not None
+                   and arm["skip_filter"].get("move_1h") is not None and arm.get("trigger")), None)
+    if source is None:
+        return None
+    sibling_spot = next(arm["trigger"]["spot"] for arm in payload["strategies"].values()
+                        if isinstance(arm, dict) and arm.get("skip_filter") is source)
+    close_1h = sibling_spot - source["move_1h"]
+    low, high = min(source["range_low"], spot), max(source["range_high"], spot)
+    position = (spot - low) / (high - low) if high > low else .5
+    move = spot - close_1h
+    detail = {"streak": prior, "range_low": low, "range_high": high, "range_position": position,
+              "move_1h": move, "move_limit": move_dollars, "fired": [], "unavailable": [],
+              "source": "backfill_from_stored_sibling"}
+    if prior and prior.get("known"):
+        if prior["value"] == direction:
+            detail["fired"].append(f"streak{prior['length']}_same_side")
+    else:
+        detail["unavailable"].append(f"streak{(prior or {}).get('length', 3)}_same_side")
+    if direction == "yes" and position >= 1 - SKIPF_RANGE_EDGE or direction == "no" and position <= SKIPF_RANGE_EDGE:
+        detail["fired"].append("range_3h_extreme")
+    if direction == "yes" and move > move_dollars or direction == "no" and move < -move_dollars:
+        detail["fired"].append("move_1h_with_entry")
+    return detail
+
+
+def backfill_shadow_arms(payload, snapshots, candles=None):
+    """SHADOW_EARLY_STRATEGIES arms for an observation recorded before they existed (flagged backfilled).
+    The skip filter uses a sibling arm's stored range/move, else `candles` (Coinbase, as in collect())."""
+    added = {}
+    opened_ts = int(datetime.fromisoformat(payload["open_time"]).timestamp()) if payload.get("open_time") else None
+    for name, (threshold, cap, lock_cap, lock_checks, skip) in SHADOW_EARLY_STRATEGIES.items():
+        if name in payload.get("strategies", {}):
+            continue
+        arm = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
+        if skip and arm.get("trigger"):
+            prior = payload.get("prior_results_4" if skip[0] == 4 else "prior_results")
+            detail = stored_skip(payload, arm["trigger"]["side"], arm["trigger"]["spot"], prior, skip[1])
+            if detail is None and candles and opened_ts:
+                detail = skip_filter(arm["trigger"]["side"], arm["trigger"]["spot"], candles, prior, opened_ts,
+                                     skip[1])
+                detail["source"] = "backfill_coinbase_candles"
+            if detail is None:
+                arm.update(simulated_entry=None, skip_reason="backfill_skip_unavailable", skip_filter=None)
+            else:
+                arm["skip_filter"] = detail
+                if detail["fired"]:
+                    arm.update(simulated_entry=None, skip_reason="skip_filter")
+        arm["backfilled"] = True
+        added[name] = arm
+    return added
+
+
+def needs_candles(payload, snapshots):
+    """True when a backfilled live replica would trigger but no sibling stored the skip-filter inputs."""
+    for threshold, cap, lock_cap, lock_checks, skip in SHADOW_EARLY_STRATEGIES.values():
+        arm = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
+        if skip and arm.get("trigger") and stored_skip(payload, arm["trigger"]["side"], arm["trigger"]["spot"],
+                                                       None, skip[1]) is None:
+            return True
+    return False
+
+
+def add_missing_shadow_arms(conn, fetch_candles=coinbase_candles, now=None):
+    """Add SHADOW_EARLY_STRATEGIES to observations recorded before them; existing arms are never changed.
+    Markets that need Coinbase candles wait while inside the open blackout. Returns rows updated."""
+    names = list(SHADOW_EARLY_STRATEGIES)
+    updated = 0
+    with conn, conn.cursor() as cur:
+        cur.execute("""SELECT ticker, payload FROM research.paper_observations
+                       WHERE experiment=%s AND NOT (payload->'strategies' ?& %s)""", (EXPERIMENT, names))
+        for ticker, payload in cur.fetchall():
+            cur.execute(SNAPSHOTS_SQL, (ticker,))
+            snapshots = cur.fetchall()
+            candles = None
+            if needs_candles(payload, snapshots):
+                if in_blackout(int(now if now is not None else time.time())):
+                    continue
+                try:
+                    candles = fetch_candles(int(datetime.fromisoformat(payload["open_time"]).timestamp()))
+                except Exception as exc:  # public endpoint; recorded as unavailable rather than retried forever
+                    logging.warning("PAPER SHADOW candles unavailable for %s: %s", ticker, exc)
+            added = backfill_shadow_arms(payload, snapshots, candles)
+            cur.execute("""UPDATE research.paper_observations
+                           SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
+                           WHERE experiment=%s AND ticker=%s""",
+                        (json.dumps(added, allow_nan=False), EXPERIMENT, ticker))
+            updated += cur.rowcount
+    if updated:
+        logging.info("PAPER SHADOW ARMS BACKFILLED on %s recorded markets", updated)
+    return updated
 
 
 def summarize(rows, started_at, experiment=EXPERIMENT, names=STRATEGIES):
@@ -674,15 +836,23 @@ def main():
             return
         interval = int(os.getenv("PAPER_SUMMARY_SECONDS", "3600"))
         last, last_logged = None, None
+        from research.shadow import mode_setting, contracts_setting
+        mode_setting(), contracts_setting()  # fail fast on an invalid AUTO_MODE / AUTO_CONTRACTS
         while True:
             from research.late import collect_late, late_lines
             collect(conn)
+            add_missing_shadow_arms(conn)  # arms added after markets were recorded; no-op once filled
             try:
                 collect_late(conn)  # database reads only: settled markets' stored late snapshots
                 late = late_lines(conn)
             except Exception as exc:  # the open-time arms keep running
                 logging.warning("PAPER LATE unavailable: %s", exc)
                 late = []
+            try:
+                from research.shadow import shadow_lines
+                late += shadow_lines(conn)
+            except Exception as exc:  # comparisons and auto shadow never stop collection
+                logging.warning("SHADOW unavailable: %s", exc)
             lines = report_lines(report(conn)) + late
             # Changed summaries are logged at most once per interval to fit Railway log exports.
             if lines != last and (last_logged is None or args.once
