@@ -23,6 +23,7 @@ BARS_PER_HOUR = 12
 # Round-trip costs as a fraction of notional (see report for sources).
 COSTS = {
     "gross (0%)": 0.0,
+    "lowest tier (0.08%)": 0.0008,  # v2 exchange routing, $25M+ tier: 0.03% taker/side + ~0.01% spread/slippage/side
     "best case (0.22%)": 0.0022,   # v2 exchange routing, $1M-$5M tier: 0.10% taker/side + ~0.01% half-spread/side
     "realistic (0.55%)": 0.0055,   # v2 exchange routing, $50K-$250K tier: 0.25% taker/side + ~0.02% spread/slippage
     "pessimistic (2.0%)": 0.020,   # market-maker routing / v1 API or tier-1 taker: ~0.96%/side + slippage
@@ -233,7 +234,8 @@ def main(path, out):
     gdf = pd.DataFrame(grows).sort_values("avg_gross_pct", ascending=False)
     gdf.to_csv(os.path.join(out, "all_params_gross_insample.csv"), index=False)
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 9), sharex=True)
+    fig, axes = plt.subplots(3, 2, figsize=(14, 12), sharex=True)
+    axes.flat[-1].axis("off")
     for ax, cname in zip(axes.flat, COSTS):
         for name in list(STRATEGIES) + ["Buy and hold"]:
             x, y = curves[(cname, name)]
@@ -254,7 +256,7 @@ def main(path, out):
     for cname, cost in COSTS.items():
         if cost:
             ax.axvline(cost * 100, ls="--", lw=1, label=f"Round-trip cost: {cname}",
-                       color={0.0022: "green", 0.0055: "orange", 0.02: "red"}[cost])
+                       color={0.0008: "teal", 0.0022: "green", 0.0055: "orange", 0.02: "red"}[cost])
     ax.axvline(0, color="black", lw=0.5)
     ax.set_xlabel("% per trade")
     ax.set_title("Out-of-sample gross edge per trade vs Robinhood round-trip cost")
