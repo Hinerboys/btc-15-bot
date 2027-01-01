@@ -146,12 +146,65 @@ def test_kalshi_falls_back_to_the_legacy_host_and_remembers_for_a_minute(monkeyp
 @pytest.mark.parametrize("failure", [FakeResponse(429), FakeResponse(503),
                                      FakeResponse(200, bad_json=True), requests.Timeout("slow")])
 def test_kalshi_logs_recovery_once_after_failure(monkeypatch, hosts, caplog, failure):
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG, logger="btc15.feeds")
+    monkeypatch.setattr(feeds, "RATE_NOTES", feeds._RateNotes(lambda: hosts.now))
     install(monkeypatch, lambda url, params: failure if "primary" in url else FakeResponse(200, {"ok": True}))
     assert feeds.kalshi_get("/markets") == {"ok": True}
     recovered = [r for r in caplog.records if "kalshi host recovered" in r.getMessage()]
     assert len(recovered) == 1
     assert recovered[0].getMessage() == "kalshi host recovered | via=legacy.test | path=/markets"
+    rate_limited = getattr(failure, "status_code", None) == 429
+    failed = [r for r in caplog.records if "kalshi host failed | primary.test" in r.getMessage()]
+    assert len(failed) == 1
+    # a 429 another host answered is routine (DEBUG only); other failures stay visible even when recovered
+    assert (failed[0].levelno, recovered[0].levelno) == (
+        (logging.DEBUG, logging.DEBUG) if rate_limited else (logging.WARNING, logging.INFO))
+    assert feeds.RATE_NOTES.count == (1 if rate_limited else 0)
+
+
+def test_a_recovered_read_that_also_had_a_real_failure_shows_every_failure(monkeypatch, hosts, caplog):
+    caplog.set_level(logging.INFO, logger="btc15.feeds")
+    monkeypatch.setattr(feeds, "HOSTS", feeds.HostRotation(
+        ("https://a.test/v2", "https://b.test/v2", "https://c.test/v2"), 60, lambda: hosts.now))
+    answers = {"a.test": FakeResponse(429), "b.test": FakeResponse(503), "c.test": FakeResponse(200, {"ok": 1})}
+    install(monkeypatch, lambda url, params: answers[url.split("/")[2]])
+    assert feeds.kalshi_get("/markets") == {"ok": 1}
+    lines = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert ("WARNING", "kalshi host failed | a.test | HTTP 429 | /markets") in lines
+    assert ("WARNING", "kalshi host failed | b.test | HTTP 503 | /markets") in lines
+    assert ("INFO", "kalshi host recovered | via=c.test | path=/markets") in lines
+
+
+def test_rate_limits_on_a_read_that_fails_are_warnings(monkeypatch, hosts, caplog):
+    caplog.set_level(logging.INFO, logger="btc15.feeds")
+    install(monkeypatch, lambda url, params: FakeResponse(429))
+    with pytest.raises(feeds.FeedError):
+        feeds.kalshi_get("/markets")
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warned == ["kalshi host failed | primary.test | HTTP 429 | /markets",
+                      "kalshi host failed | legacy.test | HTTP 429 | /markets",
+                      "kalshi market read failed | path=/markets | all hosts failed"]
+
+
+def test_rate_limit_before_a_final_answer_is_still_shown(monkeypatch, hosts, caplog):
+    caplog.set_level(logging.INFO, logger="btc15.feeds")
+    install(monkeypatch, lambda url, params: FakeResponse(429) if "primary" in url else FakeResponse(404))
+    with pytest.raises(feeds.NotFound):
+        feeds.kalshi_get("/markets/T")
+    assert "kalshi host failed | primary.test | HTTP 429 | /markets/T" in caplog.text
+
+
+def test_recovered_rate_limits_are_summarized_at_most_hourly(monkeypatch, hosts, caplog):
+    caplog.set_level(logging.INFO, logger="btc15.feeds")
+    monkeypatch.setattr(feeds, "RATE_NOTES", feeds._RateNotes(lambda: hosts.now))
+    install(monkeypatch, lambda url, params: FakeResponse(429) if "primary" in url else FakeResponse(200, {}))
+    for _ in range(30):                                    # one every 2 minutes, as seen live
+        feeds.kalshi_get("/markets")
+        hosts.now += 120
+    feeds.kalshi_get("/markets")
+    summaries = [r.getMessage() for r in caplog.records if r.getMessage().startswith("kalshi reads |")]
+    assert summaries == ["kalshi reads | 31 rate-limited reads recovered on another host in the last 60 min"]
+    assert "kalshi host failed" not in caplog.text and "kalshi host recovered" not in caplog.text
 
 
 def test_all_market_hosts_failed_is_explicit(monkeypatch, hosts, caplog):

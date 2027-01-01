@@ -142,13 +142,43 @@ class HostRotation:
 
 
 HOSTS = HostRotation(cfg.KALSHI_READ_BASES, cfg.HOST_COOLOFF_S)
+RATE_SUMMARY_S = 3600.0   # recovered 429s are counted and summarized at most this often
+
+
+class _RateNotes:
+    """Counts reads that hit HTTP 429 and then succeeded on another host, for a quiet periodic summary."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock, self._lock = clock, threading.Lock()
+        self.count, self._since = 0, None
+
+    def recovered(self):
+        with self._lock:
+            now = self._clock()
+            if self._since is None:
+                self._since = now
+            self.count += 1
+            if now - self._since < RATE_SUMMARY_S:
+                return
+            count, minutes = self.count, (now - self._since) / 60
+            self.count, self._since = 0, now
+        LOG.info("kalshi reads | %d rate-limited reads recovered on another host in the last %d min", count, minutes)
+
+
+RATE_NOTES = _RateNotes()
 
 
 def kalshi_get(path, params=None, timeout=15, *, skip_throttled=False):
     """GET a Kalshi market-data path and return the parsed JSON object.
     Network errors, any non-200 answer (429, 5xx, a CDN refusing this address, ...) and unparsable bodies fall through
     to the next read host; 404 is final and raises NotFound."""
-    problems = []
+    problems, throttled = [], []   # 429 lines are held until the outcome is known
+
+    def report_throttled():
+        for host in throttled:
+            LOG.warning("kalshi host failed | %s | HTTP 429 | %s", host, path)
+        throttled.clear()
+
     for base in HOSTS.order(skip_throttled=True) if skip_throttled else HOSTS.order():
         host = urlparse(base).netloc
         try:
@@ -159,14 +189,16 @@ def kalshi_get(path, params=None, timeout=15, *, skip_throttled=False):
             LOG.warning("kalshi host failed | %s | %s: %s", host, type(exc).__name__, exc)
             continue
         if r.status_code == 404:
+            report_throttled()
             raise NotFound("kalshi_not_found", path)
         if r.status_code != 200:
             problems.append("%s HTTP %d" % (host, r.status_code))
             if r.status_code == 429:
                 HOSTS.rate_limit(base, getattr(r, "headers", {}).get("Retry-After"))
+                throttled.append(host)
             else:
                 HOSTS.fail(base)
-            LOG.warning("kalshi host failed | %s | HTTP %d | %s", host, r.status_code, path)
+                LOG.warning("kalshi host failed | %s | HTTP %d | %s", host, r.status_code, path)
             continue
         try:
             payload = r.json()
@@ -176,11 +208,20 @@ def kalshi_get(path, params=None, timeout=15, *, skip_throttled=False):
             LOG.warning("kalshi host failed | %s | invalid JSON | %s", host, path)
             continue
         if not isinstance(payload, dict):
+            report_throttled()
             raise FeedError("kalshi_format", "%s did not return a JSON object" % path)
         HOSTS.success(base)
-        if problems:
+        if problems and len(throttled) == len(problems):
+            # only rate limits, and another host answered: routine, so kept out of the normal log
+            for earlier in throttled:
+                LOG.debug("kalshi host failed | %s | HTTP 429 | %s", earlier, path)
+            LOG.debug("kalshi host recovered | via=%s | path=%s", host, path)
+            RATE_NOTES.recovered()
+        elif problems:
+            report_throttled()
             LOG.info("kalshi host recovered | via=%s | path=%s", host, path)
         return payload
+    report_throttled()
     if path == "/markets" or path.startswith("/markets/"):
         LOG.warning("kalshi market read failed | path=%s | all hosts failed", path)
     raise FeedError("kalshi_unavailable", "; ".join(problems) or "all read hosts are rate-limited")
