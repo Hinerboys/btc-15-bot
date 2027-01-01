@@ -25,6 +25,7 @@ import psycopg2
 
 LOG = logging.getLogger("dashboard")
 LA = ZoneInfo("America/Los_Angeles")
+ET = ZoneInfo("America/New_York")
 PAGE = Path(__file__).with_name("dashboard.html")
 BOTS = {"btc": "trader_orders", "coins": "coin_trader_orders"}
 COIN_PREFIXES = {"KXETH15M": "ETH", "KXSOL15M": "SOL", "KXXRP15M": "XRP"}
@@ -108,6 +109,12 @@ def parse_time(value):
 
 def la_day(value):
     return parse_time(value).astimezone(LA).date().isoformat()
+
+
+def settled_since_et_midnight(orders):
+    """Same window as the bot's daily loss check: settled (reconciled) since the last New York midnight."""
+    start = datetime.now(ET).replace(hour=0, minute=0, second=0, microsecond=0)
+    return [o for o in orders if o["reconciled_at"] and parse_time(o["reconciled_at"]) >= start]
 
 
 def strategy(order):
@@ -210,7 +217,8 @@ def overview(cur):
             since = [o for o in orders if marker and parse_time(o["created_at"]) >= marker]
             section[mode] = {
                 "total": tally(orders),
-                "today": tally([o for o in orders if la_day(o["created_at"]) == today]),
+                "today": tally(settled_since_et_midnight(orders) if mode == "live"
+                           else [o for o in orders if la_day(o["created_at"]) == today]),
                 "deploy": tally(since) if marker else None,
                 "deploy_at": marker.isoformat() if marker else None,
                 "by_strategy": group(orders, lambda o: o["strategy"]),

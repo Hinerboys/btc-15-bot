@@ -46,7 +46,7 @@ const withHead=(h,g,scroll)=>table([h,...TH.slice(1)],tallyRows(g),scroll);
 
 function section(title,d,mode,bot){
   const m=d[mode];
-  let h=`<h2>${title}</h2><div class="cards">${card("Total",m.total)}${card("Today (LA)",m.today)}`+
+  let h=`<h2>${title}</h2><div class="cards">${card("Total",m.total)}${card(mode==="live"?"Today (NY day, as in logs)":"Today (LA)",m.today)}`+
     (m.deploy?card("Since deploy",m.deploy):`<div class="card"><small>Since deploy</small><b>–</b><div class="sub">Add a “deploy” update to mark one</div></div>`)+`</div>`;
   h+=withHead("Strategy",m.by_strategy);
   if(bot==="coins")h+=`<h2 style="font-size:14px">By coin</h2>`+withHead("Coin",m.by_coin);
