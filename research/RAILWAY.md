@@ -227,8 +227,9 @@ The same paper worker runs the four approved side-by-side comparisons and the sh
 | Late 80 anti-spike | `late_leader_80_90_calm` | `late_leader_80_90_calm_antispike15`: the calm 80-90c 5:00-2:00 rule, mirroring live 3f342d8 (BTC_LATE_ANTISPIKE_CENTS=15): a snapshot is not bought when the leader's price rose >= 15c since the late snapshot nearest 60s earlier (within 10s), checked before the calm range; only that snapshot is skipped, so a later one in the window can still buy. No earlier snapshot (or no quote there) = buys. |
 | Early 0:45-2:00 window | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_window45_120`: the frozen 69c baseline, but buy at the first of +45/+60/+75/+90/+105/+120s that qualifies; the 70c lockout is checked every 5s from +5s up to the buy mark. The skip filter is judged at that buy mark (1-hour move and 3-hour range relative to it; backfilled markets reuse a sibling's +60s 1-hour close). A skip at the buy mark ends the market. |
 
-The three arms above were approved 2027-01-01 from the minute study and are prospective from 2027-01-01 15:15 UTC
-(07:15 PST); earlier markets are backfilled/replayed for information only and never count toward review or auto.
+The four arms above were approved 2027-01-01. Skip-rise and 75c lockout are prospective from 2027-01-01 15:15 UTC (07:15 PST);
+anti-spike (matched to live's 10s tolerance) and the window from 15:45 UTC (07:45 PST). Earlier markets are backfilled/replayed
+for information only and never count toward review or auto. Anti-spike replay rows written before 07:14 PST used a 6s tolerance.
 
 The two `early_frozen_*` arms replay `live_hook.Scan`: each check uses the first snapshot at or after it within
 2s, and a missing or invalid check stops the market. They are recorded for every new market. Observations
