@@ -374,3 +374,79 @@ def test_stalled_lease_io_never_holds_up_trading_or_management(funding, db_url, 
         btc.stop_allocator_keeper()
     assert not btc._keeper.is_alive() and _holders(db_url) == 0
     assert btc.allocator_lease_state() == "waiting"
+
+class _StallsInLeaseQuery:
+    """A real connection whose lease query first sleeps on the server, as if the database had stalled."""
+
+    def __init__(self, conn, started):
+        self.conn, self.started = conn, started
+
+    def __getattr__(self, name):                           # cancel, close, closed, get_backend_pid, ...
+        return getattr(self.conn, name)
+
+    def __enter__(self):
+        self.conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self.conn.__exit__(*exc)
+
+    def cursor(self):
+        cur, started = self.conn.cursor(), self.started
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                cur.close()
+
+            def execute(self, sql, args=None):
+                if sql == allocator.LEASE_SQL:
+                    started.set()
+                    cur.execute("SELECT pg_sleep(60)")
+                cur.execute(sql, args)
+
+            def fetchone(self):
+                return cur.fetchone()
+
+        return Cursor()
+
+
+def test_stopping_during_a_stalled_lease_query_cancels_it_and_keeps_no_lease(funding, db_url, caplog):
+    caplog.set_level(logging.DEBUG)
+    ex, btc, coins, alloc = funding
+    btc._lease_keeper = True
+    started, connect = threading.Event(), btc._connect
+    btc._connect = lambda: _StallsInLeaseQuery(connect(), started)
+    assert btc.start_allocator_keeper()
+    assert started.wait(5)
+    begun = time.monotonic()
+    btc.stop_allocator_keeper()
+    assert time.monotonic() - begun < 3                    # cancelled on the server, not left to run for 60 s
+    assert not btc._keeper.is_alive() and btc._lease_io is None
+    assert _holders(db_url) == 0 and "lease acquired" not in caplog.text
+    assert "still finishing" not in caplog.text
+
+
+def test_stopping_during_a_stalled_connect_waits_for_it_and_starts_no_lease_query(funding, db_url, caplog):
+    caplog.set_level(logging.DEBUG)
+    ex, btc, coins, alloc = funding
+    btc._lease_keeper = True
+    entered, finish, queries, connect = threading.Event(), threading.Event(), [], btc._connect
+
+    def slow_connect():
+        entered.set()
+        finish.wait(10)
+        conn = connect()
+        queries.append(conn)
+        return conn
+
+    btc._connect = slow_connect
+    assert btc.start_allocator_keeper()
+    assert entered.wait(5)
+    threading.Timer(0.5, finish.set).start()               # the connect completes while shutdown waits for it
+    btc.stop_allocator_keeper()
+    assert finish.is_set() and not btc._keeper.is_alive()
+    assert all(conn.closed for conn in queries) and _holders(db_url) == 0
+    assert "lease acquired" not in caplog.text and "still finishing" not in caplog.text

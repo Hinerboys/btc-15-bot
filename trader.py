@@ -49,6 +49,8 @@ UNKNOWN_GRACE_S = 120.0      # an order Kalshi still cannot find after this (and
 LEASE_RETRY_FIRST_S = 5.0    # allocator lease retries back off 5, 10, 20, 40 s, then every 60 s
 LEASE_RETRY_MAX_S = 60.0
 LEASE_CHECK_S = 60.0         # how often a held lease's connection is verified
+LEASE_STOP_JOIN_S = 15.0     # shutdown waits this long for the keeper: store.connect's 10 s connect timeout,
+                             # the one lease step that cannot be cancelled, plus margin
 READ_LAG_S = 30.0            # Kalshi's order reads are eventually consistent: a new order may 404 briefly
 RECONCILE_GRACE_S = 120.0    # fills and balance may trail an order; a mismatch past this halts trading
 SETTLE_GRACE_S = 600.0       # a filled order unsettled this long after the close halts trading
@@ -360,6 +362,7 @@ class Trader:
         self._lease_delay = LEASE_RETRY_FIRST_S
         self._lease_keeper = lease_keeper and btc_allocation
         self._keeper, self._keeper_stop, self._keeper_guard = None, threading.Event(), threading.Lock()
+        self._lease_io = None        # the keeper's in-flight connection, cancelled by stop_allocator_keeper()
         self._connect = connect or _default_connect
         self._client_factory = client_factory or _default_client
         self._clock, self._sleep = time.time if clock is None else clock, sleep
@@ -1540,13 +1543,18 @@ class Trader:
         conn, held, problem = None, False, ("held by another session (another coordinated BTC worker, e.g. a "
                                              "replica still stopping)")
         try:
-            conn = self._connect()
-            with conn, conn.cursor() as cur:
-                cur.execute(allocator.LEASE_SQL, (allocator.BTC_LEASE,))
-                granted = bool(cur.fetchone()[0])
-            held = granted        # only once the cursor and transaction have both closed cleanly
+            conn = self._lease_connect()
+            try:
+                with conn, conn.cursor() as cur:
+                    cur.execute(allocator.LEASE_SQL, (allocator.BTC_LEASE,))
+                    granted = bool(cur.fetchone()[0])
+                held = granted    # only once the cursor and transaction have both closed cleanly
+            finally:
+                self._lease_io_done(conn)
         except Exception as exc:
-            held, problem = False, "could not check: %s: %s" % (type(exc).__name__, _clean(exc))
+            held = False
+            problem = ("shutting down" if self._keeper_stop.is_set()
+                       else "could not check: %s: %s" % (type(exc).__name__, _clean(exc)))
         if held:
             with self._keeper_guard:               # stop_allocator_keeper() releases under the same guard
                 if self._keeper_stop.is_set():
@@ -1569,6 +1577,8 @@ class Trader:
         delay = min(LEASE_RETRY_MAX_S, LEASE_RETRY_FIRST_S * 2 ** min(self._lease_attempts - 1, 10))
         self._lease_retry_at, self._lease_delay = now + delay, delay
         level = logging.WARNING if self._lease_attempts in (1, 2) or self._lease_attempts % 15 == 0 else logging.DEBUG
+        if self._keeper_stop.is_set():
+            level = logging.DEBUG
         LOG.log(level, "trade settings | BTC allocator coordination lease unavailable | attempt=%d | %s | "
                 "BTC trading continues | retry_in=%ds",
                 self._lease_attempts, problem, delay)
@@ -1583,7 +1593,7 @@ class Trader:
             return False
         try:
             pid = lease.get_backend_pid()
-            conn = self._connect()
+            conn = self._lease_connect()
             try:
                 with conn, conn.cursor() as cur:
                     cur.execute("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted "
@@ -1591,10 +1601,29 @@ class Trader:
                                 (pid, allocator.BTC_LEASE))
                     alive = bool(cur.fetchone()[0])
             finally:
+                self._lease_io_done(conn)
                 conn.close()
         except Exception:
             return None
         return alive
+
+    def _lease_connect(self):
+        """A fresh connection for lease work, registered so shutdown can cancel its query. Once shutdown has begun
+        the connection is closed instead, so no lease query starts after stop_allocator_keeper()."""
+        conn = self._connect()
+        with self._keeper_guard:
+            stopping = self._keeper_stop.is_set()
+            if not stopping:
+                self._lease_io = conn
+        if stopping:
+            conn.close()
+            raise RuntimeError("allocator lease keeper is stopping")
+        return conn
+
+    def _lease_io_done(self, conn):
+        with self._keeper_guard:
+            if self._lease_io is conn:
+                self._lease_io = None
 
     def lease_holders(self):
         """Database sessions holding the BTC allocator lease, observed without taking it (None if unknown)."""
@@ -1639,12 +1668,26 @@ class Trader:
             self._keeper_stop.wait(LEASE_CHECK_S if self._allocator_lease is not None else self._lease_delay)
         self.release_allocator()
 
-    def stop_allocator_keeper(self, timeout=5.0):
-        """Stop the keeper and release the lease. Safe to call more than once."""
-        self._keeper_stop.set()
+    def stop_allocator_keeper(self, timeout=None):
+        """Stop the keeper and release the lease. Safe to call more than once.
+
+        Any lease query in flight is cancelled on the server, and no new one starts, so the keeper only has to
+        finish a connect that has already begun (bounded by the connect timeout). Even if it outlives the join, it
+        cannot publish a lease: acquisition checks the stop flag under the guard used here."""
+        with self._keeper_guard:
+            self._keeper_stop.set()
+            active = self._lease_io
+        if active is not None:
+            try:
+                active.cancel()
+            except Exception:
+                pass
         keeper = self._keeper
         if keeper is not None and keeper is not threading.current_thread():
-            keeper.join(timeout)
+            keeper.join(LEASE_STOP_JOIN_S if timeout is None else timeout)
+            if keeper.is_alive():
+                LOG.warning("trade settings | BTC allocator lease keeper still finishing a database connect at "
+                            "shutdown | it will not keep the lease")
         self.release_allocator()
 
     def release_allocator(self):
