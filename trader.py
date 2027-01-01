@@ -27,6 +27,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -342,7 +343,7 @@ class EntryResult:
 
 class Trader:
     def __init__(self, settings=None, *, connect=None, client_factory=None, clock=None, sleep=time.sleep,
-                 coin_sizes=None, btc_allocation=False):
+                 coin_sizes=None, btc_allocation=False, lease_keeper=False):
         self.settings = settings or risk.Settings.from_env()
         self._coin_sizes = dict(coin_sizes or {})
         if self._coin_sizes and (self.settings.subaccount != 1 or self.settings.exchange_index != 2
@@ -356,6 +357,9 @@ class Trader:
         self._allocator_lease = None
         self._lease_attempts, self._lease_retry_at, self._lease_check_at = 0, 0.0, 0.0
         self._lease_waiting_since, self._lease_exit_hook = None, False
+        self._lease_delay = LEASE_RETRY_FIRST_S
+        self._lease_keeper = lease_keeper and btc_allocation
+        self._keeper, self._keeper_stop, self._keeper_guard = None, threading.Event(), threading.Lock()
         self._connect = connect or _default_connect
         self._client_factory = client_factory or _default_client
         self._clock, self._sleep = time.time if clock is None else clock, sleep
@@ -1072,11 +1076,8 @@ class Trader:
             LOG.exception("trade error | manage failed: %s: %s", type(exc).__name__, exc)
             return {"error": type(exc).__name__}
         finally:
-            if self._btc_allocation:
-                try:
-                    self.join_allocator()      # after order management, never before it
-                except Exception:
-                    LOG.exception("trade error | allocator lease upkeep failed")
+            if self._ready:
+                self.start_allocator_keeper()   # no I/O: the lease work runs on its own thread
 
     def _manage(self, now):
         rows = self._q("SELECT * FROM trader_orders WHERE mode = 'live' AND reconciled_at IS NULL "
@@ -1515,13 +1516,14 @@ class Trader:
         """Try once, without waiting, to hold the BTC allocator coordination lease; True while it is held.
 
         During a rolling deploy the previous replica may still hold it, so a miss is not an error: it is logged and
-        retried with backoff from manage(). The lock is only ever taken with pg_try_advisory_lock on a fresh
-        connection; it is never broken or stolen. BTC trading does not depend on it. Never raises."""
+        retried with backoff by the lease keeper thread. The lock is only ever taken with pg_try_advisory_lock on a
+        fresh connection; it is never broken or stolen. BTC trading does not depend on it. force skips the retry
+        and health-check timers (the keeper paces itself). Never raises."""
         if not self._btc_allocation:
             return False
         now = self._clock()
         if self._allocator_lease is not None:
-            if now < self._lease_check_at:
+            if not force and now < self._lease_check_at:
                 return True
             self._lease_check_at = now + LEASE_CHECK_S
             alive = self._lease_alive()
@@ -1538,8 +1540,6 @@ class Trader:
         conn, held, problem = None, False, ("held by another session (another coordinated BTC worker, e.g. a "
                                              "replica still stopping)")
         try:
-            if not self._ready:
-                self.initialize()
             conn = self._connect()
             with conn, conn.cursor() as cur:
                 cur.execute(allocator.LEASE_SQL, (allocator.BTC_LEASE,))
@@ -1548,14 +1548,16 @@ class Trader:
         except Exception as exc:
             held, problem = False, "could not check: %s: %s" % (type(exc).__name__, _clean(exc))
         if held:
+            with self._keeper_guard:               # stop_allocator_keeper() releases under the same guard
+                if self._keeper_stop.is_set():
+                    held, problem = False, "shutting down"
+                else:
+                    self._allocator_lease, self._lease_check_at = conn, now + LEASE_CHECK_S
+        if held:
             waited = 0 if self._lease_waiting_since is None else now - self._lease_waiting_since
             LOG.info("trade settings | BTC allocator coordination lease acquired | attempts=%d | waited=%ds",
                      self._lease_attempts, waited)
-            self._allocator_lease, self._lease_check_at = conn, now + LEASE_CHECK_S
             self._lease_attempts, self._lease_retry_at, self._lease_waiting_since = 0, 0.0, None
-            if not self._lease_exit_hook:
-                atexit.register(self.release_allocator)
-                self._lease_exit_hook = True
             return True
         if conn is not None:
             try:
@@ -1565,7 +1567,7 @@ class Trader:
         if self._lease_waiting_since is None:
             self._lease_waiting_since = now
         delay = min(LEASE_RETRY_MAX_S, LEASE_RETRY_FIRST_S * 2 ** min(self._lease_attempts - 1, 10))
-        self._lease_retry_at = now + delay
+        self._lease_retry_at, self._lease_delay = now + delay, delay
         level = logging.WARNING if self._lease_attempts in (1, 2) or self._lease_attempts % 15 == 0 else logging.DEBUG
         LOG.log(level, "trade settings | BTC allocator coordination lease unavailable | attempt=%d | %s | "
                 "BTC trading continues | retry_in=%ds",
@@ -1594,14 +1596,61 @@ class Trader:
             return None
         return alive
 
+    def lease_holders(self):
+        """Database sessions holding the BTC allocator lease, observed without taking it (None if unknown)."""
+        try:
+            with self._db() as db:
+                if db.lite:
+                    return None
+                return db.run("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                              "AND classid = 0 AND objid = %s AND objsubid = 1",
+                              (allocator.BTC_LEASE,)).fetchone()[0]
+        except Exception:
+            return None
+
     def allocator_lease_state(self):
         if not self._btc_allocation:
             return "off"
         return "held" if self._allocator_lease is not None else "waiting"
 
+    def start_allocator_keeper(self):
+        """Start the one background thread that owns the lease (acquire, retry, check). Idempotent; no I/O.
+        Only the production trader runs it, after its tables exist, so it never initializes the database itself."""
+        if not self._lease_keeper:
+            return False
+        with self._keeper_guard:
+            if self._keeper is not None and self._keeper.is_alive():
+                return True
+            self._keeper_stop.clear()
+            self._keeper = threading.Thread(target=self._keep_lease, name="btc-allocator-lease", daemon=True)
+            self._keeper.start()
+            if not self._lease_exit_hook:
+                atexit.register(self.stop_allocator_keeper)
+                self._lease_exit_hook = True
+        return True
+
+    def _keep_lease(self):
+        LOG.info("trade settings | BTC allocator lease keeper started")
+        while not self._keeper_stop.is_set():
+            try:
+                self.join_allocator(force=True)
+            except Exception:
+                LOG.exception("trade error | allocator lease upkeep failed")
+            self._keeper_stop.wait(LEASE_CHECK_S if self._allocator_lease is not None else self._lease_delay)
+        self.release_allocator()
+
+    def stop_allocator_keeper(self, timeout=5.0):
+        """Stop the keeper and release the lease. Safe to call more than once."""
+        self._keeper_stop.set()
+        keeper = self._keeper
+        if keeper is not None and keeper is not threading.current_thread():
+            keeper.join(timeout)
+        self.release_allocator()
+
     def release_allocator(self):
         """Close the lease connection, which releases the lock. Safe to call more than once."""
-        conn, self._allocator_lease = self._allocator_lease, None
+        with self._keeper_guard:
+            conn, self._allocator_lease = self._allocator_lease, None
         if conn is not None:
             try:
                 conn.close()
@@ -1622,7 +1671,7 @@ class Trader:
         return {
             "mode": self._mode(),
             "settings": s.describe(),
-            "allocator_lease": self.allocator_lease_state(),
+            "allocator_lease_holders": self.lease_holders(),
             "kill_switch_env": s.kill_switch,
             "kill_switch_db": self._state("kill_switch") == "1",
             "halt": self._state("halt") or self._unsaved_halt or None,
@@ -1646,7 +1695,7 @@ def get_trader():
         value = os.getenv("BTC_ALLOCATOR_COORDINATION", "0").strip()
         if value not in ("0", "1"):
             raise ValueError("BTC_ALLOCATOR_COORDINATION must be 0 or 1")
-        _default = Trader(btc_allocation=value == "1")
+        _default = Trader(btc_allocation=value == "1", lease_keeper=value == "1")
     return _default
 
 

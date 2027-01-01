@@ -385,8 +385,7 @@ def startup():
             try:
                 with _trade_lock:
                     instance = trader.get_trader()
-                    if os.getenv("BTC_ALLOCATOR_COORDINATION", "0").strip() == "1":
-                        instance.join_allocator()
+
                 rules = instance.settings
                 fields["mode"] = "live" if rules.live else "paper"
             except ValueError as exc:
@@ -417,14 +416,13 @@ def startup():
                      late.contracts_sniper if late.sniper.enabled else "off", late.price_buffer_cents)
             LOG.debug("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
-            LOG.info("trade safety | Early size=%s | kill switch=%s | daily loss limit=%s | deploy loss limit=%s%s",
+            LOG.info("trade safety | Early size=%s | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",
                      rules.contracts, "on" if rules.kill_switch else "off",
-                     rules.daily_loss_limit or "off", rules.deploy_loss_limit or "off",
-                     "" if instance.allocator_lease_state() == "off"
-                     else " | allocator lease=%s" % instance.allocator_lease_state())
+                     rules.daily_loss_limit or "off", rules.deploy_loss_limit or "off")
             LOG.debug("trade rules | %s", " | ".join("%s=%s" % kv for kv in rules.describe(canonical=True).items()))
             with _trade_lock:
                 instance.initialize()
                 instance.log_totals()
+            instance.start_allocator_keeper()
     except Exception:
         LOG.exception("trade hook | startup report failed")

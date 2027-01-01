@@ -1,3 +1,5 @@
+import threading
+import time
 import logging
 from contextlib import closing
 from dataclasses import replace
@@ -190,22 +192,22 @@ def test_replacement_waits_for_the_old_replica_then_takes_the_lease(funding, db_
     assert _ready(coins)                                  # the old replica is still a coordinated BTC worker
     assert enter(btc, TICKER).status == "placed"          # BTC itself keeps trading while it waits
     tried = len(opened)
-    btc.manage()
-    btc.manage()
+    btc.join_allocator()
+    btc.join_allocator()
     assert sum(1 for _ in caplog.records if "lease unavailable" in _.getMessage()) == 1
     ex.sleep(5)
-    btc.manage()
+    btc.join_allocator()
     assert "attempt=2" in caplog.text and "retry_in=10s" in caplog.text
     old_replica.close()                                   # the old replica exits; its session lock goes with it
     assert not _ready(coins) and _holders(db_url) == 0
     ex.sleep(10)
-    btc.manage()
+    btc.join_allocator()
     assert btc.allocator_lease_state() == "held" and "lease acquired | attempts=3 | waited=15s" in caplog.text
     assert [c for c in opened if not c.closed] == [btc._allocator_lease] and _holders(db_url) == 1
     tried = len(opened)
     for _ in range(3):
         ex.sleep(20)
-        btc.manage()
+        btc.join_allocator()
     assert btc.join_allocator() is True and _holders(db_url) == 1
     assert [c for c in opened[tried:] if c is btc._allocator_lease] == []
     assert _ready(coins)
@@ -220,12 +222,12 @@ def test_a_lost_lease_is_reacquired_only_once_it_is_free(funding, db_url, caplog
         admin.cursor().execute("SELECT pg_terminate_backend(%s)", (btc._allocator_lease.info.backend_pid,))
     rival = _rival(db_url)
     ex.sleep(61)
-    btc.manage()
+    btc.join_allocator()
     assert "lease lost | reacquiring" in caplog.text
     assert btc.allocator_lease_state() == "waiting" and _holders(db_url) == 1
     rival.close()
     ex.sleep(5)
-    btc.manage()
+    btc.join_allocator()
     assert btc.allocator_lease_state() == "held" and _holders(db_url) == 1
 
 
@@ -244,7 +246,7 @@ def test_uncoordinated_btc_never_takes_the_lease(funding, db_url):
                    client_factory=lambda _: make_client(ex, subaccount=0), clock=ex.clock, sleep=ex.sleep)
     assert plain.join_allocator() is False and plain.allocator_lease_state() == "off"
     plain.manage()
-    assert _holders(db_url) == 0 and plain.status()["allocator_lease"] == "off"
+    assert _holders(db_url) == 0 and plain.status()["allocator_lease_holders"] == 0
 
 
 def test_startup_with_the_lease_held_still_completes(funding, db_url, monkeypatch, caplog):
@@ -252,15 +254,23 @@ def test_startup_with_the_lease_held_still_completes(funding, db_url, monkeypatc
     import trader as tr
     caplog.set_level(logging.INFO)
     ex, btc, coins, alloc = funding
+    btc._lease_keeper = True
+    monkeypatch.setattr(tr, "LEASE_RETRY_FIRST_S", 0.05)
     monkeypatch.setattr(tr, "_default", btc)
     monkeypatch.setenv("BTC_ALLOCATOR_COORDINATION", "1")
     rival = _rival(db_url)
     try:
         live_hook.startup()
+        assert _wait(lambda: "lease unavailable | attempt=1" in caplog.text)
+        assert btc.allocator_lease_state() == "waiting" and btc.status()["allocator_lease_holders"] == 1
+        rival.close()                                      # the old replica exits
+        assert _wait(lambda: btc.allocator_lease_state() == "held")
+        assert "lease acquired" in caplog.text and _holders(db_url) == 1
     finally:
+        btc.stop_allocator_keeper()
         rival.close()
-    assert "startup report failed" not in caplog.text
-    assert "allocator lease=waiting" in caplog.text and "trade totals | All-time" in caplog.text
+    assert "startup report failed" not in caplog.text and "trade totals | All-time" in caplog.text
+    assert not btc._keeper.is_alive() and _holders(db_url) == 0
 
 
 class _FailsOnCommit:
@@ -297,7 +307,7 @@ def test_a_failed_commit_after_a_granted_lock_is_not_an_acquisition(funding, db_
     assert "could not check: OperationalError: commit lost" in caplog.text
     btc._connect = connect
     ex.sleep(5)
-    btc.manage()
+    btc.join_allocator()
     assert btc.allocator_lease_state() == "held" and _holders(db_url) == 1
 
 
@@ -312,23 +322,55 @@ def test_an_unverifiable_lease_is_kept_and_a_rival_holder_is_not_misreported(fun
 
     btc._connect = down
     ex.sleep(61)
-    btc.manage()
+    btc.join_allocator()
     assert btc._allocator_lease is lease and "lease check failed | keeping the lease" in caplog.text
     btc._connect = connect
     btc.release_allocator()
     _rival(db_url)
     caplog.clear()
     ex.sleep(61)
-    btc.manage()
+    btc.join_allocator()
     [line] = [r.getMessage() for r in caplog.records if "lease unavailable" in r.getMessage()]
     assert "another coordinated BTC worker" in line and "BTC trading continues | retry_in=" in line
     assert "coin" not in line and "transfer" not in line
 
 
-def test_lease_upkeep_runs_after_order_management(funding, monkeypatch):
+def _wait(condition, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return condition()
+
+
+def test_stalled_lease_io_never_holds_up_trading_or_management(funding, db_url, caplog):
+    import live_hook
+    caplog.set_level(logging.INFO)
     ex, btc, coins, alloc = funding
-    calls = []
-    monkeypatch.setattr(btc, "_manage", lambda now: calls.append("manage") or {"orders": 0})
-    monkeypatch.setattr(btc, "join_allocator", lambda: calls.append("lease"))
-    btc.manage()
-    assert calls == ["manage", "lease"]
+    btc._lease_keeper = True
+    stalled, resume, connect = threading.Event(), threading.Event(), btc._connect
+
+    def lease_io_stalls():
+        if threading.current_thread().name == "btc-allocator-lease":
+            stalled.set()
+            resume.wait(10)
+        return connect()
+
+    btc._connect = lease_io_stalls
+    try:
+        assert btc.start_allocator_keeper() and btc.start_allocator_keeper()
+        assert stalled.wait(5)
+        started = time.monotonic()
+        with live_hook._trade_lock:                        # the lock Scan._submit and enter_late need
+            assert enter(btc, TICKER).status == "placed"
+            assert "error" not in btc.manage()
+        assert time.monotonic() - started < 3 and btc.allocator_lease_state() == "waiting"
+        assert [t.name for t in threading.enumerate()].count("btc-allocator-lease") == 1
+        resume.set()
+        assert _wait(lambda: btc.allocator_lease_state() == "held")
+    finally:
+        resume.set()
+        btc.stop_allocator_keeper()
+    assert not btc._keeper.is_alive() and _holders(db_url) == 0
+    assert btc.allocator_lease_state() == "waiting"
