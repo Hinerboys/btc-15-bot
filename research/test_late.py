@@ -114,6 +114,19 @@ class LateArmTests(unittest.TestCase):
         got = late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows)["strategies"]
         self.assertEqual((got[spike]["entry"]["second"], got[spike]["entry"]["price_change"]), (650.4, None))
 
+    def test_antispike_skip_market_stops_after_the_first_spike(self):
+        keep, stop = "late_leader_80_90_calm_antispike15", "late_leader_80_90_calm_antispike15_skipmarket"
+        # Like live KXBTC15M-27JAN011330-30: a 70c -> 87c spike is skipped; keep-watching buys later once settled,
+        # skip-market takes no entry for the rest of the market.
+        got = arms({0: (50030, .68, .70), 650: (50030, .85, .87), 730: (50030, .78, .80)})
+        self.assertEqual(got[keep]["simulated_entry"], .87)  # settled at 87c after 60 s
+        self.assertEqual((got[stop]["skip_reason"], got[stop]["simulated_entry"]), ("late_antispike_market", None))
+        self.assertEqual(got[stop]["entry"]["second"], 650.4)
+        # No spike: identical to keep-watching.
+        got = arms({0: (50030, .83, .85)})
+        self.assertEqual(got[stop]["entry"]["second"], got[keep]["entry"]["second"])
+        self.assertEqual(got[stop]["simulated_entry"], .85)
+
     def test_trailer_and_sniper_points(self):
         # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.
         got = arms({0: (50030, .62, .64)})

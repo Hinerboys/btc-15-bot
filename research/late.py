@@ -25,6 +25,9 @@ LATE_STRATEGIES = {
     # but a snapshot is not bought if the leader's ask rose >= 15c since the snapshot nearest 60 s earlier
     # (within +/-10 s; none or no quote there = allowed); checked before the calm range, every snapshot.
     "late_leader_80_90_calm_antispike15": ("leader", (.80, .90, True, (120, 300), (60, .15))),
+    # Approved 2027-01-01 (after live KXBTC15M-27JAN011330-30: skipped 87/84/83c spikes, then bought 80c and lost):
+    # the same anti-spike check, but the first spiked snapshot ends the market - no Late 80 entry afterwards.
+    "late_leader_80_90_calm_antispike15_skipmarket": ("leader", (.80, .90, True, (120, 300), (60, .15, True))),
     "late_leader_80_90_early": ("leader", (.80, .90, False, (240, 300))),
     "late_leader_80_90_early_calm": ("leader", (.80, .90, True, (240, 300))),
     "late_leader_70_80_calm": ("leader", (.70, .80, True)),
@@ -159,6 +162,9 @@ def leader_arm(rows, strike, low, high, calm, window_left=LEADER_WINDOW, spike=N
             change = None if before is None else round(price - before, 6)
             if change is not None and change >= spike[1] - 1e-9:
                 spiked += 1
+                if len(spike) > 2 and spike[2]:  # "skip the market": no entry after the first spike
+                    return arm(reason="late_antispike_market",
+                               detail=dict(entry(row, strike, side, price, rows), price_change=change))
                 continue
         if calm:
             width = spot_range(rows, row[0])

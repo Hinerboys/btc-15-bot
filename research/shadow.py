@@ -34,6 +34,8 @@ ARM_SINCE_20270101B = "2027-01-01T15:15:00+00:00"
 ARM_SINCE_20270101C = "2027-01-01T15:45:00+00:00"
 # Window arm re-added (renamed) after its +120 s snapshot was found cut off by the query: 08:15 PST.
 ARM_SINCE_20270101D = "2027-01-01T16:15:00+00:00"
+# Late 80 anti-spike "skip the market", deployed about 16:00 PST Jan 1: counts from the 16:15 PST market.
+ARM_SINCE_20270102A = "2027-01-02T00:15:00+00:00"
 
 # Arm -> frozen label, time the rule was defined (commit time; earlier markets are replay only), and the
 # AUTO_CONTRACTS key that sizes it.
@@ -81,6 +83,10 @@ ARMS = {
                  "80-90c 5:00-2:00 rule, but skip a snapshot when the leader's price rose >= 15c since the snapshot "
                  "nearest 60s earlier (+/-10s; none = allowed)",
         "since": utc(ARM_SINCE_20270101C), "size": "late80"},
+    "late_leader_80_90_calm_antispike15_skipmarket": {
+        "label": "Late 80 candidate (approved 2027-01-01): anti-spike 15c as above (+/-10s), but the first spiked "
+                 "snapshot ends the market - no Late 80 entry for the rest of it",
+        "since": utc(ARM_SINCE_20270102A), "size": "late80"},
     "late_sniper_gap20_60s": {
         "label": "Sniper: |gap| < $20 at 1:00 left (+/-6s), 50-95c",
         "since": utc("2026-12-30T01:37:25+00:00"), "size": "sniper"},
@@ -94,7 +100,10 @@ COMPARISONS = {
     "Early 0:45-2:00 window": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_marks45to120"]),
     "Late 70": ("late_leader_70_80_last90", ["late_leader_70_80_early_calm"]),
     "Late 80": ("late_leader_80_90_calm", ["late_leader_80_90_early_calm"]),
-    "Late 80 anti-spike": ("late_leader_80_90_calm", ["late_leader_80_90_calm_antispike15"]),
+    "Late 80 anti-spike": ("late_leader_80_90_calm", ["late_leader_80_90_calm_antispike15",
+                                                      "late_leader_80_90_calm_antispike15_skipmarket"]),
+    "Late 80 anti-spike: skip market vs keep watching": ("late_leader_80_90_calm_antispike15",
+                                                         ["late_leader_80_90_calm_antispike15_skipmarket"]),
     "Sniper": (None, ["late_sniper_gap20_60s"]),
 }
 UNKNOWN_REASONS = ("missing", "data_unavailable", "backfill_skip_unavailable", "quote_precedes_signal")
@@ -106,7 +115,7 @@ FAMILIES = {
               "early_gap60_under65_trend360", "early_frozen_20261231_cap69_skiprise5",
               "early_frozen_20261231_cap69_lock75", "early_frozen_20261231_cap69_marks45to120"],
     "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_leader_80_90_calm_antispike15",
-                  "late_sniper_gap20_60s"],
+                  "late_leader_80_90_calm_antispike15_skipmarket", "late_sniper_gap20_60s"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],
 }
 SIZE_KEYS = ("early", "late80", "late70", "sniper")

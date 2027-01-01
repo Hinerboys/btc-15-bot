@@ -189,7 +189,10 @@ class ApprovedMinuteStudyArms(unittest.TestCase):
     def test_compared_with_baselines_and_offered_to_auto_prospectively(self):
         self.assertEqual(COMPARISONS["Early skip-rise"], (CAP69, [RISE]))
         self.assertEqual(COMPARISONS["Early 75c lockout"], (CAP69, [LOCK75]))
-        self.assertEqual(COMPARISONS["Late 80 anti-spike"], ("late_leader_80_90_calm", [SPIKE]))
+        self.assertEqual(COMPARISONS["Late 80 anti-spike"], ("late_leader_80_90_calm", [SPIKE, SPIKE + "_skipmarket"]))
+        self.assertEqual(COMPARISONS["Late 80 anti-spike: skip market vs keep watching"], (SPIKE, [SPIKE + "_skipmarket"]))
+        self.assertIn(SPIKE + "_skipmarket", FAMILIES["late_main"])
+        self.assertEqual(ARMS[SPIKE + "_skipmarket"]["size"], "late80")
         self.assertTrue({RISE, LOCK75} <= set(FAMILIES["early"]))
         self.assertIn(SPIKE, FAMILIES["late_main"])
         self.assertEqual([ARMS[n]["size"] for n in (RISE, LOCK75, SPIKE)], ["early", "early", "late80"])
