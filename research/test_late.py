@@ -83,6 +83,25 @@ class LateArmTests(unittest.TestCase):
         self.assertEqual(got["late_leader_80_90_calm"]["skip_reason"], "missing_range")
         self.assertEqual(got["late_leader_80_90"]["simulated_entry"], .85)
 
+    def test_antispike_skips_a_snapshot_after_a_15c_jump(self):
+        spike = "late_leader_80_90_calm_antispike15"
+        # Leader ask jumps 70c -> 85c at 650 s: the 650 s snapshot (+15c over 60 s) is skipped; the arm waits
+        # until the 60 s-earlier snapshot is also 85c (710 s) while the baseline buys at 650 s.
+        got = arms({0: (50030, .68, .70), 650: (50030, .83, .85)})
+        self.assertEqual(got["late_leader_80_90_calm"]["entry"]["second"], 650.4)
+        anti = got[spike]
+        self.assertEqual((anti["simulated_entry"], anti["entry"]["price_change"]), (.85, 0))
+        self.assertGreater(anti["entry"]["second"], 650.4)
+        self.assertEqual(anti["entry"]["spikes_skipped"], 12)
+        # A 14c rise is allowed at the same snapshot as the baseline.
+        got = arms({0: (50030, .70, .71), 650: (50030, .83, .85)})
+        self.assertEqual(got[spike]["entry"], {**got["late_leader_80_90_calm"]["entry"], "price_change": .14,
+                                               "spike_seconds": 60, "spike_limit": .15, "spikes_skipped": 0})
+        # Still spiking when the window closes: no trade, recorded as anti_spike (not unknown).
+        got = arms({0: (50030, .68, .70), 770: (50030, .83, .85)})
+        self.assertEqual(got["late_leader_80_90_calm"]["entry"]["second"], 770.4)
+        self.assertEqual(got[spike]["skip_reason"], "anti_spike")
+
     def test_trailer_and_sniper_points(self):
         # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.
         got = arms({0: (50030, .62, .64)})

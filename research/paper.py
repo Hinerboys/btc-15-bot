@@ -64,7 +64,39 @@ SHADOW_EARLY_STRATEGIES = {
     # Skip when the 1-hour move (spot at +60s minus the Coinbase 1-minute close one hour earlier) exceeds $360
     # in the entry direction; a missing move trades, as live's missing-data setting does.
     "early_gap60_under65_trend360": (60, .64, .70, LIVE_EARLY_CHECKS, (4, 360, ("move_1h_with_entry",))),
+    # Approved 2027-01-01 (minute study): the frozen 69c baseline, skipped when the entry side's price rose
+    # >= 5c from the +30s lockout check to the +60s buy (SHADOW_RISE_GUARDS).
+    "early_frozen_20261231_cap69_skiprise5": (35, .69, .70, LIVE_EARLY_CHECKS, (4, 360)),
+    # Approved 2027-01-01: the frozen 69c baseline with the lockout raised to 75c (entry cap stays 69c).
+    "early_frozen_20261231_cap69_lock75": (35, .69, .75, LIVE_EARLY_CHECKS, (4, 360)),
 }
+# name -> (seconds before the buy mark, rise that skips). The earlier price is the entry side's ask at that
+# lockout check (same snapshot rule as live_scan_arm); a missing earlier price trades.
+SHADOW_RISE_GUARDS = {"early_frozen_20261231_cap69_skiprise5": (30, .05)}
+
+
+def scan_row(snapshots, second, allowance=2):
+    """First valid snapshot at or after `second` and before second + allowance, as live_scan_arm picks it."""
+    for at, bid, ask, _, _, spot, strike, known in sorted(snapshots or [], key=lambda item: number(item[0]) or 0):
+        at, bid, ask = number(at), number(bid), number(ask)
+        if at is not None and second <= at < second + allowance:
+            return (bid, ask) if bid is not None and ask is not None and 0 < bid < ask < 1 else None
+    return None
+
+
+def rise_guard(arm, snapshots, back, rise, mark=60):
+    """Skip a buy whose side's price rose >= `rise` over the `back` seconds before the mark."""
+    trigger = arm.get("trigger")
+    if not trigger:
+        return arm
+    quote = scan_row(snapshots, mark - back)
+    before = None if quote is None else (quote[1] if trigger["side"] == "yes" else round(1 - quote[0], 6))
+    change = None if before is None else round(trigger["price"] - before, 6)
+    arm["rise_guard"] = {"seconds": back, "limit": rise, "price_before": before, "change": change,
+                         "fired": change is not None and change >= rise - 1e-9}
+    if arm["rise_guard"]["fired"] and arm.get("simulated_entry") is not None:
+        arm.update(simulated_entry=None, skip_reason="price_rise")
+    return arm
 
 
 def skip_only(skip):
@@ -596,6 +628,8 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
         if skip:
             base = restrict_skip(skipf_arm(base, candles, priors[skip[0]], int(opened.timestamp()), skip[1]),
                                  skip_only(skip))
+        if name in SHADOW_RISE_GUARDS:
+            base = rise_guard(base, snapshots, *SHADOW_RISE_GUARDS[name])
         result["strategies"][name] = base
     return result
 
@@ -652,6 +686,8 @@ def backfill_shadow_arms(payload, snapshots, candles=None):
                 if detail["fired"]:
                     arm.update(simulated_entry=None, skip_reason="skip_filter")
                 restrict_skip(arm, skip_only(skip))
+        if name in SHADOW_RISE_GUARDS:
+            rise_guard(arm, snapshots, *SHADOW_RISE_GUARDS[name])
         arm["backfilled"] = True
         added[name] = arm
     return added

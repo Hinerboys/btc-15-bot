@@ -222,6 +222,12 @@ The same paper worker runs the four approved side-by-side comparisons and the sh
 | Late 80 | `late_leader_80_90_calm` (calm, 5:00-2:00 left) | `late_leader_80_90_early_calm` (calm, 5:00-4:00 left) |
 | Sniper | none (compared with not trading) | `late_sniper_gap20_60s` |
 | Early big gap | `early_frozen_20261231_cap69` | `early_gap60_under65_trend360`: \|gap\| >= $60 at +60s, 40c to under 65c, 70c lockout every 5s from +5s, skip only when the 1-hour move (spot at +60s minus the Coinbase 1-minute close one hour earlier) exceeds $360 in the entry direction; a missing move trades. Prospective from 2027-01-01 05:30 UTC (21:30 PST Dec 31); earlier markets are replay only. |
+| Early skip-rise | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_skiprise5`: the frozen 69c baseline, skipped when the entry side's ask at the +60s buy is >= 5c above its ask at the +30s lockout check (same first-snapshot-within-2s rule; a missing earlier price trades). |
+| Early 75c lockout | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_lock75`: the frozen 69c baseline with the lockout raised to 75c (every 5s from +5s); entry cap stays 69c. No 75c-lockout / 70c-cap variant is tracked. |
+| Late 80 anti-spike | `late_leader_80_90_calm` | `late_leader_80_90_calm_antispike15`: the calm 80-90c 5:00-2:00 rule, but a snapshot is not bought when the leader's ask rose >= 15c from the snapshot nearest 60s earlier (within 6s); re-checked each snapshot, so entry can come later. A missing earlier price buys. |
+
+The three arms above were approved 2027-01-01 from the minute study and are prospective from 2027-01-01 15:15 UTC
+(07:15 PST); earlier markets are backfilled/replayed for information only and never count toward review or auto.
 
 The two `early_frozen_*` arms replay `live_hook.Scan`: each check uses the first snapshot at or after it within
 2s, and a missing or invalid check stops the market. They are recorded for every new market. Observations

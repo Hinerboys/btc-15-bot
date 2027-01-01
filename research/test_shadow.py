@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from research.paper import (LIVE_EARLY_CHECKS, SHADOW_EARLY_STRATEGIES, backfill_shadow_arms,
+from research.paper import (LIVE_EARLY_CHECKS, SHADOW_EARLY_STRATEGIES, SHADOW_RISE_GUARDS, backfill_shadow_arms,
                             live_scan_arm, needs_candles)
 from research.shadow import (ARMS, AUTO_MIN_ARM, COMPARISONS, FAMILIES, arm_stats, auto_lines, auto_replay,
                              auto_summary,
@@ -29,7 +29,7 @@ class LiveScanArm(unittest.TestCase):
         self.assertEqual(LIVE_EARLY_CHECKS, tuple(range(5, 61, 5)))
         self.assertEqual({v[:4] for v in SHADOW_EARLY_STRATEGIES.values()},
                          {(35, .70, .70, LIVE_EARLY_CHECKS), (35, .69, .70, LIVE_EARLY_CHECKS),
-                          (60, .64, .70, LIVE_EARLY_CHECKS)})
+                          (60, .64, .70, LIVE_EARLY_CHECKS), (35, .69, .75, LIVE_EARLY_CHECKS)})
 
     def test_buys_at_60_inside_caps(self):
         arm = live_scan_arm(snaps(), 35, .70, .70, LIVE_EARLY_CHECKS)
@@ -133,6 +133,50 @@ class BigGapArm(unittest.TestCase):
         row = market_rows([("T", before, before + timedelta(minutes=15), "yes",
                             {"strategies": {GAP60: {"direction": "yes", "simulated_entry": .60}}}, None)])
         self.assertFalse(row[0]["arms"][GAP60]["prospective"])  # before the arm existed: replay only
+
+
+RISE, LOCK75, SPIKE = ("early_frozen_20261231_cap69_skiprise5", "early_frozen_20261231_cap69_lock75",
+                       "late_leader_80_90_calm_antispike15")
+
+
+class ApprovedMinuteStudyArms(unittest.TestCase):
+    def added(self, price_at=None):
+        sibling = {"direction": "yes", "simulated_entry": None, "trigger": {"spot": STRIKE + 50, "side": "yes"},
+                   "skip_filter": {"range_low": STRIKE - 500, "range_high": STRIKE + 2000, "move_1h": 20.0}}
+        payload = {"strategies": {"early5_lockout_gap35_cap70_skip_streak4": sibling},
+                   "prior_results_4": {"length": 4, "known": True, "value": None}}
+        return backfill_shadow_arms(payload, snaps(price_at))
+
+    def test_skip_rise_compares_the_30s_check_with_the_buy(self):
+        self.assertEqual(SHADOW_RISE_GUARDS, {RISE: (30, .05)})
+        flat = self.added()
+        self.assertEqual((flat[RISE]["simulated_entry"], flat[RISE]["rise_guard"]["change"]), (.60, 0))
+        rose = self.added({k: .65 for k in range(50, 63)})  # 60c at +30s, 65c at the +60s buy
+        self.assertEqual(rose[CAP69]["simulated_entry"], .65)
+        self.assertEqual((rose[RISE]["skip_reason"], rose[RISE]["rise_guard"]["change"]), ("price_rise", .05))
+        self.assertEqual(self.added({k: .64 for k in range(50, 63)})[RISE]["simulated_entry"], .64)
+        self.assertEqual(self.added({k: .55 for k in range(50, 63)})[RISE]["simulated_entry"], .55)
+
+    def test_75c_lockout_keeps_the_69c_cap(self):
+        self.assertEqual(SHADOW_EARLY_STRATEGIES[LOCK75][:4], (35, .69, .75, LIVE_EARLY_CHECKS))
+        got = self.added({30: .74})
+        self.assertEqual((got[CAP69]["skip_reason"], got[LOCK75]["simulated_entry"]), ("locked_out", .60))
+        self.assertEqual(self.added({30: .76})[LOCK75]["skip_reason"], "locked_out")
+        self.assertEqual(self.added({60: .70})[LOCK75]["skip_reason"], "above_cap")
+
+    def test_compared_with_baselines_and_offered_to_auto_prospectively(self):
+        self.assertEqual(COMPARISONS["Early skip-rise"], (CAP69, [RISE]))
+        self.assertEqual(COMPARISONS["Early 75c lockout"], (CAP69, [LOCK75]))
+        self.assertEqual(COMPARISONS["Late 80 anti-spike"], ("late_leader_80_90_calm", [SPIKE]))
+        self.assertTrue({RISE, LOCK75} <= set(FAMILIES["early"]))
+        self.assertIn(SPIKE, FAMILIES["late_main"])
+        self.assertEqual([ARMS[n]["size"] for n in (RISE, LOCK75, SPIKE)], ["early", "early", "late80"])
+        for name in (RISE, LOCK75, SPIKE):
+            since = ARMS[name]["since"]
+            rows = market_rows([("T", opened, opened + timedelta(minutes=15), "yes",
+                                 {"strategies": {name: {"direction": "yes", "simulated_entry": .60}}}, None)
+                                for opened in (since - timedelta(minutes=15), since)])
+            self.assertEqual([r["arms"][name]["prospective"] for r in rows], [False, True])
 
 
 START = datetime(2027, 1, 2, tzinfo=PST)

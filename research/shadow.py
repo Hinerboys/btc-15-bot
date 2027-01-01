@@ -28,6 +28,9 @@ def utc(text):
     return datetime.fromisoformat(text).astimezone(timezone.utc)
 
 
+# First market boundary after the 2027-01-01 morning paper deploy (07:15 PST); earlier markets are replay only.
+ARM_SINCE_20270101B = "2027-01-01T15:15:00+00:00"
+
 # Arm -> frozen label, time the rule was defined (commit time; earlier markets are replay only), and the
 # AUTO_CONTRACTS key that sizes it.
 ARMS = {
@@ -45,6 +48,14 @@ ARMS = {
         "label": "Early candidate (approved 2027-01-01): |gap| >= $60 at +60s, 40c to under 65c, 70c lockout "
                  "every 5s from +5s, skip only if the 1h move is > $360 in the entry direction",
         "since": utc("2027-01-01T05:30:00+00:00"), "size": "early"},
+    "early_frozen_20261231_cap69_skiprise5": {
+        "label": "Early candidate (approved 2027-01-01): the frozen 69c baseline, but skip when the entry side's "
+                 "price rose >= 5c from the +30s check to the +60s buy",
+        "since": utc(ARM_SINCE_20270101B), "size": "early"},
+    "early_frozen_20261231_cap69_lock75": {
+        "label": "Early candidate (approved 2027-01-01): the frozen 69c baseline with a 75c lockout "
+                 "(every 5s from +5s; entry cap stays 69c)",
+        "since": utc(ARM_SINCE_20270101B), "size": "early"},
     "late_leader_70_80_last90": {
         "label": "Late 70 baseline as live through 2026-12-31: 70-80c leader, first snapshot 1:30-0:45 left, "
                  "no calm check", "since": utc("2026-12-31T04:42:51+00:00"), "size": "late70"},
@@ -57,6 +68,10 @@ ARMS = {
     "late_leader_80_90_early_calm": {
         "label": "Late 80 challenger: calm 80-90c leader, 5:00-4:00 left",
         "since": utc("2026-12-31T04:39:18+00:00"), "size": "late80"},
+    "late_leader_80_90_calm_antispike15": {
+        "label": "Late 80 candidate (approved 2027-01-01): the calm 80-90c 5:00-2:00 rule, but skip a snapshot "
+                 "when the leader's price rose >= 15c in the prior 60s",
+        "since": utc(ARM_SINCE_20270101B), "size": "late80"},
     "late_sniper_gap20_60s": {
         "label": "Sniper: |gap| < $20 at 1:00 left (+/-6s), 50-95c",
         "since": utc("2026-12-30T01:37:25+00:00"), "size": "sniper"},
@@ -65,8 +80,11 @@ ARMS = {
 COMPARISONS = {
     "Early": ("early_frozen_20261231_cap70", ["early_frozen_20261231_cap69", "early5_lockout_gap35_cap70"]),
     "Early big gap": ("early_frozen_20261231_cap69", ["early_gap60_under65_trend360"]),
+    "Early skip-rise": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_skiprise5"]),
+    "Early 75c lockout": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_lock75"]),
     "Late 70": ("late_leader_70_80_last90", ["late_leader_70_80_early_calm"]),
     "Late 80": ("late_leader_80_90_calm", ["late_leader_80_90_early_calm"]),
+    "Late 80 anti-spike": ("late_leader_80_90_calm", ["late_leader_80_90_calm_antispike15"]),
     "Sniper": (None, ["late_sniper_gap20_60s"]),
 }
 UNKNOWN_REASONS = ("missing", "data_unavailable", "backfill_skip_unavailable", "quote_precedes_signal")
@@ -75,8 +93,10 @@ MIN_ENTRIES, MIN_DAYS = 100, 14  # prospective evidence before human review; nev
 # Order slots as in the live bot: Late 80 and Sniper share one slot but are sized separately.
 FAMILIES = {
     "early": ["early_frozen_20261231_cap69", "early_frozen_20261231_cap70", "early5_lockout_gap35_cap70",
-              "early_gap60_under65_trend360"],
-    "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_sniper_gap20_60s"],
+              "early_gap60_under65_trend360", "early_frozen_20261231_cap69_skiprise5",
+              "early_frozen_20261231_cap69_lock75"],
+    "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_leader_80_90_calm_antispike15",
+                  "late_sniper_gap20_60s"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],
 }
 SIZE_KEYS = ("early", "late80", "late70", "sniper")
