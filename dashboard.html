@@ -15,6 +15,7 @@ main{padding:14px;max-width:1100px;margin:auto}
 .card{background:var(--card);border-radius:10px;padding:12px}.card small{color:var(--mute);display:block}
 .card b{font-size:22px}.sub{color:var(--mute);font-size:12px}
 h2{font-size:16px;margin:18px 0 6px}.wrap{overflow-x:auto;background:var(--card);border-radius:10px}
+/* header + 10 rows */.scroll{max-height:372px;overflow-y:auto}.scroll th{position:sticky;top:0;background:var(--card);z-index:1}
 table{border-collapse:collapse;width:100%;white-space:nowrap}
 th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);font-size:13px}th{color:var(--mute);font-weight:600}
 .up{color:var(--up)}.down{color:var(--down)}.mute{color:var(--mute)}
@@ -36,12 +37,12 @@ const money=v=>v==null?"–":(v<0?"-$":"$")+Math.abs(v).toFixed(2);
 const cls=v=>v==null||v===0?"":v>0?"up":"down";
 const pct=v=>v==null?"–":(v*100).toFixed(1)+"%";
 const when=v=>v?new Date(v).toLocaleString("en-US",{timeZone:"America/Los_Angeles",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",second:"2-digit"}):"";
-const table=(head,body)=>`<div class="wrap"><table><tr>${head.map(h=>`<th>${esc(h)}</th>`).join("")}</tr>${body.join("")||`<tr><td colspan="${head.length}" class="mute">No data yet</td></tr>`}</table></div>`;
+const table=(head,body,scroll)=>`<div class="wrap${scroll?" scroll":""}"><table><tr>${head.map(h=>`<th>${esc(h)}</th>`).join("")}</tr>${body.join("")||`<tr><td colspan="${head.length}" class="mute">No data yet</td></tr>`}</table></div>`;
 const api=async(u,o)=>{const r=await fetch(u,o);if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);return r.json()};
 const card=(t,s)=>`<div class="card"><small>${esc(t)}</small><b class="${cls(s.pnl)}">${money(s.pnl)}</b><div class="sub">${s.settled} settled · ${s.wins}W/${s.losses}L · ${s.pending} pending</div></div>`;
 const tallyRows=g=>Object.entries(g||{}).map(([k,s])=>`<tr><td>${esc(k)}</td><td>${s.filled}</td><td>${s.wins}/${s.losses}</td><td>${pct(s.win_rate)}</td><td class="${cls(s.pnl)}">${money(s.pnl)}</td><td>${money(s.fees)}</td><td>${s.pending}</td></tr>`);
 const TH=["","Trades","W/L","Win rate","P&L","Fees","Pending"];
-const withHead=(h,g)=>table([h,...TH.slice(1)],tallyRows(g));
+const withHead=(h,g,scroll)=>table([h,...TH.slice(1)],tallyRows(g),scroll);
 
 function section(title,d,mode,bot){
   const m=d[mode];
@@ -49,7 +50,7 @@ function section(title,d,mode,bot){
     (m.deploy?card("Since deploy",m.deploy):`<div class="card"><small>Since deploy</small><b>–</b><div class="sub">Add a “deploy” update to mark one</div></div>`)+`</div>`;
   h+=withHead("Strategy",m.by_strategy);
   if(bot==="coins")h+=`<h2 style="font-size:14px">By coin</h2>`+withHead("Coin",m.by_coin);
-  h+=`<h2 style="font-size:14px">By day (LA)</h2>`+withHead("Day",Object.fromEntries(Object.entries(m.by_day).reverse()));
+  h+=`<h2 style="font-size:14px">By day (LA)</h2>`+withHead("Day",Object.fromEntries(Object.entries(m.by_day).reverse()),true);
   return h;
 }
 async function overview(){
@@ -73,7 +74,7 @@ async function logs(bot,mode){
   h+=`<h2>Latest ${d.orders.length} trades${d.orders.length>=d.limit?" (limit)":""}</h2>`;
   if(bot==="coins")h+=`<select class="filter" id="cf"><option value="">All coins</option>${coins.map(c=>`<option ${c===coinFilter?"selected":""}>${esc(c)}</option>`).join("")}</select>`;
   const rows=d.orders.filter(o=>!coinFilter||o.coin===coinFilter).map(o=>`<tr><td>${when(o.created_at)}</td><td>${esc(o.ticker)}</td><td>${esc(o.strategy)}</td><td>${esc(o.direction)}</td><td>${o.price_cents}¢</td><td>${o.contracts}</td><td>${o.filled}</td><td>${esc(o.status)}</td><td>${esc(o.market_result)}</td><td class="${cls(o.pnl)}">${money(o.pnl)}</td><td>${money(o.fees)}</td><td class="mute">${esc(o.error)}</td></tr>`);
-  h+=table(["Entered (LA)","Ticker","Strategy","Dir","Limit","Size","Filled","Status","Result","P&L","Fees","Note"],rows);
+  h+=table(["Entered (LA)","Ticker","Strategy","Dir","Limit","Size","Filled","Status","Result","P&L","Fees","Note"],rows,true);
   return h;
 }
 async function updates(bot){
