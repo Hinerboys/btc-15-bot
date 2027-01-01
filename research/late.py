@@ -21,8 +21,9 @@ POINT_TOLERANCE = 6
 LATE_STRATEGIES = {
     "late_leader_80_90": ("leader", (.80, .90, False)),
     "late_leader_80_90_calm": ("leader", (.80, .90, True)),
-    # Approved 2027-01-01 (minute study): the Late 80 calm rule, but a snapshot is not bought if the leader's
-    # ask rose >= 15c from the snapshot nearest 60 s earlier (within +/-6 s); re-checked at every snapshot.
+    # Approved 2027-01-01 (minute study), mirroring live 3f342d8 BTC_LATE_ANTISPIKE_CENTS=15: the Late 80 calm rule,
+    # but a snapshot is not bought if the leader's ask rose >= 15c since the snapshot nearest 60 s earlier
+    # (within +/-10 s; none or no quote there = allowed); checked before the calm range, every snapshot.
     "late_leader_80_90_calm_antispike15": ("leader", (.80, .90, True, (120, 300), (60, .15))),
     "late_leader_80_90_early": ("leader", (.80, .90, False, (240, 300))),
     "late_leader_80_90_early_calm": ("leader", (.80, .90, True, (240, 300))),
@@ -129,9 +130,10 @@ def within(price, low, high):
     return price is not None and low - 1e-9 <= price <= high + 1e-9
 
 
-def price_before(rows, at, side, back):
-    """`side` ask at the snapshot nearest `back` s before `at` (within POINT_TOLERANCE), else None."""
-    near = [row for row in rows if abs(row[0] - (at - back)) <= POINT_TOLERANCE and side_ask(row, side) is not None]
+def price_before(rows, at, side, back, tolerance=10):
+    """`side` ask at the snapshot nearest `back` s before `at` (within `tolerance` s, as live's late anti-spike),
+    else None (also when that snapshot has no usable quote)."""
+    near = [row for row in rows if abs(row[0] - (at - back)) <= tolerance]
     row = min(near, key=lambda item: (abs(item[0] - (at - back)), item[0])) if near else None
     return None if row is None else side_ask(row, side)
 
@@ -151,6 +153,13 @@ def leader_arm(rows, strike, low, high, calm, window_left=LEADER_WINDOW, spike=N
         price = side_ask(row, side)
         if not within(price, low, high):
             continue
+        change = None
+        if spike:  # before the calm check, as live (late_entry._leader_in_window)
+            before = price_before(rows, row[0], side, spike[0])
+            change = None if before is None else round(price - before, 6)
+            if change is not None and change >= spike[1] - 1e-9:
+                spiked += 1
+                continue
         if calm:
             width = spot_range(rows, row[0])
             if width is None:
@@ -158,22 +167,13 @@ def leader_arm(rows, strike, low, high, calm, window_left=LEADER_WINDOW, spike=N
                 continue
             if width >= CALM_RANGE:
                 continue
-        change = None
-        if spike:
-            before = price_before(rows, row[0], side, spike[0])
-            change = None if before is None else round(price - before, 6)
-            if change is not None and change >= spike[1] - 1e-9:
-                spiked += 1
-                continue
         detail = entry(row, strike, side, price, rows)
         if spike:
             detail.update(price_change=change, spike_seconds=spike[0], spike_limit=spike[1], spikes_skipped=spiked)
         return arm(side, price, None, detail)
-    if range_missing:
-        return arm(reason="missing_range", detail={"spikes_skipped": spiked} if spike else None)
     if spiked:
-        return arm(reason="anti_spike", detail={"spikes_skipped": spiked})
-    return arm(reason="no_trigger")
+        return arm(reason="late_antispike", detail={"spikes_skipped": spiked})
+    return arm(reason="missing_range" if range_missing else "no_trigger")
 
 
 def point(rows, seconds_left):

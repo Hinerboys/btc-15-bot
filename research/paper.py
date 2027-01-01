@@ -65,38 +65,30 @@ SHADOW_EARLY_STRATEGIES = {
     # in the entry direction; a missing move trades, as live's missing-data setting does.
     "early_gap60_under65_trend360": (60, .64, .70, LIVE_EARLY_CHECKS, (4, 360, ("move_1h_with_entry",))),
     # Approved 2027-01-01 (minute study): the frozen 69c baseline, skipped when the entry side's price rose
-    # >= 5c from the +30s lockout check to the +60s buy (SHADOW_RISE_GUARDS).
+    # >= 5c since the +30s lockout check (SHADOW_SCAN_OPTIONS, as live BTC_ENTRY_SKIP_RISE_CENTS).
     "early_frozen_20261231_cap69_skiprise5": (35, .69, .70, LIVE_EARLY_CHECKS, (4, 360)),
     # Approved 2027-01-01: the frozen 69c baseline with the lockout raised to 75c (entry cap stays 69c).
     "early_frozen_20261231_cap69_lock75": (35, .69, .75, LIVE_EARLY_CHECKS, (4, 360)),
+    # Approved 2027-01-01: the frozen 69c baseline, but buy at the first of the marks +45, +60 ... +120 s (every 15 s)
+    # that qualifies; lockout checks every 5 s from +5 s continue up to the buy mark (SHADOW_SCAN_OPTIONS).
+    "early_frozen_20261231_cap69_window45_120": (35, .69, .70, tuple(range(5, 121, 5)), (4, 360)),
 }
-# name -> (seconds before the buy mark, rise that skips). The earlier price is the entry side's ask at that
-# lockout check (same snapshot rule as live_scan_arm); a missing earlier price trades.
-SHADOW_RISE_GUARDS = {"early_frozen_20261231_cap69_skiprise5": (30, .05)}
+# name -> live_scan_arm keyword options. rise mirrors BTC_ENTRY_SKIP_RISE_CENTS=5 (latest observed check at or
+# before mark - 30 s; none = allowed); mark lists the buy marks (first qualifying mark buys).
+SHADOW_SCAN_OPTIONS = {
+    "early_frozen_20261231_cap69_skiprise5": {"rise": (30, .05)},
+    "early_frozen_20261231_cap69_window45_120": {"mark": (45, 60, 75, 90, 105, 120)},
+}
 
 
-def scan_row(snapshots, second, allowance=2):
-    """First valid snapshot at or after `second` and before second + allowance, as live_scan_arm picks it."""
-    for at, bid, ask, _, _, spot, strike, known in sorted(snapshots or [], key=lambda item: number(item[0]) or 0):
-        at, bid, ask = number(at), number(bid), number(ask)
-        if at is not None and second <= at < second + allowance:
-            return (bid, ask) if bid is not None and ask is not None and 0 < bid < ask < 1 else None
-    return None
+def shadow_scan(name, snapshots):
+    threshold, cap, lock_cap, lock_checks, _ = SHADOW_EARLY_STRATEGIES[name]
+    return live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, **SHADOW_SCAN_OPTIONS.get(name, {}))
 
 
-def rise_guard(arm, snapshots, back, rise, mark=60):
-    """Skip a buy whose side's price rose >= `rise` over the `back` seconds before the mark."""
-    trigger = arm.get("trigger")
-    if not trigger:
-        return arm
-    quote = scan_row(snapshots, mark - back)
-    before = None if quote is None else (quote[1] if trigger["side"] == "yes" else round(1 - quote[0], 6))
-    change = None if before is None else round(trigger["price"] - before, 6)
-    arm["rise_guard"] = {"seconds": back, "limit": rise, "price_before": before, "change": change,
-                         "fired": change is not None and change >= rise - 1e-9}
-    if arm["rise_guard"]["fired"] and arm.get("simulated_entry") is not None:
-        arm.update(simulated_entry=None, skip_reason="price_rise")
-    return arm
+def decision_shift(arm):
+    """Seconds between the arm's buy mark and +60 s, so the skip filter is judged at the actual decision."""
+    return int((arm.get("trigger") or {}).get("second", 60)) - 60
 
 
 def skip_only(skip):
@@ -363,10 +355,13 @@ def scan_arm(checks, threshold, cap, seconds=SCAN_CHECKS, marks=SCAN_MARKS):
             "size_gate": False}
 
 
-def live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, mark=SHADOW_MARK):
-    """live_hook.Scan replayed from stored snapshots: each event (lockout checks plus the buy mark) uses the
+def live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, mark=SHADOW_MARK, rise=None):
+    """live_hook.Scan replayed from stored snapshots: each event (lockout checks plus the buy marks) uses the
     first snapshot at or after it and before it + min(2 s, next event); a missing or invalid event stops
-    the market, as live does. Lockout compares against lock_cap; the buy needs 40c <= price <= cap."""
+    the market, as live does. Lockout compares against lock_cap; a buy needs 40c <= price <= cap. `mark` may be
+    a tuple of buy marks: the first qualifying mark buys. rise=(seconds, limit) mirrors BTC_ENTRY_SKIP_RISE_CENTS:
+    a qualifying mark is skipped when its side rose >= limit since the latest observed check at or before
+    mark - seconds (none = allowed)."""
     usable = []
     for at, bid, ask, bid_size, ask_size, spot, strike, known in snapshots or []:
         at = number(at)
@@ -374,8 +369,9 @@ def live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, mark=SHADOW_
             usable.append((at, number(bid), number(ask), number(bid_size), number(ask_size),
                            number(spot), number(strike), known))
     usable.sort(key=lambda item: item[0])
-    events = sorted(set(lock_checks) | {mark})
-    checked = []
+    marks = tuple(mark) if isinstance(mark, (tuple, list)) else (mark,)
+    events = sorted(set(lock_checks) | set(marks))
+    checked, quotes = [], {}
     for index, second in enumerate(events):
         allowance = min(SHADOW_ALLOWANCE, events[index + 1] - second) if index + 1 < len(events) \
             else SHADOW_ALLOWANCE
@@ -386,6 +382,7 @@ def live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, mark=SHADOW_
         if (not known or not spot or spot <= 0 or not strike or strike <= 0
                 or bid is None or ask is None or not 0 < bid < ask < 1):
             return dict(arm_none("data_unavailable"), stopped_at=second, checks=len(checked))
+        quotes[second] = (bid, ask)
         side = "yes" if spot > strike else "no"
         price = ask if side == "yes" else round(1 - bid, 6)
         check = {"second": second, "snapshot_s": at, "spot": spot, "strike": strike, "gap": spot - strike,
@@ -395,14 +392,30 @@ def live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks, mark=SHADOW_
         if second in lock_checks and price > lock_cap + 1e-9:
             return dict(arm_none("locked_out"), lockout={"second": second, "price": price, "gap": spot - strike},
                         checks=len(checked))
-        if second == mark:
+        if second in marks:
             reason = buyable(check, threshold, cap)
-            return {"direction": side if reason is None else None,
-                    "observed_ask": price if reason is None else None,
-                    "displayed_size": check["size"] if reason is None else None,
-                    "simulated_entry": price if reason is None else None, "skip_reason": reason,
-                    "lockout": None, "trigger": check if reason is None else None, "check": check,
-                    "checks": len(checked), "size_gate": False}
+            guard = None
+            if reason is None and rise:
+                earlier = [s for s in quotes if s <= second - rise[0]]
+                before_s = max(earlier) if earlier else None
+                before = None if before_s is None else (quotes[before_s][1] if side == "yes"
+                                                        else round(1 - quotes[before_s][0], 6))
+                change = None if before is None else round(price - before, 6)
+                guard = {"seconds": rise[0], "limit": rise[1], "earlier_check": before_s, "price_before": before,
+                         "change": change, "fired": change is not None and change >= rise[1] - 1e-9}
+                if guard["fired"]:
+                    reason = "price_rise"
+            if reason is not None and second != marks[-1]:
+                continue  # a later buy mark may still qualify, as live's Scan keeps going
+            result = {"direction": side if reason is None else None,
+                      "observed_ask": price if reason is None else None,
+                      "displayed_size": check["size"] if reason is None else None,
+                      "simulated_entry": price if reason is None else None, "skip_reason": reason,
+                      "lockout": None, "trigger": check if reason is None else None, "check": check,
+                      "checks": len(checked), "size_gate": False}
+            if rise:
+                result["rise_guard"] = guard
+            return result
     return arm_none("no_trigger")
 
 
@@ -624,12 +637,11 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
         result["strategies"][name] = skipf_arm(result["strategies"][base], candles, priors[length],
                                                int(opened.timestamp()), move, band)
     for name, (threshold, cap, lock_cap, lock_checks, skip) in SHADOW_EARLY_STRATEGIES.items():
-        base = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
+        base = shadow_scan(name, snapshots)
         if skip:
-            base = restrict_skip(skipf_arm(base, candles, priors[skip[0]], int(opened.timestamp()), skip[1]),
+            base = restrict_skip(skipf_arm(base, candles, priors[skip[0]],
+                                           int(opened.timestamp()) + decision_shift(base), skip[1]),
                                  skip_only(skip))
-        if name in SHADOW_RISE_GUARDS:
-            base = rise_guard(base, snapshots, *SHADOW_RISE_GUARDS[name])
         result["strategies"][name] = base
     return result
 
@@ -671,13 +683,13 @@ def backfill_shadow_arms(payload, snapshots, candles=None):
     for name, (threshold, cap, lock_cap, lock_checks, skip) in SHADOW_EARLY_STRATEGIES.items():
         if name in payload.get("strategies", {}):
             continue
-        arm = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
+        arm = shadow_scan(name, snapshots)
         if skip and arm.get("trigger"):
             prior = payload.get("prior_results_4" if skip[0] == 4 else "prior_results")
             detail = stored_skip(payload, arm["trigger"]["side"], arm["trigger"]["spot"], prior, skip[1])
             if detail is None and candles and opened_ts:
-                detail = skip_filter(arm["trigger"]["side"], arm["trigger"]["spot"], candles, prior, opened_ts,
-                                     skip[1])
+                detail = skip_filter(arm["trigger"]["side"], arm["trigger"]["spot"], candles, prior,
+                                     opened_ts + decision_shift(arm), skip[1])
                 detail["source"] = "backfill_coinbase_candles"
             if detail is None:
                 arm.update(simulated_entry=None, skip_reason="backfill_skip_unavailable", skip_filter=None)
@@ -686,8 +698,6 @@ def backfill_shadow_arms(payload, snapshots, candles=None):
                 if detail["fired"]:
                     arm.update(simulated_entry=None, skip_reason="skip_filter")
                 restrict_skip(arm, skip_only(skip))
-        if name in SHADOW_RISE_GUARDS:
-            rise_guard(arm, snapshots, *SHADOW_RISE_GUARDS[name])
         arm["backfilled"] = True
         added[name] = arm
     return added
@@ -695,8 +705,8 @@ def backfill_shadow_arms(payload, snapshots, candles=None):
 
 def needs_candles(payload, snapshots):
     """True when a backfilled live replica would trigger but no sibling stored the skip-filter inputs."""
-    for threshold, cap, lock_cap, lock_checks, skip in SHADOW_EARLY_STRATEGIES.values():
-        arm = live_scan_arm(snapshots, threshold, cap, lock_cap, lock_checks)
+    for name, (threshold, cap, lock_cap, lock_checks, skip) in SHADOW_EARLY_STRATEGIES.items():
+        arm = shadow_scan(name, snapshots)
         if skip and arm.get("trigger") and stored_skip(payload, arm["trigger"]["side"], arm["trigger"]["spot"],
                                                        None, skip[1]) is None:
             return True

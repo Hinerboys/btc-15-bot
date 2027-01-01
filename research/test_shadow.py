@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from research.paper import (LIVE_EARLY_CHECKS, SHADOW_EARLY_STRATEGIES, SHADOW_RISE_GUARDS, backfill_shadow_arms,
+from research.paper import (LIVE_EARLY_CHECKS, SHADOW_EARLY_STRATEGIES, SHADOW_SCAN_OPTIONS, backfill_shadow_arms,
                             live_scan_arm, needs_candles)
 from research.shadow import (ARMS, AUTO_MIN_ARM, COMPARISONS, FAMILIES, arm_stats, auto_lines, auto_replay,
                              auto_summary,
@@ -29,7 +29,8 @@ class LiveScanArm(unittest.TestCase):
         self.assertEqual(LIVE_EARLY_CHECKS, tuple(range(5, 61, 5)))
         self.assertEqual({v[:4] for v in SHADOW_EARLY_STRATEGIES.values()},
                          {(35, .70, .70, LIVE_EARLY_CHECKS), (35, .69, .70, LIVE_EARLY_CHECKS),
-                          (60, .64, .70, LIVE_EARLY_CHECKS), (35, .69, .75, LIVE_EARLY_CHECKS)})
+                          (60, .64, .70, LIVE_EARLY_CHECKS), (35, .69, .75, LIVE_EARLY_CHECKS),
+                          (35, .69, .70, tuple(range(5, 121, 5)))})
 
     def test_buys_at_60_inside_caps(self):
         arm = live_scan_arm(snaps(), 35, .70, .70, LIVE_EARLY_CHECKS)
@@ -148,7 +149,8 @@ class ApprovedMinuteStudyArms(unittest.TestCase):
         return backfill_shadow_arms(payload, snaps(price_at))
 
     def test_skip_rise_compares_the_30s_check_with_the_buy(self):
-        self.assertEqual(SHADOW_RISE_GUARDS, {RISE: (30, .05)})
+        self.assertEqual(SHADOW_SCAN_OPTIONS[RISE], {"rise": (30, .05)})
+        self.assertEqual(self.added({k: .65 for k in range(50, 63)})[RISE]["rise_guard"]["earlier_check"], 30)
         flat = self.added()
         self.assertEqual((flat[RISE]["simulated_entry"], flat[RISE]["rise_guard"]["change"]), (.60, 0))
         rose = self.added({k: .65 for k in range(50, 63)})  # 60c at +30s, 65c at the +60s buy
@@ -156,6 +158,23 @@ class ApprovedMinuteStudyArms(unittest.TestCase):
         self.assertEqual((rose[RISE]["skip_reason"], rose[RISE]["rise_guard"]["change"]), ("price_rise", .05))
         self.assertEqual(self.added({k: .64 for k in range(50, 63)})[RISE]["simulated_entry"], .64)
         self.assertEqual(self.added({k: .55 for k in range(50, 63)})[RISE]["simulated_entry"], .55)
+
+    def test_window_buys_at_the_first_qualifying_mark_with_lockout_until_it(self):
+        window = "early_frozen_20261231_cap69_window45_120"
+        self.assertEqual(SHADOW_SCAN_OPTIONS[window], {"mark": (45, 60, 75, 90, 105, 120)})
+        name_args = SHADOW_EARLY_STRATEGIES[window][:4]
+        far = [(s + .1, .59, .60, 10, 10, STRIKE + (50 if s >= 80 else 10), STRIKE, True) for s in range(0, 123)]
+        arm = live_scan_arm(far, *name_args, mark=(45, 60, 75, 90, 105, 120))
+        self.assertEqual((arm["simulated_entry"], arm["trigger"]["second"]), (.60, 90))  # gap reaches $35 at 80s
+        self.assertEqual(live_scan_arm(far, 35, .69, .70, LIVE_EARLY_CHECKS)["skip_reason"], "below_threshold")
+        locked = [row if int(row[0]) != 85 else (85.1, .70, .71) + row[3:] for row in far]
+        self.assertEqual(live_scan_arm(locked, *name_args, mark=(45, 60, 75, 90, 105, 120))["skip_reason"],
+                         "locked_out")  # lockout checks run past +60s up to the buy mark
+        early = self.added()
+        self.assertEqual((early[window]["simulated_entry"], early[window]["trigger"]["second"]), (.60, 45))
+        self.assertEqual(COMPARISONS["Early 0:45-2:00 window"], (CAP69, [window]))
+        self.assertIn(window, FAMILIES["early"])
+        self.assertEqual(ARMS[window]["size"], "early")
 
     def test_75c_lockout_keeps_the_69c_cap(self):
         self.assertEqual(SHADOW_EARLY_STRATEGIES[LOCK75][:4], (35, .69, .75, LIVE_EARLY_CHECKS))

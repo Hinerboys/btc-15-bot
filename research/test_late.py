@@ -97,10 +97,22 @@ class LateArmTests(unittest.TestCase):
         got = arms({0: (50030, .70, .71), 650: (50030, .83, .85)})
         self.assertEqual(got[spike]["entry"], {**got["late_leader_80_90_calm"]["entry"], "price_change": .14,
                                                "spike_seconds": 60, "spike_limit": .15, "spikes_skipped": 0})
-        # Still spiking when the window closes: no trade, recorded as anti_spike (not unknown).
+        # Still spiking when the window closes: no trade, recorded as late_antispike (as live; not unknown).
         got = arms({0: (50030, .68, .70), 770: (50030, .83, .85)})
         self.assertEqual(got["late_leader_80_90_calm"]["entry"]["second"], 770.4)
-        self.assertEqual(got[spike]["skip_reason"], "anti_spike")
+        self.assertEqual(got[spike]["skip_reason"], "late_antispike")
+
+    def test_antispike_uses_live_10s_tolerance_and_allows_missing_history(self):
+        spike = "late_leader_80_90_calm_antispike15"
+        base = snaps({0: (50030, .68, .70), 650: (50030, .83, .85)})
+        # Rows 585-595 s missing: 60 s before 650.4 s the nearest rows are exactly 10 s away, so it still compares.
+        rows = [row for row in base if not 585 <= row[0] <= 596]
+        got = late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows)["strategies"]
+        self.assertGreater(got[spike]["entry"]["second"], 650.4)
+        # Nothing within 10 s of 60 s earlier: allowed, as live (late_antispike_missing).
+        rows = [row for row in base if not 575 <= row[0] <= 606]
+        got = late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows)["strategies"]
+        self.assertEqual((got[spike]["entry"]["second"], got[spike]["entry"]["price_change"]), (650.4, None))
 
     def test_trailer_and_sniper_points(self):
         # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.
