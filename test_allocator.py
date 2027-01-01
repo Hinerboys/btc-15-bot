@@ -1,3 +1,4 @@
+import logging
 from contextlib import closing
 from dataclasses import replace
 from decimal import Decimal
@@ -133,3 +134,130 @@ def test_allocator_config_defaults_to_disabled_btc_only_and_validates_targets():
     assert allocator.Settings.from_env({}) == allocator.Settings(False, 0, 1000, 2500)
     with pytest.raises(ValueError, match="add to 100"):
         allocator.Settings.from_env({"ALLOCATOR_TARGETS": "0:90,1:20"})
+
+
+def _holders(db_url):
+    with closing(psycopg2.connect(db_url)) as conn, conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = 0 "
+                    "AND objid = %s AND objsubid = 1", (allocator.BTC_LEASE,))
+        return cur.fetchone()[0]
+
+
+_RIVALS = []
+
+
+@pytest.fixture(autouse=True)
+def _close_rivals():
+    yield
+    while _RIVALS:
+        _RIVALS.pop().close()
+
+
+def _ready(trader):
+    with trader._db() as db:
+        return allocator.btc_ready(db)
+
+
+def _rival(db_url):
+    conn = psycopg2.connect(db_url)
+    _RIVALS.append(conn)
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute(allocator.LEASE_SQL, (allocator.BTC_LEASE,))
+        assert cur.fetchone()[0]
+    return conn
+
+
+def _spy(trader):
+    opened, connect = [], trader._connect
+
+    def tracked():
+        opened.append(connect())
+        return opened[-1]
+
+    trader._connect = tracked
+    return opened
+
+
+def test_replacement_waits_for_the_old_replica_then_takes_the_lease(funding, db_url, caplog):
+    caplog.set_level(logging.DEBUG)
+    ex, btc, coins, alloc = funding
+    old_replica = _rival(db_url)
+    opened = _spy(btc)
+    assert btc.join_allocator() is False
+    assert btc.allocator_lease_state() == "waiting" and "lease unavailable | attempt=1" in caplog.text
+    assert "retry_in=5s" in caplog.text and all(c.closed for c in opened)
+    assert _ready(coins)                                  # the old replica is still a coordinated BTC worker
+    assert enter(btc, TICKER).status == "placed"          # BTC itself keeps trading while it waits
+    tried = len(opened)
+    btc.manage()
+    btc.manage()
+    assert sum(1 for _ in caplog.records if "lease unavailable" in _.getMessage()) == 1
+    ex.sleep(5)
+    btc.manage()
+    assert "attempt=2" in caplog.text and "retry_in=10s" in caplog.text
+    old_replica.close()                                   # the old replica exits; its session lock goes with it
+    assert not _ready(coins) and _holders(db_url) == 0
+    ex.sleep(10)
+    btc.manage()
+    assert btc.allocator_lease_state() == "held" and "lease acquired | attempts=3 | waited=15s" in caplog.text
+    assert [c for c in opened if not c.closed] == [btc._allocator_lease] and _holders(db_url) == 1
+    tried = len(opened)
+    for _ in range(3):
+        ex.sleep(20)
+        btc.manage()
+    assert btc.join_allocator() is True and _holders(db_url) == 1
+    assert [c for c in opened[tried:] if c is btc._allocator_lease] == []
+    assert _ready(coins)
+
+
+def test_a_lost_lease_is_reacquired_only_once_it_is_free(funding, db_url, caplog):
+    caplog.set_level(logging.INFO)
+    ex, btc, coins, alloc = funding
+    assert btc.join_allocator() is True
+    with closing(psycopg2.connect(db_url)) as admin:
+        admin.autocommit = True
+        admin.cursor().execute("SELECT pg_terminate_backend(%s)", (btc._allocator_lease.info.backend_pid,))
+    rival = _rival(db_url)
+    ex.sleep(61)
+    btc.manage()
+    assert "lease lost | reacquiring" in caplog.text
+    assert btc.allocator_lease_state() == "waiting" and _holders(db_url) == 1
+    rival.close()
+    ex.sleep(5)
+    btc.manage()
+    assert btc.allocator_lease_state() == "held" and _holders(db_url) == 1
+
+
+def test_release_frees_the_lease_and_is_idempotent(funding, db_url):
+    ex, btc, coins, alloc = funding
+    assert btc.join_allocator() is True
+    btc.release_allocator()
+    btc.release_allocator()
+    assert btc.allocator_lease_state() == "waiting" and _holders(db_url) == 0
+    _rival(db_url).close()
+
+
+def test_uncoordinated_btc_never_takes_the_lease(funding, db_url):
+    ex, btc, coins, alloc = funding
+    plain = Trader(Settings(live=True, subaccount=0), connect=lambda: psycopg2.connect(db_url),
+                   client_factory=lambda _: make_client(ex, subaccount=0), clock=ex.clock, sleep=ex.sleep)
+    assert plain.join_allocator() is False and plain.allocator_lease_state() == "off"
+    plain.manage()
+    assert _holders(db_url) == 0 and plain.status()["allocator_lease"] == "off"
+
+
+def test_startup_with_the_lease_held_still_completes(funding, db_url, monkeypatch, caplog):
+    import live_hook
+    import trader as tr
+    caplog.set_level(logging.INFO)
+    ex, btc, coins, alloc = funding
+    monkeypatch.setattr(tr, "_default", btc)
+    monkeypatch.setenv("BTC_ALLOCATOR_COORDINATION", "1")
+    rival = _rival(db_url)
+    try:
+        live_hook.startup()
+    finally:
+        rival.close()
+    assert "startup report failed" not in caplog.text
+    assert "allocator lease=waiting" in caplog.text and "trade totals | All-time" in caplog.text
