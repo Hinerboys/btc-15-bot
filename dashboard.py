@@ -28,11 +28,13 @@ LA = ZoneInfo("America/Los_Angeles")
 ET = ZoneInfo("America/New_York")
 PAGE = Path(__file__).with_name("dashboard.html")
 BOTS = {"btc": "trader_orders", "coins": "coin_trader_orders"}
+STATE = {"btc": "trader_state", "coins": "coin_trader_state"}
 COIN_PREFIXES = {"KXETH15M": "ETH", "KXSOL15M": "SOL", "KXXRP15M": "XRP"}
 LATE_RULES = {"leader": "Late 80", "leader70": "Late 70", "sniper": "Sniper"}
 ORDER_COLUMNS = ("client_order_id, ticker, direction, outcome, price_cents, contracts, mode, status, filled, "
                  "created_at, close_time, result, cost, fees, payout, pnl, reconciled_at, error, entry_kind, late_rule")
 LOG_LIMIT = 300
+RECENT_LIMIT = 50
 UPDATES_SCHEMA = """CREATE TABLE IF NOT EXISTS dashboard_updates (
     id BIGSERIAL PRIMARY KEY,
     bot TEXT NOT NULL CHECK (bot IN ('btc', 'coins')),
@@ -199,11 +201,20 @@ def group(orders, key):
 
 
 def deploy_marker(cur, bot, mode):
+    """Process start the trader recorded in its state table; else the latest manual 'deploy' update."""
+    if exists(cur, STATE[bot]):
+        found = rows(cur, "SELECT value FROM %s WHERE name = 'deploy_started_at'" % STATE[bot])
+        if found and parse_time(found[0]["value"]):
+            return parse_time(found[0]["value"])
     if not exists(cur, "dashboard_updates"):
         return None
     found = rows(cur, "SELECT max(created_at) AS at FROM dashboard_updates WHERE bot = %s AND mode = %s "
                       "AND kind = 'deploy'", (bot, mode))
     return found[0]["at"] if found else None
+
+
+def settled_at(order, mode):
+    return order["reconciled_at"] if mode == "live" else order["created_at"]
 
 
 def overview(cur):
@@ -214,16 +225,16 @@ def overview(cur):
         for mode in ("live", "paper"):
             orders = load_orders(cur, bot, mode)
             marker = deploy_marker(cur, bot, mode)
-            since = [o for o in orders if marker and parse_time(o["created_at"]) >= marker]
+            since = [o for o in orders if marker and settled_at(o, mode) and parse_time(settled_at(o, mode)) >= marker]
             section[mode] = {
                 "total": tally(orders),
                 "today": tally(settled_since_et_midnight(orders) if mode == "live"
-                           else [o for o in orders if la_day(o["created_at"]) == today]),
+                               else [o for o in orders if la_day(o["created_at"]) == today]),
                 "deploy": tally(since) if marker else None,
                 "deploy_at": marker.isoformat() if marker else None,
                 "by_strategy": group(orders, lambda o: o["strategy"]),
                 "by_coin": group(orders, lambda o: o["coin"]) if bot == "coins" else None,
-                "by_day": group(orders, lambda o: la_day(o["created_at"])),
+                "orders": [jsonable(o) for o in orders[:RECENT_LIMIT]],
             }
         out["bots"][bot] = section
     return out
@@ -239,6 +250,7 @@ def logs(cur, bot, mode):
     out = {"summary": tally(orders), "by_strategy": group(orders, lambda o: o["strategy"]),
            "by_status": dict(sorted(group(orders, lambda o: o["status"]).items())),
            "by_coin": group(orders, lambda o: o["coin"]) if bot == "coins" else None,
+           "by_day": group(orders, lambda o: la_day(o["created_at"])),
            "orders": [jsonable(o) for o in orders[:LOG_LIMIT]], "limit": LOG_LIMIT}
     if bot == "btc" and exists(cur, "predictions"):
         calls = rows(cur, "SELECT decision, correct FROM predictions")

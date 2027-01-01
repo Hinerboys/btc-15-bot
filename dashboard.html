@@ -36,26 +36,27 @@ const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 const money=v=>v==null?"–":(v<0?"-$":"$")+Math.abs(v).toFixed(2);
 const cls=v=>v==null||v===0?"":v>0?"up":"down";
 const pct=v=>v==null?"–":(v*100).toFixed(1)+"%";
-const when=v=>v?new Date(v).toLocaleString("en-US",{timeZone:"America/Los_Angeles",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",second:"2-digit"}):"";
+const when=v=>v?new Date(v).toLocaleString("en-US",{timeZone:"America/Los_Angeles",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",second:"2-digit",timeZoneName:"short"}):"";
 const table=(head,body,scroll)=>`<div class="wrap${scroll?" scroll":""}"><table><tr>${head.map(h=>`<th>${esc(h)}</th>`).join("")}</tr>${body.join("")||`<tr><td colspan="${head.length}" class="mute">No data yet</td></tr>`}</table></div>`;
 const api=async(u,o)=>{const r=await fetch(u,o);if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);return r.json()};
 const card=(t,s)=>`<div class="card"><small>${esc(t)}</small><b class="${cls(s.pnl)}">${money(s.pnl)}</b><div class="sub">${s.settled} settled · ${s.wins}W/${s.losses}L · ${s.pending} pending</div></div>`;
 const tallyRows=g=>Object.entries(g||{}).map(([k,s])=>`<tr><td>${esc(k)}</td><td>${s.filled}</td><td>${s.wins}/${s.losses}</td><td>${pct(s.win_rate)}</td><td class="${cls(s.pnl)}">${money(s.pnl)}</td><td>${money(s.fees)}</td><td>${s.pending}</td></tr>`);
+const tradeTable=(orders)=>table(["Entered (PST)","Ticker","Strategy","Dir","Limit","Size","Filled","Status","Result","P&L","Fees","Note"],orders.map(o=>`<tr><td>${when(o.created_at)}</td><td>${esc(o.ticker)}</td><td>${esc(o.strategy)}</td><td>${esc(o.direction)}</td><td>${o.price_cents}¢</td><td>${o.contracts}</td><td>${o.filled}</td><td>${esc(o.status)}</td><td>${esc(o.market_result)}</td><td class="${cls(o.pnl)}">${money(o.pnl)}</td><td>${money(o.fees)}</td><td class="mute">${esc(o.error)}</td></tr>`),true);
 const TH=["","Trades","W/L","Win rate","P&L","Fees","Pending"];
 const withHead=(h,g,scroll)=>table([h,...TH.slice(1)],tallyRows(g),scroll);
 
 function section(title,d,mode,bot){
   const m=d[mode];
-  let h=`<h2>${title}</h2><div class="cards">${card("Total",m.total)}${card(mode==="live"?"Today (NY day, as in logs)":"Today (LA)",m.today)}`+
+  let h=`<h2>${title}</h2><div class="cards">${card("Total",m.total)}${card(mode==="live"?"Today (NY day, as in logs)":"Today (PST)",m.today)}`+
     (m.deploy?card("Since deploy",m.deploy):`<div class="card"><small>Since deploy</small><b>–</b><div class="sub">Add a “deploy” update to mark one</div></div>`)+`</div>`;
   h+=withHead("Strategy",m.by_strategy);
   if(bot==="coins")h+=`<h2 style="font-size:14px">By coin</h2>`+withHead("Coin",m.by_coin);
-  h+=`<h2 style="font-size:14px">By day (LA)</h2>`+withHead("Day",Object.fromEntries(Object.entries(m.by_day).reverse()),true);
+  h+=`<h2 style="font-size:14px">Recent trades</h2>`+tradeTable(m.orders);
   return h;
 }
 async function overview(){
   const d=await api("/api/overview");
-  let h=`<p class="sub">Live = real orders settled by the trader. Paper P&amp;L is hypothetical (market result, full size, taker fee). Days use Los Angeles time of entry.</p>`;
+  let h=`<p class="sub">Live = real orders settled by the trader. Paper P&amp;L is hypothetical (market result, full size, taker fee). Days use Pacific time (PST) of entry.</p>`;
   for(const [bot,name] of [["btc","BTC"],["coins","Coins (ETH/SOL/XRP)"]]){
     h+=`<h1 style="padding:14px 0 0">${name}</h1>`+section("Live",d.bots[bot],"live",bot)+section("Paper",d.bots[bot],"paper",bot);
   }
@@ -70,11 +71,11 @@ async function logs(bot,mode){
   h+=`<h2>By status</h2>`+table(["Status","Orders","Trades","P&L"],Object.entries(d.by_status).map(([k,s])=>`<tr><td>${esc(k)}</td><td>${s.orders}</td><td>${s.filled}</td><td class="${cls(s.pnl)}">${money(s.pnl)}</td></tr>`));
   if(d.predictions){const p=d.predictions;h+=`<h2>Scorer predictions</h2><div class="card">UP ${p.UP} · DOWN ${p.DOWN} · STAY ${p.STAY} — graded accuracy ${p.graded?pct(p.correct/p.graded):"–"} (${p.correct}/${p.graded})</div>`}
   if(d.skips)h+=`<h2>Prediction/capture skips</h2>`+table(["Reason","Count"],Object.entries(d.skips).map(([k,n])=>`<tr><td>${esc(k)}</td><td>${n}</td></tr>`));
+  h+=`<h2>By day (PST)</h2>`+withHead("Day",Object.fromEntries(Object.entries(d.by_day).reverse()),true);
   const coins=[...new Set(d.orders.map(o=>o.coin))];
   h+=`<h2>Latest ${d.orders.length} trades${d.orders.length>=d.limit?" (limit)":""}</h2>`;
   if(bot==="coins")h+=`<select class="filter" id="cf"><option value="">All coins</option>${coins.map(c=>`<option ${c===coinFilter?"selected":""}>${esc(c)}</option>`).join("")}</select>`;
-  const rows=d.orders.filter(o=>!coinFilter||o.coin===coinFilter).map(o=>`<tr><td>${when(o.created_at)}</td><td>${esc(o.ticker)}</td><td>${esc(o.strategy)}</td><td>${esc(o.direction)}</td><td>${o.price_cents}¢</td><td>${o.contracts}</td><td>${o.filled}</td><td>${esc(o.status)}</td><td>${esc(o.market_result)}</td><td class="${cls(o.pnl)}">${money(o.pnl)}</td><td>${money(o.fees)}</td><td class="mute">${esc(o.error)}</td></tr>`);
-  h+=table(["Entered (LA)","Ticker","Strategy","Dir","Limit","Size","Filled","Status","Result","P&L","Fees","Note"],rows,true);
+  h+=tradeTable(d.orders.filter(o=>!coinFilter||o.coin===coinFilter));
   return h;
 }
 async function updates(bot){

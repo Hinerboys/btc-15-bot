@@ -1528,8 +1528,11 @@ class Trader:
                  label, count, wins, count - wins, rate, _money(pnl), format(filled.normalize(), "f"), suffix)
 
     def initialize(self):
-        with self._db():
-            pass
+        """Create the tables and record this process's start, the same moment the 'Deploy' totals count from."""
+        with self._db() as db:
+            db.run("INSERT INTO trader_state (name, value, updated_at) VALUES (%s, %s, %s) "
+                   "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                   ("deploy_started_at", iso(self._deploy_started_at), iso(self._now())))
 
     def join_allocator(self, *, force=False):
         """Try once, without waiting, to hold the BTC allocator coordination lease; True while it is held.
