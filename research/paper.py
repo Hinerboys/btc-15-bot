@@ -71,13 +71,13 @@ SHADOW_EARLY_STRATEGIES = {
     "early_frozen_20261231_cap69_lock75": (35, .69, .75, LIVE_EARLY_CHECKS, (4, 360)),
     # Approved 2027-01-01: the frozen 69c baseline, but buy at the first of the marks +45, +60 ... +120 s (every 15 s)
     # that qualifies; lockout checks every 5 s from +5 s continue up to the buy mark (SHADOW_SCAN_OPTIONS).
-    "early_frozen_20261231_cap69_window45_120": (35, .69, .70, tuple(range(5, 121, 5)), (4, 360)),
+    "early_frozen_20261231_cap69_marks45to120": (35, .69, .70, tuple(range(5, 121, 5)), (4, 360)),
 }
 # name -> live_scan_arm keyword options. rise mirrors BTC_ENTRY_SKIP_RISE_CENTS=5 (latest observed check at or
 # before mark - 30 s; none = allowed); mark lists the buy marks (first qualifying mark buys).
 SHADOW_SCAN_OPTIONS = {
     "early_frozen_20261231_cap69_skiprise5": {"rise": (30, .05)},
-    "early_frozen_20261231_cap69_window45_120": {"mark": (45, 60, 75, 90, 105, 120)},
+    "early_frozen_20261231_cap69_marks45to120": {"mark": (45, 60, 75, 90, 105, 120)},
 }
 
 
@@ -130,9 +130,9 @@ SCAN_FLOOR = .40
 SNAPSHOTS_SQL = """
 SELECT seconds_from_open, yes_bid, yes_ask, yes_bid_size, yes_ask_size, spot, strike, strike_known
 FROM public.snapshots
-WHERE ticker=%s AND kind='open' AND seconds_from_open >= 0 AND seconds_from_open <= 120
+WHERE ticker=%s AND kind='open' AND seconds_from_open >= 0 AND seconds_from_open < 122
 ORDER BY seconds_from_open
-"""
+"""  # up to 122 s so the +120 s buy mark of the window arm has its 2 s snapshot allowance; checks <= 120 unchanged
 MINUTE3_AT = 180
 KALSHI_READ = "https://external-api-read.kalshi.com/trade-api/v2"
 REQUEST_SPACING = 2.0  # seconds between this worker's public requests, like the collector

@@ -160,13 +160,16 @@ class ApprovedMinuteStudyArms(unittest.TestCase):
         self.assertEqual(self.added({k: .55 for k in range(50, 63)})[RISE]["simulated_entry"], .55)
 
     def test_window_buys_at_the_first_qualifying_mark_with_lockout_until_it(self):
-        window = "early_frozen_20261231_cap69_window45_120"
+        window = "early_frozen_20261231_cap69_marks45to120"
         self.assertEqual(SHADOW_SCAN_OPTIONS[window], {"mark": (45, 60, 75, 90, 105, 120)})
         name_args = SHADOW_EARLY_STRATEGIES[window][:4]
         far = [(s + .1, .59, .60, 10, 10, STRIKE + (50 if s >= 80 else 10), STRIKE, True) for s in range(0, 123)]
         arm = live_scan_arm(far, *name_args, mark=(45, 60, 75, 90, 105, 120))
         self.assertEqual((arm["simulated_entry"], arm["trigger"]["second"]), (.60, 90))  # gap reaches $35 at 80s
         self.assertEqual(live_scan_arm(far, 35, .69, .70, LIVE_EARLY_CHECKS)["skip_reason"], "below_threshold")
+        near = [row[:5] + (STRIKE + 10,) + row[6:] for row in far]  # never $35: every mark through +120s is judged
+        self.assertEqual(live_scan_arm(near, *name_args, mark=(45, 60, 75, 90, 105, 120))["skip_reason"],
+                         "below_threshold")
         locked = [row if int(row[0]) != 85 else (85.1, .70, .71) + row[3:] for row in far]
         self.assertEqual(live_scan_arm(locked, *name_args, mark=(45, 60, 75, 90, 105, 120))["skip_reason"],
                          "locked_out")  # lockout checks run past +60s up to the buy mark

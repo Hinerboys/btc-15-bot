@@ -32,6 +32,8 @@ def utc(text):
 ARM_SINCE_20270101B = "2027-01-01T15:15:00+00:00"
 # After the second deploy that morning (window arm; anti-spike matched to live's +/-10s): 07:45 PST.
 ARM_SINCE_20270101C = "2027-01-01T15:45:00+00:00"
+# Window arm re-added (renamed) after its +120 s snapshot was found cut off by the query: 08:15 PST.
+ARM_SINCE_20270101D = "2027-01-01T16:15:00+00:00"
 
 # Arm -> frozen label, time the rule was defined (commit time; earlier markets are replay only), and the
 # AUTO_CONTRACTS key that sizes it.
@@ -58,10 +60,10 @@ ARMS = {
         "label": "Early candidate (approved 2027-01-01): the frozen 69c baseline with a 75c lockout "
                  "(every 5s from +5s; entry cap stays 69c)",
         "since": utc(ARM_SINCE_20270101B), "size": "early"},
-    "early_frozen_20261231_cap69_window45_120": {
+    "early_frozen_20261231_cap69_marks45to120": {
         "label": "Early candidate (approved 2027-01-01): the frozen 69c baseline, but buy at the first qualifying "
                  "mark of +45/+60/+75/+90/+105/+120s; 70c lockout every 5s from +5s up to the buy mark",
-        "since": utc(ARM_SINCE_20270101C), "size": "early"},
+        "since": utc(ARM_SINCE_20270101D), "size": "early"},
     "late_leader_70_80_last90": {
         "label": "Late 70 baseline as live through 2026-12-31: 70-80c leader, first snapshot 1:30-0:45 left, "
                  "no calm check", "since": utc("2026-12-31T04:42:51+00:00"), "size": "late70"},
@@ -89,7 +91,7 @@ COMPARISONS = {
     "Early big gap": ("early_frozen_20261231_cap69", ["early_gap60_under65_trend360"]),
     "Early skip-rise": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_skiprise5"]),
     "Early 75c lockout": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_lock75"]),
-    "Early 0:45-2:00 window": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_window45_120"]),
+    "Early 0:45-2:00 window": ("early_frozen_20261231_cap69", ["early_frozen_20261231_cap69_marks45to120"]),
     "Late 70": ("late_leader_70_80_last90", ["late_leader_70_80_early_calm"]),
     "Late 80": ("late_leader_80_90_calm", ["late_leader_80_90_early_calm"]),
     "Late 80 anti-spike": ("late_leader_80_90_calm", ["late_leader_80_90_calm_antispike15"]),
@@ -102,7 +104,7 @@ MIN_ENTRIES, MIN_DAYS = 100, 14  # prospective evidence before human review; nev
 FAMILIES = {
     "early": ["early_frozen_20261231_cap69", "early_frozen_20261231_cap70", "early5_lockout_gap35_cap70",
               "early_gap60_under65_trend360", "early_frozen_20261231_cap69_skiprise5",
-              "early_frozen_20261231_cap69_lock75", "early_frozen_20261231_cap69_window45_120"],
+              "early_frozen_20261231_cap69_lock75", "early_frozen_20261231_cap69_marks45to120"],
     "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_leader_80_90_calm_antispike15",
                   "late_sniper_gap20_60s"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],

@@ -225,10 +225,12 @@ The same paper worker runs the four approved side-by-side comparisons and the sh
 | Early skip-rise | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_skiprise5`: the frozen 69c baseline, skipped when the entry side's price at the +60s buy is >= 5c above its price at the latest observed check at or before +30s (as live BTC_ENTRY_SKIP_RISE_CENTS=5, 3f342d8; none = trades). |
 | Early 75c lockout | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_lock75`: the frozen 69c baseline with the lockout raised to 75c (every 5s from +5s); entry cap stays 69c. No 75c-lockout / 70c-cap variant is tracked. |
 | Late 80 anti-spike | `late_leader_80_90_calm` | `late_leader_80_90_calm_antispike15`: the calm 80-90c 5:00-2:00 rule, mirroring live 3f342d8 (BTC_LATE_ANTISPIKE_CENTS=15): a snapshot is not bought when the leader's price rose >= 15c since the late snapshot nearest 60s earlier (within 10s), checked before the calm range; only that snapshot is skipped, so a later one in the window can still buy. No earlier snapshot (or no quote there) = buys. |
-| Early 0:45-2:00 window | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_window45_120`: the frozen 69c baseline, but buy at the first of +45/+60/+75/+90/+105/+120s that qualifies; the 70c lockout is checked every 5s from +5s up to the buy mark. The skip filter is judged at that buy mark (1-hour move and 3-hour range relative to it; backfilled markets reuse a sibling's +60s 1-hour close). A skip at the buy mark ends the market. |
+| Early 0:45-2:00 window | `early_frozen_20261231_cap69` | `early_frozen_20261231_cap69_marks45to120`: the frozen 69c baseline, but buy at the first of +45/+60/+75/+90/+105/+120s that qualifies; the 70c lockout is checked every 5s from +5s up to the buy mark. The skip filter is judged at that buy mark (1-hour move and 3-hour range relative to it; backfilled markets reuse a sibling's +60s 1-hour close). A skip at the buy mark ends the market. |
 
 The four arms above were approved 2027-01-01. Skip-rise and 75c lockout are prospective from 2027-01-01 15:15 UTC (07:15 PST);
-anti-spike (matched to live's 10s tolerance) and the window from 15:45 UTC (07:45 PST). Earlier markets are backfilled/replayed
+anti-spike (matched to live's 10s tolerance) from 15:45 UTC (07:45 PST); the window arm from 16:15 UTC (08:15 PST). The window arm was
+first recorded as `early_frozen_20261231_cap69_window45_120`, which lost its +120s check because the early snapshot query
+stopped at 120s (now < 122s); those rows are ignored. Earlier markets are backfilled/replayed
 for information only and never count toward review or auto. Anti-spike replay rows written before 07:14 PST used a 6s tolerance.
 
 The two `early_frozen_*` arms replay `live_hook.Scan`: each check uses the first snapshot at or after it within
