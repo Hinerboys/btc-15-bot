@@ -170,6 +170,40 @@ class LateArmTests(unittest.TestCase):
         del gap[entry_ts - 60]
         self.assertEqual(trend24(gap, entry_ts)["spot"], gap[entry_ts - 120])
 
+    def test_late80_not_side60(self):
+        name = "late_leader_80_90_calm_notside60"
+        got = arms({0: (50030, .83, .85)})  # YES side at +60 s and YES bought: skipped
+        self.assertEqual(got["late_leader_80_90_calm"]["simulated_entry"], .85)
+        self.assertEqual((got[name]["skip_reason"], got[name]["side60"]), ("same_side_as_60s", "yes"))
+        got = arms({0: (49990, .40, .42), 300: (50030, .83, .85)})  # NO at +60 s, later YES leader: trade
+        self.assertEqual((got[name]["simulated_entry"], got[name]["side60"]), (.85, "no"))
+        self.assertEqual(got[name]["entry"], got["late_leader_80_90_calm"]["entry"])
+        got = arms({0: (50030, .83, .85)}, start=100)  # no snapshot within 3 s of +60 s: unknown
+        self.assertEqual((got[name]["skip_reason"], got[name]["simulated_entry"]), ("missing_side60", None))
+        got = arms({0: (50000, .50, .52), 300: (50030, .83, .85)})  # spot = strike at +60 s: unknown
+        self.assertEqual(got[name]["skip_reason"], "missing_side60")
+
+    def test_late80_trend4h_guard_judged_at_the_buy(self):
+        guard = "late_leader_80_90_calm_trend4h_guard"
+        seen = []
+        buy_ts = int(OPEN.timestamp()) + 600  # the calm Late 80 buys at 600.4 s (5:00 left)
+
+        def trend(drift):
+            def at(ts, minutes):
+                seen.append((ts, minutes))
+                return trend24(self.minutes(buy_ts, drift), ts, minutes)
+            return at
+
+        def run(points, at):
+            return late_observation("KXBTC15M-LATE", OPEN, CLOSE, snaps(points), None, at)["strategies"]
+        got = run({0: (50030, .83, .85)}, trend(.0001))  # +2.4% in 4h vs one 4h move of ~1.6%
+        self.assertEqual(seen, [(buy_ts, 240)])
+        self.assertEqual(got["late_leader_80_90_calm"]["simulated_entry"], .85)
+        self.assertEqual((got[guard]["skip_reason"], got[guard]["trend4h"]["minutes"]), ("trend4h_with_side", 240))
+        self.assertEqual(run({0: (50030, .83, .85)}, trend(-.0001))[guard]["simulated_entry"], .85)  # against
+        self.assertEqual(run({0: (50030, .83, .85)}, trend(.00002))[guard]["simulated_entry"], .85)  # not strong
+        self.assertEqual(run({0: (50030, .83, .85)}, None)[guard]["skip_reason"], "missing_trend")
+
     def test_sniper_trend_guard_skips_only_with_a_strong_trend(self):
         guard = "late_sniper_gap20_60s_trend24_guard"
         up = {0: (50010, .70, .72)}  # Sniper buys YES at 72c
@@ -178,15 +212,15 @@ class LateArmTests(unittest.TestCase):
         seen = []
 
         def trend(drift):
-            def at(ts):
-                seen.append(ts)
-                return trend24(self.minutes(entry_ts, drift), ts)
+            def at(ts, minutes):
+                seen.append((ts, minutes))
+                return trend24(self.minutes(entry_ts, drift), ts, minutes)
             return at
 
         def run(points, at=None):
             return late_observation("KXBTC15M-LATE", OPEN, CLOSE, snaps(points), None, at)["strategies"]
         got = run(up, trend(.00004))
-        self.assertEqual(seen, [entry_ts])  # the candle finishing at 1:00 left
+        self.assertEqual(seen, [(entry_ts, 1440)])  # the candle finishing at 1:00 left
         self.assertEqual(got["late_sniper_gap20_60s"]["simulated_entry"], .72)
         self.assertEqual((got[guard]["skip_reason"], got[guard]["simulated_entry"]), ("trend24_with_side", None))
         self.assertEqual(run(down, trend(.00004))[guard]["simulated_entry"], .72)  # against the trend: trade
@@ -195,7 +229,7 @@ class LateArmTests(unittest.TestCase):
         # Unknown trend (not synced / too little history): unknown, never a trade.
         got = run(up)
         self.assertEqual((got[guard]["skip_reason"], got[guard]["trend24"]), ("missing_trend", {"missing": "not_synced"}))
-        got = run(up, lambda ts: {"missing": "insufficient_history"})
+        got = run(up, lambda ts, minutes: {"missing": "insufficient_history"})
         self.assertEqual(got[guard]["trend24"]["missing"], "insufficient_history")
         # No Sniper entry: no trend lookup, same skip as the base.
         seen.clear()

@@ -54,7 +54,14 @@ LATE_GATED = {
 # finishes at the entry: change = close / close 24h (1440 min) earlier - 1; vol = sample std of 1-minute log returns
 # over the 7 days (10080 returns) ending there, at least 3 days (4320) present; strong = |change| > vol*sqrt(1440);
 # "with" = YES in an up move (change > 0), NO otherwise. Unknown trend = missing_trend (unknown, not a trade).
-LATE_TREND = {"late_sniper_gap20_60s_trend24_guard": "late_sniper_gap20_60s"}
+# name -> (base, trend minutes, payload key). Sniper: judged at 1:00 left. Late 80 4h guard (approved 2027-01-01):
+# judged at the buy snapshot (the last candle finished by then), strong = |4h change| > vol*sqrt(240).
+LATE_TREND = {"late_sniper_gap20_60s_trend24_guard": ("late_sniper_gap20_60s", 1440, "trend24"),
+              "late_leader_80_90_calm_trend4h_guard": ("late_leader_80_90_calm", 240, "trend4h")}
+# Approved 2027-01-01 (post hoc, live Late 80 fills): the base arm, but skipped when it buys the side BTC was on vs the
+# strike at +60 s (snapshot nearest +60 s within 3 s, as gate_study.py). Unknown side or spot = strike: missing_side60.
+LATE_SIDE60 = {"late_leader_80_90_calm_notside60": "late_leader_80_90_calm"}
+SIDE60_TOLERANCE = 3
 TREND_MINUTES, TREND_VOL_MINUTES, TREND_VOL_MIN = 1440, 10080, 4320
 MINUTES_SEED_DAYS = 8  # candle_history seed before LATE_SINCE (7-day volatility + margin)
 
@@ -240,9 +247,9 @@ def sniper_arm(rows, strike, seconds_left, max_gap, low, high):
     return arm(side, price, None if within(price, low, high) else "out_of_range", detail)
 
 
-def trend24(closes, at_ts):
-    """24h trend at the Coinbase 1-minute candle finishing at `at_ts`. `closes` maps candle start ts -> close
-    (missing minutes carry the previous close forward). None without that candle, the close 24h earlier, or
+def trend24(closes, at_ts, minutes=TREND_MINUTES):
+    """Trend over `minutes` (default 24h) at the Coinbase 1-minute candle finishing at `at_ts`. `closes` maps candle start ts -> close
+    (missing minutes carry the previous close forward). None without that candle, the close `minutes` earlier, or
     3 days of returns."""
     end = at_ts - 60
     start = end - TREND_VOL_MINUTES * 60
@@ -252,7 +259,7 @@ def trend24(closes, at_ts):
     for k in range(TREND_VOL_MINUTES + 1):
         last = closes.get(start + 60 * k, last)
         series.append(last)
-    now, before = series[-1], series[-1 - TREND_MINUTES]
+    now, before = series[-1], series[-1 - minutes]
     if not now or not before:
         return None
     returns = [math.log(b / a) for a, b in zip(series, series[1:]) if a and b]
@@ -261,26 +268,26 @@ def trend24(closes, at_ts):
     mean = sum(returns) / len(returns)
     vol = math.sqrt(sum((x - mean) ** 2 for x in returns) / (len(returns) - 1))
     change = now / before - 1
-    z = abs(change) / (vol * math.sqrt(TREND_MINUTES)) if vol > 0 else None
+    z = abs(change) / (vol * math.sqrt(minutes)) if vol > 0 else None
     if z is None:
         return None
-    return {"at": at_ts, "spot": now, "spot_24h": before, "change": change, "move": now - before, "vol_1m": vol,
+    return {"at": at_ts, "spot": now, "spot_before": before, "minutes": minutes, "change": change, "move": now - before, "vol_1m": vol,
             "z": z, "strong": z > 1, "up": change > 0, "returns": len(returns)}
 
 
-def trend_arm(base, trend):
-    """`base` unless its side agrees with a strong 24h trend (then skipped). Unknown trend = missing_trend."""
+def trend_arm(base, trend, key="trend24"):
+    """`base` unless its side agrees with a strong trend (then skipped). Unknown trend = missing_trend."""
     out = dict(base)
     if base.get("simulated_entry") is None:
         return out
     if not trend or trend.get("missing"):
         out.update(simulated_entry=None, skip_reason="missing_trend",
-                   trend24={"missing": (trend or {}).get("missing", "not_synced")})
+                   **{key: {"missing": (trend or {}).get("missing", "not_synced")}})
         return out
-    out["trend24"] = trend
+    out[key] = trend
     with_trend = trend["up"] if base.get("direction") == "yes" else not trend["up"]
     if trend["strong"] and with_trend:
-        out.update(simulated_entry=None, skip_reason="trend24_with_side")
+        out.update(simulated_entry=None, skip_reason=f"{key}_with_side")
     return out
 
 
@@ -289,13 +296,13 @@ def trend_source(cur):
     cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
     synced = cur.fetchone()[0]
 
-    def trend_at(at_ts):
+    def trend_at(at_ts, minutes=TREND_MINUTES):
         end = at_ts - 60
         if synced is None or synced < end:
             return {"missing": "not_synced"}
         cur.execute("SELECT ts, close FROM research.paper_btc_minutes WHERE ts BETWEEN %s AND %s",
                     (end - TREND_VOL_MINUTES * 60 - 3600, end))
-        return trend24({int(ts): float(close) for ts, close in cur.fetchall()}, at_ts) \
+        return trend24({int(ts): float(close) for ts, close in cur.fetchall()}, at_ts, minutes) \
             or {"missing": "insufficient_history"}
     return trend_at
 
@@ -363,12 +370,41 @@ def late_observation(ticker, opened, closed, snapshots, early=None, trend_at=Non
     gate = early_gate(early, rows)
     for name, base in LATE_GATED.items():
         result["strategies"][name] = gated_arm(result["strategies"][base], gate)
-    for name, base in LATE_TREND.items():
-        entry_ts = int(opened.timestamp()) + MARKET_SECONDS - 60
-        has_entry = result["strategies"][base].get("simulated_entry") is not None
-        trend = trend_at(entry_ts) if trend_at and has_entry else None
-        result["strategies"][name] = trend_arm(result["strategies"][base], trend)
+    for name, (base, minutes, key) in LATE_TREND.items():
+        base_arm = result["strategies"][base]
+        if LATE_STRATEGIES[base][0] == "sniper":
+            entry_ts = int(opened.timestamp()) + MARKET_SECONDS - 60
+        else:  # the last 1-minute candle finished by the buy snapshot
+            second = (base_arm.get("entry") or {}).get("second") or 0
+            entry_ts = int(opened.timestamp()) + int(second // 60) * 60
+        has_entry = base_arm.get("simulated_entry") is not None
+        trend = trend_at(entry_ts, minutes) if trend_at and has_entry else None
+        result["strategies"][name] = trend_arm(base_arm, trend, key)
+    for name, base in LATE_SIDE60.items():
+        result["strategies"][name] = side60_arm(result["strategies"][base], side60(rows, strike))
     return result
+
+
+def side60(rows, strike):
+    """Side BTC was on vs the strike at +60 s (snapshot nearest +60 s within 3 s), or None."""
+    near = [row for row in rows if abs(row[0] - 60) <= SIDE60_TOLERANCE]
+    if not near or not strike:
+        return None
+    spot = min(near, key=lambda row: abs(row[0] - 60))[3]
+    return None if spot == strike else ("yes" if spot > strike else "no")
+
+
+def side60_arm(base, side):
+    """`base` unless it buys the +60 s side (then skipped). Unknown +60 s side = missing_side60 (unknown)."""
+    out = dict(base)
+    if base.get("simulated_entry") is None:
+        return out
+    out["side60"] = side
+    if side is None:
+        out.update(simulated_entry=None, skip_reason="missing_side60")
+    elif side == base.get("direction"):
+        out.update(simulated_entry=None, skip_reason="same_side_as_60s")
+    return out
 
 
 def early_gate(early, rows):
@@ -444,7 +480,7 @@ def add_missing_arms(conn):
 
     Late arms are always evaluated after settlement from stored rows, so adding one later gives the same
     result as recording it at the time. Arms already present are never changed. Returns rows updated."""
-    names = list(LATE_STRATEGIES) + list(LATE_GATED) + list(LATE_TREND)
+    names = list(LATE_STRATEGIES) + list(LATE_GATED) + list(LATE_TREND) + list(LATE_SIDE60)
     updated = 0
     with conn, conn.cursor() as cur:
         cur.execute("""SELECT o.ticker, o.open_time, m.close_time, o.payload->'strategies'
@@ -482,7 +518,8 @@ def retrend(conn):
                        WHERE o.experiment=%s AND extract(epoch from o.open_time) + %s <= %s
                          AND EXISTS (SELECT 1 FROM jsonb_each(o.payload->'strategies') s
                                      WHERE s.key = ANY(%s) AND s.value->>'skip_reason' = 'missing_trend'
-                                       AND s.value->'trend24'->>'missing' = 'not_synced')""",
+                                       AND coalesce(s.value->'trend24', s.value->'trend4h')->>'missing'
+                                           = 'not_synced')""",
                     (EXPERIMENT, MARKET_SECONDS - 120, synced, list(LATE_TREND)))
         rows = cur.fetchall()
         trend_at = trend_source(cur)
