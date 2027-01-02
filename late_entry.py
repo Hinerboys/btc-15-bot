@@ -12,6 +12,7 @@ LEADER70_START, LEADER70_END = 90, 45
 LEADER70_MIN, LEADER70_MAX = 70, 80
 ANTISPIKE_LOOKBACK_S = 60       # Late 80 anti-spike compares with the leader side's price this long before
 ANTISPIKE_TOLERANCE_S = 10      # using the snapshot nearest that moment, at most this far from it
+FLAG_AT_S, FLAG_TOLERANCE_S = 60, 3   # the flagged-side gate reads the snapshot nearest +60 s (within 3 s)
 
 
 def _decimal(value):
@@ -52,6 +53,7 @@ class Settings:
     leader_require_calm: bool = True
     antispike_cents: int = 0
     antispike_scope: str = "snapshot"
+    skip_flagged_side: bool = False
 
     @property
     def leader70(self):
@@ -81,6 +83,7 @@ class Settings:
             "BTC_LATE_LEADER_RANGE_MAX_START_GAP_S": self.range_gap,
             "BTC_LATE_ANTISPIKE_CENTS": self.antispike_cents or "off",
             "BTC_LATE_ANTISPIKE_SCOPE": self.antispike_scope,
+            "BTC_LATE_SKIP_FLAGGED_SIDE": "on" if self.skip_flagged_side else "off",
             "BTC_LATE_SNIPER_ENABLED": "on" if self.sniper.enabled else "off",
             "BTC_LATE_SNIPER_TARGET_S_TO_CLOSE": self.sniper_target,
             "BTC_LATE_SNIPER_TOLERANCE_S": self.sniper_tolerance,
@@ -104,6 +107,12 @@ class Settings:
             except (ValueError, InvalidOperation):
                 pass
             raise ValueError(f"BTC_LATE_{name} must be between {low} and {high}")
+
+        def switch(name, default):
+            value = raw(name, default)
+            if value not in ("1", "on", "true", "yes", "0", "off", "false", "no"):
+                raise ValueError(f"BTC_LATE_{name} must be on or off")
+            return value in ("1", "on", "true", "yes")
 
         def enabled(name, default):
             value = raw(name + "_ENABLED", default)
@@ -143,7 +152,8 @@ class Settings:
                    rule("SNIPER", 50, 95), target,
                    number("SNIPER_TOLERANCE_S", 6, 0, min(target, 900 - target)),
                    number("SNIPER_MAX_STRIKE_GAP_USD", 20, Decimal("0.0001"), 1000000, Decimal),
-                   antispike_cents=number("ANTISPIKE_CENTS", 0, 0, 50), antispike_scope=scope)
+                   antispike_cents=number("ANTISPIKE_CENTS", 0, 0, 50), antispike_scope=scope,
+                   skip_flagged_side=switch("SKIP_FLAGGED_SIDE", "0"))
 
 
 def _describe_size(size):
@@ -162,9 +172,16 @@ class Verdict:
 
 
 class Evaluator:
-    def __init__(self, settings, duration=900):
+    def __init__(self, settings, duration=900, flag_check=None):
+        """flag_check(direction, row) -> (fired, missing): the Early skip filter's parts for that side at that
+        snapshot, used by BTC_LATE_SKIP_FLAGGED_SIDE. Without it the gate counts as missing data (no block)."""
         self.settings = settings
         self.duration = duration
+        self.flag_check = flag_check
+        self.flag_decided = not settings.skip_flagged_side
+        self.flagged = None                # the side Late 80 may not buy in this market, once the gate fired
+        self.flag_fired = ()
+        self.flag_logged = False
         self.strike = None
         self.rows = []
         self.done = set()
@@ -180,7 +197,36 @@ class Evaluator:
             return []
         if spot is not None and spot > 0:
             self.rows.append((at, spot, row))
-        return self.advance(at)
+        gate = [] if self.flag_decided else self._flag_gate(at)
+        return gate + self.advance(at)
+
+    def _flag_gate(self, now):
+        """Decide once, at the first snapshot at or after +60 s, from the valid snapshot nearest +60 s (within 3 s,
+        ties to the earlier one) as gate_study.py does: the Early skip filter for the side BTC is on there."""
+        if now < FLAG_AT_S:
+            return []
+        self.flag_decided = True
+        near = [(abs(at - FLAG_AT_S), at, spot, row) for at, spot, row in self.rows
+                if abs(at - FLAG_AT_S) <= FLAG_TOLERANCE_S]
+        if not near or self.strike is None or min(near, key=lambda p: p[:2])[2] == self.strike:
+            LOG.info("late flag gate | at=+%ss | reason=late_flag_missing | no side at +60s | Late 80 not blocked",
+                     now)
+            return [Verdict("leader_flag", "late_flag_missing", strike=self.strike)]
+        _, at, spot, row = min(near, key=lambda p: p[:2])
+        direction = "UP" if spot > self.strike else "DOWN"
+        try:
+            fired, missing = self.flag_check(direction, row) if self.flag_check else ((), ("all",))
+        except Exception:
+            LOG.exception("late flag gate failed | Late 80 not blocked")
+            fired, missing = (), ("error",)
+        self.flag_fired = tuple(fired)
+        if fired:
+            self.flagged = direction
+        reason = "late_flagged_side" if fired else "late_flag_missing" if missing else "late_flag_clear"
+        LOG.info("late flag gate | at=+%ss | side=%s | fired=%s | missing=%s | reason=%s | %s", at, direction,
+                 ",".join(fired) or "none", ",".join(missing) or "none", reason,
+                 "Late 80 blocks %s for this market" % direction if fired else "Late 80 not blocked")
+        return [Verdict("leader_flag", reason, row, direction, strike=self.strike)]
 
     def _quote(self, spot, row):
         direction = "UP" if spot > self.strike else "DOWN"
@@ -232,7 +278,7 @@ class Evaluator:
         start = self.duration - start_s
         end = self.duration - end_s
         window = [(at, spot, row) for at, spot, row in self.rows if start <= at <= end]
-        missing_range = spiked = False
+        missing_range = spiked = flagged = False
         if self.strike is not None:
             for at, spot, row in window:
                 if spot == self.strike:
@@ -246,6 +292,14 @@ class Evaluator:
                         return Verdict(name, "late_antispike_market", row, direction, ask, self.strike)
                     spiked = True
                     continue
+                if name == "leader" and direction == self.flagged:
+                    flagged = True
+                    if not self.flag_logged:
+                        self.flag_logged = True
+                        LOG.info("late flagged side | rule=leader | at=%ss | side=%s | ask=%s | "
+                                 "reason=late_flagged_side | fired=%s | skipped", at, direction, ask,
+                                 ",".join(self.flag_fired))
+                    continue
                 if not calm:
                     return Verdict(name, "trigger", row, direction, ask, self.strike)
                 oldest = at - s.range_window
@@ -258,7 +312,8 @@ class Evaluator:
                     return Verdict(name, "trigger", row, direction, ask, self.strike, width)
         if now > end or now >= self.duration:
             reason = ("missing_strike" if self.strike is None else "missing_snapshots" if not window else
-                      "late_antispike" if spiked else "missing_range" if missing_range else "no_trigger")
+                      "late_antispike" if spiked else "late_flagged_side" if flagged else
+                      "missing_range" if missing_range else "no_trigger")
             return Verdict(name, reason, strike=self.strike)
         return None
 

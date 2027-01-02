@@ -48,6 +48,19 @@ def window_for(now, pre=cfg.CAPTURE_PRE_OPEN_S, post=cfg.CAPTURE_POST_OPEN_S):
     return opened, opened - pre, opened + post
 
 
+def _flag_check(opened, inputs):
+    """The live Early skip filter's parts for one side at one captured snapshot (Late 80 flagged-side gate)."""
+    rules = entry_filter.settings()
+
+    def check(direction, row):
+        if rules.mode == "invalid":
+            return (), ("invalid_skip_filter_settings",)
+        fired, missing, *_ = entry_filter.evaluate(direction, rules, inputs, utc(opened), row.get("captured_at"),
+                                                   feeds.to_decimal(row.get("spot")))
+        return fired, missing
+    return check
+
+
 def interval_after(seconds_from_open):
     """Gap before the next poll: fast around the open, where the book and the price move most, then once a second."""
     if cfg.CAPTURE_BURST_START_S <= seconds_from_open < cfg.CAPTURE_BURST_END_S:
@@ -142,9 +155,13 @@ class Capture:
         if not self._wait_until(start - cfg.CAPTURE_RESOLVE_LEAD_S):
             return
         filter_inputs = None
-        if (mode == "single" or scan_settings is not None) and live_hook.settings()[0] != "off":
-            first_mark = min(scan_settings[3]) if scan_settings is not None else entry_filter.SINGLE_MARK_S
-            filter_inputs = entry_filter.prepare(utc(opened), first_mark, entry_filter.settings(), self.clock)
+        flag_gate = self.late_interval and self.late_settings.mode != "off" and self.late_settings.skip_flagged_side
+        early = (mode == "single" or scan_settings is not None) and live_hook.settings()[0] != "off"
+        if early or flag_gate:
+            first_mark = (min(scan_settings[3]) if scan_settings is not None else entry_filter.SINGLE_MARK_S
+                          ) if early else late_entry.FLAG_AT_S
+            filter_inputs = entry_filter.prepare(utc(opened), first_mark, entry_filter.settings(), self.clock,
+                                                 force=bool(flag_gate))
         market = self._resolve(opened, end)
         if market is None:
             return
@@ -152,7 +169,8 @@ class Capture:
         st.filter_inputs = filter_inputs
         st.scan = live_hook.new_scan(st.ticker, opened, self.clock, scan_settings)
         if self.late_interval and self.late_settings.mode != "off":
-            st.late_evaluator = late_entry.Evaluator(self.late_settings, cfg.MARKET_MINUTES * 60)
+            st.late_evaluator = late_entry.Evaluator(self.late_settings, cfg.MARKET_MINUTES * 60,
+                                                     flag_check=_flag_check(opened, filter_inputs))
             st.late_dispatch = self._dispatch_late
         try:
             self._db_call(lambda conn: None)  # connect now, not in the middle of the burst around the open

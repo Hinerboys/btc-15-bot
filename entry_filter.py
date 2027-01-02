@@ -100,9 +100,10 @@ def _background(name, target):
     threading.Thread(target=target, name=name, daemon=True).start()
 
 
-def prepare(opened, mark, rules, clock=feeds.CLOCK):
-    """Start at most one history preload per market, even when both loops see it."""
-    if rules.mode not in ("shadow", "on") or not rules.candle_minutes:
+def prepare(opened, mark, rules, clock=feeds.CLOCK, *, force=False):
+    """Start at most one history preload per market, even when both loops see it. force preloads even when the
+    Early filter itself is off (the Late 80 flagged-side gate uses the same inputs)."""
+    if (rules.mode not in ("shadow", "on") and not (force and rules.mode == "off")) or not rules.candle_minutes:
         return None
     deadline = opened.timestamp() + mark
     with _lock:
@@ -202,16 +203,12 @@ def _db_write(name, operation, *args):
     _background(name, write)
 
 
-def allow(decision, direction, rules, inputs=None, *, mark=None, eligible=True):
-    if rules.mode == "off" or direction not in ("UP", "DOWN"):
-        return True
-    if rules.mode == "invalid":
-        return False
-    ticker, at, opened = (decision.get(key) for key in ("ticker", "decided_at", "open_time"))
+def evaluate(direction, rules, inputs, opened, at, spot):
+    """The filter's parts for `direction` (UP or DOWN) at `at` and `spot`:
+    (fired, missing, streak, source, range_pct, trend). Pure: it only reads already fetched inputs."""
     inputs = inputs or _inputs.get(opened) or Inputs()
     streak, source = (_streak(inputs, opened, direction, rules.streak_min) if rules.streak_min and opened
                       else (None, "unknown" if rules.streak_min else "disabled"))
-    spot = feeds.to_decimal(decision.get("spot"))
     range_pct, trend = _metrics(rules, inputs, at, spot)
     checks = [
         ("streak", rules.streak_min, streak, streak is not None and streak >= rules.streak_min),
@@ -222,6 +219,17 @@ def allow(decision, direction, rules, inputs=None, *, mark=None, eligible=True):
     ]
     fired = [name for name, enabled, _, hit in checks if enabled and hit]
     missing = [name for name, enabled, value, _ in checks if enabled and value is None]
+    return fired, missing, streak, source, range_pct, trend
+
+
+def allow(decision, direction, rules, inputs=None, *, mark=None, eligible=True):
+    if rules.mode == "off" or direction not in ("UP", "DOWN"):
+        return True
+    if rules.mode == "invalid":
+        return False
+    ticker, at, opened = (decision.get(key) for key in ("ticker", "decided_at", "open_time"))
+    fired, missing, streak, source, range_pct, trend = evaluate(
+        direction, rules, inputs, opened, at, feeds.to_decimal(decision.get("spot")))
     reasons = fired + ["missing_" + name for name in missing if rules.missing == "skip"]
     action = "skip" if rules.mode == "on" and reasons else "trade"
     shadow = rules.mode == "shadow"

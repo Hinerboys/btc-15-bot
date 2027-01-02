@@ -436,7 +436,7 @@ def test_startup_logs_effective_late_settings(monkeypatch, caplog):
         "BTC_LATE_SNIPER_TARGET_S_TO_CLOSE": "65", "BTC_LATE_SNIPER_TOLERANCE_S": "7",
         "BTC_LATE_SNIPER_MAX_STRIKE_GAP_USD": "21", "BTC_LATE_SNIPER_MIN_PRICE_CENTS": "52",
         "BTC_LATE_SNIPER_MAX_PRICE_CENTS": "94", "BTC_LATE_ANTISPIKE_CENTS": "15",
-        "BTC_LATE_ANTISPIKE_SCOPE": "market",
+        "BTC_LATE_ANTISPIKE_SCOPE": "market", "BTC_LATE_SKIP_FLAGGED_SIDE": "on",
     }
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
@@ -447,7 +447,7 @@ def test_startup_logs_effective_late_settings(monkeypatch, caplog):
         settings, BTC_LATE_LEADER_ENABLED="off", BTC_LATE_SNIPER_ENABLED="on", BTC_LATE_LEADER70_ENABLED="on",
         BTC_LATE_CONTRACTS_SNIPER="12")
     assert ("trade late setup | BTC_LATE_MODE=on | Late 80=off | Late 70=8 | Sniper=12 | "
-            "BTC_LATE_PRICE_BUFFER_CENTS=2 | Late 80 antispike=15 (market)") in caplog.messages
+            "BTC_LATE_PRICE_BUFFER_CENTS=2 | Late 80 antispike=15 (market) | Late 80 flagged side=on") in caplog.messages
     assert all("BTC_LATE_SNIPER_MIN_PRICE_CENTS" not in r.message
                for r in caplog.records if r.levelno == logging.INFO)
 

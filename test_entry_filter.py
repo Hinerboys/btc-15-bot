@@ -242,3 +242,32 @@ def test_shadow_records_each_reached_mark_with_the_enforced_verdict(conn, monkey
         cur.execute("SELECT count(*) FROM skip_log")
         assert cur.fetchone() == (0,)
     assert sum(record.message.startswith("trade filter |") for record in caplog.records) == 2
+
+
+
+def test_flag_gate_check_uses_the_live_filter_on_the_side_at_60s(monkeypatch):
+    import capture
+    import late_entry
+    opened = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    monkeypatch.setattr(sf, "settings", lambda environ=None: sf._settings(
+        ("on", "trade", "4", "3", "20", "360")))
+    inputs = sf.Inputs()
+    inputs.markets = {opened - i * sf.MARKET: ("yes", D(100)) for i in range(4)}
+    check = capture._flag_check(opened.timestamp(), inputs)
+    row = dict(captured_at=opened + timedelta(seconds=60), spot=D(101))
+    assert check("UP", row) == (["streak"], ["range", "trend"])      # four UP results in a row, no candles
+    assert check("DOWN", row) == ([], ["range", "trend"])
+    monkeypatch.setattr(sf, "settings", lambda environ=None: sf._settings(
+        ("bogus", "trade", "4", "3", "20", "360")))
+    assert capture._flag_check(opened.timestamp(), inputs)("UP", row) == ((), ("invalid_skip_filter_settings",))
+    assert late_entry.FLAG_AT_S == 60
+
+
+
+def test_flag_gate_preloads_inputs_even_when_the_early_filter_is_off(monkeypatch):
+    monkeypatch.setattr(sf, "_background", lambda name, target: None)
+    monkeypatch.setattr(sf, "_inputs", {})
+    clock = SimpleNamespace(epoch=lambda: OPEN.timestamp())
+    off = sf.settings(dict(SKIP_FILTER="off", SKIP_STREAK_MIN="4", SKIP_TREND_USD="360"))
+    assert sf.prepare(OPEN, 60, off, clock) is None
+    assert isinstance(sf.prepare(OPEN, 60, off, clock, force=True), sf.Inputs)

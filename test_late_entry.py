@@ -276,3 +276,79 @@ def test_antispike_scope_setting():
     assert late.Settings.from_env({"BTC_LATE_ANTISPIKE_SCOPE": "Market"}).antispike_scope == "market"
     with pytest.raises(ValueError, match="BTC_LATE_ANTISPIKE_SCOPE must be snapshot or market"):
         late.Settings.from_env({"BTC_LATE_ANTISPIKE_SCOPE": "ticker"})
+
+
+
+def flag_market(result=(("trend",), ()), **extra):
+    """BTC above the strike at +60 s; the stub stands in for the live Early skip filter on that side."""
+    calls = []
+
+    def check(direction, row):
+        calls.append((direction, row["seconds_from_open"]))
+        return result
+    env = dict(BTC_LATE_MODE="shadow", BTC_LATE_SKIP_FLAGGED_SIDE="on", **extra)
+    ev = late.Evaluator(late.Settings.from_env(env), flag_check=check)
+    gate = [v for t in (58, 59, 61, 62) for v in ev.observe(snapshot(t))]
+    return ev, gate, calls
+
+
+def test_flagged_side_blocks_late80_on_that_side_for_the_rest_of_the_market(caplog):
+    caplog.set_level(logging.INFO)
+    ev, [gate], calls = flag_market(BTC_LATE_SNIPER_ENABLED="off")
+    assert calls == [("UP", 59)]                             # nearest +60 s, ties to the earlier snapshot
+    assert (gate.rule, gate.reason, gate.direction) == ("leader_flag", "late_flagged_side", "UP")
+    calm_history(ev)
+    assert ev.observe(snapshot(600)) == []                  # a calm 85c UP snapshot that would otherwise buy
+    assert [v.reason for v in ev.advance(781)] == ["late_flagged_side"]
+    assert "fired=trend | missing=none | reason=late_flagged_side | Late 80 blocks UP for this market" in caplog.text
+    assert caplog.text.count("reason=late_flagged_side | fired=trend | skipped") == 1
+
+
+def test_flagged_side_still_lets_late80_buy_the_other_side():
+    ev, _, _ = flag_market(BTC_LATE_SNIPER_ENABLED="off")
+    for t in range(420, 600, 5):
+        ev.observe(snapshot(t, spot=999, bid="0.21", ask="0.23"))
+    [v] = ev.observe(snapshot(600, spot=999, bid="0.15", ask="0.17"))
+    assert (v.rule, v.reason, v.direction, v.ask) == ("leader", "trigger", "DOWN", D("0.85"))
+
+
+@pytest.mark.parametrize("result,reason", [(((), ()), "late_flag_clear"),
+                                           (((), ("range", "trend")), "late_flag_missing")])
+def test_late80_trades_normally_when_the_filter_does_not_fire_or_lacks_data(result, reason):
+    ev, [gate], _ = flag_market(result, BTC_LATE_SNIPER_ENABLED="off")
+    assert gate.reason == reason and ev.flagged is None
+    calm_history(ev)
+    assert [v.reason for v in ev.observe(snapshot(600))] == ["trigger"]
+
+
+def test_no_snapshot_near_60s_means_no_block():
+    calls = []
+    ev = late.Evaluator(late.Settings.from_env({"BTC_LATE_MODE": "shadow", "BTC_LATE_SKIP_FLAGGED_SIDE": "1",
+                                                "BTC_LATE_SNIPER_ENABLED": "off"}),
+                        flag_check=lambda *a: calls.append(a) or (("trend",), ()))
+    assert ev.observe(snapshot(50)) == []
+    [gate] = ev.observe(snapshot(64))
+    assert (gate.reason, calls, ev.flagged) == ("late_flag_missing", [], None)
+
+
+def test_flagged_side_leaves_sniper_and_late70_alone():
+    ev, _, _ = flag_market(BTC_LATE_LEADER_ENABLED="off", BTC_LATE_CONTRACTS_70="2")
+    for t in range(700, 810, 5):
+        ev.observe(snapshot(t, ask="0.50"))
+    assert [(v.rule, v.reason) for v in ev.observe(snapshot(810, ask="0.75"))] == [("leader70", "trigger")]
+    sniper, _, _ = flag_market(BTC_LATE_LEADER_ENABLED="off")
+    for t in range(780, 840, 5):
+        sniper.observe(snapshot(t, ask="0.50"))
+    [v] = sniper.observe(snapshot(840, ask="0.85"))
+    assert (v.rule, v.reason, v.direction) == ("sniper", "trigger", "UP")
+
+
+def test_flagged_side_gate_is_off_by_default():
+    calls = []
+    ev = late.Evaluator(late.Settings.from_env({"BTC_LATE_MODE": "shadow", "BTC_LATE_SNIPER_ENABLED": "off"}),
+                        flag_check=lambda *a: calls.append(a) or (("trend",), ()))
+    assert [v for t in (59, 60, 61) for v in ev.observe(snapshot(t))] == [] and calls == []
+    calm_history(ev)
+    assert [v.reason for v in ev.observe(snapshot(600))] == ["trigger"]
+    with pytest.raises(ValueError, match="BTC_LATE_SKIP_FLAGGED_SIDE must be on or off"):
+        late.Settings.from_env({"BTC_LATE_SKIP_FLAGGED_SIDE": "maybe"})
