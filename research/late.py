@@ -10,7 +10,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from research.paper import EXPERIMENT, connect, initialize, report_lines, summarize
+from research.paper import EXPERIMENT, SKIPF_MOVE_DOLLARS, connect, initialize, report_lines, stored_skip, summarize
 
 LATE_SINCE = datetime(2026, 12, 29, 3, 30, tzinfo=timezone.utc)
 MARKET_SECONDS = 900
@@ -38,6 +38,12 @@ LATE_STRATEGIES = {
     "late_sniper_gap20_60s": ("sniper", (60, 20.0, .50, .95)),
 }
 LEADER_WINDOW = (120, 300)  # seconds left to close, inclusive
+# Approved 2027-01-01 (gate study "same side" idea): the base arm, but skipped when the live Early skip filter
+# fired at +60 s (paper observation gate60) for the same side this Late entry buys. gated name -> base name.
+LATE_GATED = {
+    "late_leader_80_90_calm_earlygate_sameside": "late_leader_80_90_calm",
+    "late_sniper_gap20_60s_earlygate_sameside": "late_sniper_gap20_60s",
+}
 
 DDL = """
 CREATE TABLE IF NOT EXISTS research.paper_late_observations (
@@ -218,7 +224,7 @@ def sniper_arm(rows, strike, seconds_left, max_gap, low, high):
     return arm(side, price, None if within(price, low, high) else "out_of_range", detail)
 
 
-def late_observation(ticker, opened, closed, snapshots):
+def late_observation(ticker, opened, closed, snapshots, early=None):
     rows, strike = parse(snapshots)
     result = {"ticker": ticker, "open_time": opened.isoformat(), "close_time": closed.isoformat(),
               "strike": strike, "late_rows": sum(row[0] > 125 for row in rows), "strategies": {}}
@@ -231,7 +237,52 @@ def late_observation(ticker, opened, closed, snapshots):
             result["strategies"][name] = trailer_arm(rows, strike, *params)
         else:
             result["strategies"][name] = sniper_arm(rows, strike, *params)
+    gate = early_gate(early, rows)
+    for name, base in LATE_GATED.items():
+        result["strategies"][name] = gated_arm(result["strategies"][base], gate)
     return result
+
+
+def early_gate(early, rows):
+    """The Early skip filter at +60 s for the +60 s side: the early observation's gate60, else rebuilt from a
+    sibling arm's stored 3h range / 1h move (replay of markets recorded before gate60 existed), else None."""
+    if not early:
+        return None
+    if early.get("gate60") is not None:
+        return dict(early["gate60"], source="gate60")
+    near = [row for row in rows if abs(row[0] - 60) <= 3 and row[3] and early.get("strike")]
+    strike = early.get("strike")
+    if not near or not strike:
+        return None
+    spot = min(near, key=lambda row: abs(row[0] - 60))[3]
+    if spot == strike:
+        return None
+    side = "yes" if spot > strike else "no"
+    detail = stored_skip(early, side, spot, early.get("prior_results_4"), SKIPF_MOVE_DOLLARS)
+    return None if detail is None else dict(detail, side=side, spot=spot)
+
+
+def gated_arm(base, gate):
+    """`base` unless the Early filter fired at +60 s for the same side this entry buys (then skipped).
+    An entry whose gate is unknown is recorded as missing_gate (unknown, not a trade)."""
+    out = dict(base)
+    if base.get("simulated_entry") is None:
+        return out
+    if gate is None:
+        out.update(simulated_entry=None, skip_reason="missing_gate")
+        return out
+    out["early_gate"] = {"side": gate.get("side"), "fired": gate.get("fired", []),
+                         "unavailable": gate.get("unavailable", []), "source": gate.get("source", "sibling")}
+    if gate.get("fired") and gate.get("side") == base.get("direction"):
+        out.update(simulated_entry=None, skip_reason="early_filter_same_side")
+    return out
+
+
+def early_payload(cur, ticker):
+    cur.execute("SELECT payload FROM research.paper_observations WHERE experiment=%s AND ticker=%s",
+                (EXPERIMENT, ticker))
+    row = cur.fetchone()
+    return row[0] if row else None
 
 
 def initialize_late(conn):
@@ -248,7 +299,8 @@ def collect_late(conn):
             markets = cur.fetchall()
             for ticker, opened, closed in markets:
                 cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
-                data = late_observation(ticker, opened, closed, cur.fetchall())
+                snapshots = cur.fetchall()
+                data = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker))
                 cur.execute("""INSERT INTO research.paper_late_observations(experiment,ticker,open_time,payload)
                                VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
                             (EXPERIMENT, ticker, opened, json.dumps(data, allow_nan=False)))
@@ -263,7 +315,7 @@ def add_missing_arms(conn):
 
     Late arms are always evaluated after settlement from stored rows, so adding one later gives the same
     result as recording it at the time. Arms already present are never changed. Returns rows updated."""
-    names = list(LATE_STRATEGIES)
+    names = list(LATE_STRATEGIES) + list(LATE_GATED)
     updated = 0
     with conn, conn.cursor() as cur:
         cur.execute("""SELECT o.ticker, o.open_time, m.close_time, o.payload->'strategies'
@@ -271,7 +323,8 @@ def add_missing_arms(conn):
                        WHERE o.experiment=%s AND NOT (o.payload->'strategies' ?& %s)""", (EXPERIMENT, names))
         for ticker, opened, closed, present in cur.fetchall():
             cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
-            fresh = late_observation(ticker, opened, closed, cur.fetchall())["strategies"]
+            snapshots = cur.fetchall()
+            fresh = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker))["strategies"]
             missing = {name: arm for name, arm in fresh.items() if name not in present}
             cur.execute("""UPDATE research.paper_late_observations
                            SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
@@ -280,6 +333,36 @@ def add_missing_arms(conn):
             updated += cur.rowcount
     if updated:
         logging.info("PAPER LATE ARMS ADDED to %s recorded markets", updated)
+    return updated + regate(conn)
+
+
+def regate(conn):
+    """Re-evaluate Early-gate arms recorded as missing_gate once the early observation has gate60 (backfilled
+    replay input). Only missing_gate arms change; everything else is untouched. Returns rows updated."""
+    updated = 0
+    with conn, conn.cursor() as cur:
+        cur.execute("""SELECT o.ticker, o.open_time, m.close_time, e.payload
+                       FROM research.paper_late_observations o JOIN public.markets m ON m.ticker=o.ticker
+                       JOIN research.paper_observations e ON e.experiment=o.experiment AND e.ticker=o.ticker
+                       WHERE o.experiment=%s AND e.payload ? 'gate60' AND jsonb_typeof(e.payload->'gate60')='object'
+                         AND EXISTS (SELECT 1 FROM jsonb_each(o.payload->'strategies') s
+                                     WHERE s.key = ANY(%s) AND s.value->>'skip_reason' = 'missing_gate')""",
+                    (EXPERIMENT, list(LATE_GATED)))
+        for ticker, opened, closed, early in cur.fetchall():
+            cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
+            fresh = late_observation(ticker, opened, closed, cur.fetchall(), early)["strategies"]
+            cur.execute("SELECT payload->'strategies' FROM research.paper_late_observations WHERE experiment=%s "
+                        "AND ticker=%s", (EXPERIMENT, ticker))
+            present = cur.fetchone()[0]
+            redo = {name: dict(fresh[name], regated=True) for name in LATE_GATED
+                    if (present.get(name) or {}).get("skip_reason") == "missing_gate"}
+            cur.execute("""UPDATE research.paper_late_observations
+                           SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
+                           WHERE experiment=%s AND ticker=%s""",
+                        (json.dumps(redo, allow_nan=False), EXPERIMENT, ticker))
+            updated += cur.rowcount
+    if updated:
+        logging.info("PAPER LATE EARLY-GATE re-evaluated on %s markets", updated)
     return updated
 
 

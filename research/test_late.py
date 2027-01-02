@@ -127,6 +127,23 @@ class LateArmTests(unittest.TestCase):
         self.assertEqual(got[stop]["entry"]["second"], got[keep]["entry"]["second"])
         self.assertEqual(got[stop]["simulated_entry"], .85)
 
+    def test_early_gate_same_side_skips_only_the_flagged_side(self):
+        gated = "late_leader_80_90_calm_earlygate_sameside"
+        rows = snaps({0: (50030, .83, .85)})
+        fired = {"gate60": {"side": "yes", "fired": ["range_3h_extreme"], "unavailable": []}}
+        got = late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows, fired)["strategies"]
+        self.assertEqual(got["late_leader_80_90_calm"]["simulated_entry"], .85)
+        self.assertEqual((got[gated]["skip_reason"], got[gated]["simulated_entry"]), ("early_filter_same_side", None))
+        other = {"gate60": {"side": "no", "fired": ["range_3h_extreme"], "unavailable": []}}
+        self.assertEqual(late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows, other)["strategies"][gated]
+                         ["simulated_entry"], .85)
+        quiet = {"gate60": {"side": "yes", "fired": [], "unavailable": ["move_1h_with_entry"]}}
+        self.assertEqual(late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows, quiet)["strategies"][gated]
+                         ["simulated_entry"], .85)  # missing filter data = trade, as live
+        # No early observation: the entry is unknown, never counted as a trade.
+        self.assertEqual(late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows)["strategies"][gated]["skip_reason"],
+                         "missing_gate")
+
     def test_trailer_and_sniper_points(self):
         # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.
         got = arms({0: (50030, .62, .64)})

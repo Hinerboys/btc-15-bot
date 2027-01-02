@@ -36,6 +36,9 @@ ARM_SINCE_20270101C = "2027-01-01T15:45:00+00:00"
 ARM_SINCE_20270101D = "2027-01-01T16:15:00+00:00"
 # Late 80 anti-spike "skip the market", deployed about 16:00 PST Jan 1: counts from the 16:15 PST market.
 ARM_SINCE_20270102A = "2027-01-02T00:15:00+00:00"
+# Early-gate "same side" Late arms, deployed about 16:20 PST Jan 1: count from the 16:30 PST market (its early
+# observation is the first recorded with gate60).
+ARM_SINCE_20270102B = "2027-01-02T00:30:00+00:00"
 
 # Arm -> frozen label, time the rule was defined (commit time; earlier markets are replay only), and the
 # AUTO_CONTRACTS key that sizes it.
@@ -87,6 +90,15 @@ ARMS = {
         "label": "Late 80 candidate (approved 2027-01-01): anti-spike 15c as above (+/-10s), but the first spiked "
                  "snapshot ends the market - no Late 80 entry for the rest of it",
         "since": utc(ARM_SINCE_20270102A), "size": "late80"},
+    "late_leader_80_90_calm_earlygate_sameside": {
+        "label": "Late 80 candidate (approved 2027-01-01): the calm 80-90c 5:00-2:00 rule, but skip the market's "
+                 "entry when the live Early skip filter (streak 4 / 3h range 20% / 1h $360) fired at +60s for the "
+                 "same side",
+        "since": utc(ARM_SINCE_20270102B), "size": "late80"},
+    "late_sniper_gap20_60s_earlygate_sameside": {
+        "label": "Sniper candidate (approved 2027-01-01): |gap| < $20 at 1:00 left, 50-95c, but skip when the "
+                 "Early skip filter fired at +60s for the same side",
+        "since": utc(ARM_SINCE_20270102B), "size": "sniper"},
     "late_sniper_gap20_60s": {
         "label": "Sniper: |gap| < $20 at 1:00 left (+/-6s), 50-95c",
         "since": utc("2026-12-30T01:37:25+00:00"), "size": "sniper"},
@@ -105,6 +117,8 @@ COMPARISONS = {
     "Late 80 anti-spike: skip market vs keep watching": ("late_leader_80_90_calm_antispike15",
                                                          ["late_leader_80_90_calm_antispike15_skipmarket"]),
     "Sniper": (None, ["late_sniper_gap20_60s"]),
+    "Late 80 Early-gate same side": ("late_leader_80_90_calm", ["late_leader_80_90_calm_earlygate_sameside"]),
+    "Sniper Early-gate same side": ("late_sniper_gap20_60s", ["late_sniper_gap20_60s_earlygate_sameside"]),
 }
 UNKNOWN_REASONS = ("missing", "data_unavailable", "backfill_skip_unavailable", "quote_precedes_signal")
 MIN_ENTRIES, MIN_DAYS = 100, 14  # prospective evidence before human review; never applied automatically
@@ -115,7 +129,8 @@ FAMILIES = {
               "early_gap60_under65_trend360", "early_frozen_20261231_cap69_skiprise5",
               "early_frozen_20261231_cap69_lock75", "early_frozen_20261231_cap69_marks45to120"],
     "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_leader_80_90_calm_antispike15",
-                  "late_leader_80_90_calm_antispike15_skipmarket", "late_sniper_gap20_60s"],
+                  "late_leader_80_90_calm_antispike15_skipmarket", "late_leader_80_90_calm_earlygate_sameside",
+                  "late_sniper_gap20_60s", "late_sniper_gap20_60s_earlygate_sameside"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],
 }
 SIZE_KEYS = ("early", "late80", "late70", "sniper")

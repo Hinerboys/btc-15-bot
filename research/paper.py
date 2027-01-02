@@ -489,6 +489,15 @@ def skip_filter(direction, spot, candles, prior, opened_ts, move_dollars=SKIPF_M
     return detail
 
 
+def gate60(check, candles, prior, opened_ts, move_dollars=SKIPF_MOVE_DOLLARS):
+    """The live Early skip filter (streak 4, 3h range 20%, 1h $360, missing data = trade) at +60 s for the side
+    BTC is on at +60 s, whether or not Early would buy. Late gate arms skip entries on the flagged side."""
+    if check is None:
+        return None
+    detail = skip_filter(check["side"], check["spot"], candles, prior, opened_ts, move_dollars)
+    return dict(detail, side=check["side"], spot=check["spot"])
+
+
 def skipf_arm(base, candles, prior, opened_ts, move_dollars=SKIPF_MOVE_DOLLARS, price_band=None):
     arm = dict(base)
     trigger = base.get("trigger")
@@ -525,6 +534,37 @@ def fade_arm(checks, prior):
         else:
             arm["simulated_entry"] = price
     return arm
+
+
+def add_missing_gate60(conn, fetch_candles=coinbase_candles, now=None, limit=40):
+    """Add gate60 (flagged backfilled) to observations since 2026-12-28 recorded before it existed, with Coinbase
+    candles as in collect(). At most `limit` markets per call; waits outside the open blackout. Returns updated."""
+    if in_blackout(int(now if now is not None else time.time())):
+        return 0
+    updated = 0
+    with conn, conn.cursor() as cur:
+        cur.execute("""SELECT ticker, payload FROM research.paper_observations
+                       WHERE experiment=%s AND open_time >= '2026-12-28T00:00:00+00:00' AND NOT payload ? 'gate60'
+                       ORDER BY open_time DESC LIMIT %s""", (EXPERIMENT, limit))
+        for ticker, payload in cur.fetchall():
+            cur.execute(SNAPSHOTS_SQL, (ticker,))
+            check = scan_checks(cur.fetchall()).get(60)
+            opened_ts = int(datetime.fromisoformat(payload["open_time"]).timestamp())
+            try:
+                candles = fetch_candles(opened_ts) if check else None
+            except Exception as exc:  # public endpoint; the gate is then recorded as unknown
+                logging.warning("PAPER GATE60 candles unavailable for %s: %s", ticker, exc)
+                candles, check = None, None
+            gate = gate60(check, candles, payload.get("prior_results_4"), opened_ts)
+            if gate is not None:
+                gate["backfilled"] = True
+            cur.execute("""UPDATE research.paper_observations SET payload = payload || jsonb_build_object('gate60', %s::jsonb)
+                           WHERE experiment=%s AND ticker=%s""",
+                        (json.dumps(gate, allow_nan=False), EXPERIMENT, ticker))
+            updated += cur.rowcount
+    if updated:
+        logging.info("PAPER GATE60 BACKFILLED on %s recorded markets", updated)
+    return updated
 
 
 def in_blackout(now_ts):
@@ -633,6 +673,7 @@ def observation(row, vol=None, candles=None, quote3=None, snapshots=None, histor
     result["strategies"][FADE_STRATEGY] = fade_arm(checks, prior)
     priors = {3: prior, 4: streak(history, int(opened.timestamp()), 4)}
     result["prior_results_4"] = priors[4]
+    result["gate60"] = gate60(checks.get(60), candles, priors[4], int(opened.timestamp()))
     for name, (base, length, move, band) in SKIPF2_STRATEGIES.items():
         result["strategies"][name] = skipf_arm(result["strategies"][base], candles, priors[length],
                                                int(opened.timestamp()), move, band)
@@ -911,6 +952,10 @@ def main():
             from research.late import collect_late, late_lines
             collect(conn)
             add_missing_shadow_arms(conn)  # arms added after markets were recorded; no-op once filled
+            try:
+                add_missing_gate60(conn)  # replay input for the Early-gate Late arms; no-op once filled
+            except Exception as exc:
+                logging.warning("PAPER GATE60 backfill unavailable: %s", exc)
             try:
                 collect_late(conn)  # database reads only: settled markets' stored late snapshots
                 late = late_lines(conn)
