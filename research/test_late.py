@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from research.late import (LATE_SINCE, TREND_MINUTES, TREND_VOL_MINUTES, collect_late, coverage, initialize_late,
-                           late_lines, late_observation, report_late, trend24)
+                           extreme48, late_lines, late_observation, report_late, trend24)
 
 OPEN = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
 CLOSE = OPEN + timedelta(minutes=15)
@@ -235,6 +235,56 @@ class LateArmTests(unittest.TestCase):
         seen.clear()
         got = run({0: (50050, .90, .92)}, trend(.00004))
         self.assertEqual((seen, got[guard]["skip_reason"]), ([], "gap_too_wide"))
+
+    def test_extreme48_position(self):
+        entry_ts = int(CLOSE.timestamp()) - 60
+        end = entry_ts - 60
+        candles = {end - 60 * k: (50000.0, 50010.0, 49990.0) for k in range(2880)}
+        candles[end - 60 * 100] = (50000.0, 50500.0, 49990.0)  # 48h high $500 above
+        got = extreme48(candles, entry_ts)
+        self.assertAlmostEqual(got["pos"], 10 / 510)  # near the 48h low
+        candles[end - 60 * 2880] = (50000.0, 60000.0, 40000.0)  # just outside the window: ignored
+        self.assertEqual(extreme48(candles, entry_ts)["high"], 50500.0)
+        del candles[end]  # a missing last minute carries the previous close
+        self.assertEqual(extreme48(candles, entry_ts)["spot"], 50000.0)
+        self.assertIsNone(extreme48({ts: v for ts, v in candles.items() if ts > end - 86400}, entry_ts))
+
+    def test_sniper_extreme48_guard_standalone_and_stacked(self):
+        alone, stacked = "late_sniper_gap20_60s_extreme48_guard", "late_sniper_gap20_60s_trend24_extreme48_guard"
+        up = {0: (50010, .70, .72)}  # YES
+        down = {0: (49990, .28, .30)}  # NO
+        entry_ts = int(CLOSE.timestamp()) - 60
+        seen = []
+
+        def at_pos(pos):
+            def at(ts):
+                seen.append(ts)
+                return {"pos": pos}
+            return at
+
+        def weak(ts, minutes):
+            return {"strong": False, "up": True}
+
+        def strong_up(ts, minutes):
+            return {"strong": True, "up": True}
+
+        def run(points, trend_at, extreme_at=None):
+            return late_observation("KXBTC15M-LATE", OPEN, CLOSE, snaps(points), None, trend_at,
+                                    extreme_at)["strategies"]
+        got = run(up, weak, at_pos(.85))
+        self.assertEqual(seen[0], entry_ts)
+        self.assertEqual((got[alone]["skip_reason"], got[stacked]["skip_reason"]),
+                         ("toward_48h_extreme", "toward_48h_extreme"))
+        got = run(down, weak, at_pos(.85))  # NO near the high: a bounce bet, allowed
+        self.assertEqual((got[alone]["simulated_entry"], got[stacked]["simulated_entry"]), (.72, .72))
+        self.assertEqual(run(down, weak, at_pos(.15))[alone]["skip_reason"], "toward_48h_extreme")
+        got = run(up, strong_up, at_pos(.5))  # only the 24h guard fires
+        self.assertEqual((got[alone]["simulated_entry"], got[stacked]["skip_reason"]), (.72, "trend24_with_side"))
+        got = run(up, weak, at_pos(.79))
+        self.assertEqual((got[alone]["simulated_entry"], got[stacked]["simulated_entry"]), (.72, .72))
+        got = run(up, weak)  # 48h range unknown: unknown, never a trade
+        self.assertEqual((got[alone]["skip_reason"], got[alone]["extreme48"]), ("missing_trend", {"missing": "not_synced"}))
+        self.assertEqual(got[stacked]["skip_reason"], "missing_trend")
 
     def test_trailer_and_sniper_points(self):
         # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.

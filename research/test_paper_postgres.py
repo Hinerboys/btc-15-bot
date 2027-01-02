@@ -155,3 +155,53 @@ class PaperPostgresTests(unittest.TestCase):
                     conn.close()
             finally:
                 server.cleanup()
+
+    def test_minutes_sync_seeds_repairs_highs_lows_and_tops_up(self):
+        from research.late import LATE_SINCE, MINUTES_SEED_DAYS, extreme_source, initialize_late, sync_minutes
+        with tempfile.TemporaryDirectory(prefix="paper-pg-") as directory:
+            server = pgserver.get_server(directory, cleanup_mode="stop")
+            try:
+                conn = psycopg2.connect(server.get_uri())
+                try:
+                    initialize(conn)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("CREATE TABLE research.candle_history (ts bigint PRIMARY KEY, payload jsonb)")
+                        seed = int(LATE_SINCE.timestamp()) - MINUTES_SEED_DAYS * 86400
+                        for k in range(3):
+                            cur.execute("INSERT INTO research.candle_history VALUES (%s, %s::jsonb)",
+                                        (seed + 60 * k, '{"close": 100, "high": 101, "low": 99}'))
+                        # A table from the previous release: no high/low columns, one close-only Coinbase row.
+                        cur.execute("""CREATE TABLE research.paper_btc_minutes (ts bigint PRIMARY KEY,
+                                       close double precision NOT NULL, source text NOT NULL)""")
+                        cur.execute("INSERT INTO research.paper_btc_minutes VALUES (%s, 100, 'coinbase')",
+                                    (seed + 600,))
+                        for k in range(3):  # seeded (close only) by the previous release
+                            cur.execute("INSERT INTO research.paper_btc_minutes VALUES (%s, 100, 'candle_history')",
+                                        (seed + 60 * k,))
+                    initialize_late(conn)
+                    calls = []
+
+                    def fetch(start, end):
+                        calls.append((start, end))
+                        return [(ts, 100.0, 102.0, 98.0) for ts in range(start, end + 1, 60) if ts != seed + 660]
+                    now = seed + 1200 + 400 - (seed + 1200) % 900  # quiet, past the candles
+                    sync_minutes(conn, fetch, now=now, max_requests=5)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("SELECT count(*) FROM research.paper_btc_minutes")
+                        self.assertGreater(cur.fetchone()[0], 4)
+                        cur.execute("SELECT count(*) FROM research.paper_btc_minutes WHERE high IS NULL")
+                        self.assertEqual(cur.fetchone()[0], 0)
+                        cur.execute("SELECT high, low, source FROM research.paper_btc_minutes WHERE ts=%s", (seed,))
+                        self.assertEqual(cur.fetchone(), (101.0, 99.0, "candle_history"))
+                        cur.execute("SELECT high, low FROM research.paper_btc_minutes WHERE ts=%s", (seed + 600,))
+                        self.assertEqual(cur.fetchone(), (102.0, 98.0))  # repaired by re-fetch
+                        cur.execute("SELECT high, close FROM research.paper_btc_minutes WHERE ts=%s", (seed + 660,))
+                        self.assertIsNone(cur.fetchone())  # not returned by Coinbase: not invented
+                        cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
+                        self.assertEqual(cur.fetchone()[0], now // 60 * 60 - 120)
+                        self.assertEqual(extreme_source(cur)(seed + 120)["missing"], "insufficient_history")
+                    self.assertEqual(calls[0][0], seed + 600)  # repair first, then top-up
+                finally:
+                    conn.close()
+            finally:
+                server.cleanup()

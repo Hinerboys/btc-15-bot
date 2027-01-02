@@ -62,6 +62,13 @@ LATE_TREND = {"late_sniper_gap20_60s_trend24_guard": ("late_sniper_gap20_60s", 1
 # strike at +60 s (snapshot nearest +60 s within 3 s, as gate_study.py). Unknown side or spot = strike: missing_side60.
 LATE_SIDE60 = {"late_leader_80_90_calm_notside60": "late_leader_80_90_calm"}
 SIDE60_TOLERANCE = 3
+# Approved 2027-01-01 (batch trend study): skip a Sniper buy toward a nearby 48h extreme - position in the 48h range
+# pos = (close - low) / (high - low) over the 2880 1-minute candles ending with the one finished at 1:00 left (1-minute
+# highs/lows; high = low = pos .5 when flat); YES with pos >= .8 or NO with pos <= .2. name -> base arm: standalone on
+# the Sniper, and stacked on the 24h trend guard (skipped if either fires; unknown 24h trend stays unknown).
+LATE_EXTREME = {"late_sniper_gap20_60s_extreme48_guard": "late_sniper_gap20_60s",
+                "late_sniper_gap20_60s_trend24_extreme48_guard": "late_sniper_gap20_60s_trend24_guard"}
+EXTREME_MINUTES, EXTREME_EDGE = 2880, .2
 TREND_MINUTES, TREND_VOL_MINUTES, TREND_VOL_MIN = 1440, 10080, 4320
 MINUTES_SEED_DAYS = 8  # candle_history seed before LATE_SINCE (7-day volatility + margin)
 
@@ -75,6 +82,8 @@ CREATE TABLE IF NOT EXISTS research.paper_late_observations (
 CREATE TABLE IF NOT EXISTS research.paper_btc_minutes (
   ts bigint PRIMARY KEY, close double precision NOT NULL, source text NOT NULL
 );
+ALTER TABLE research.paper_btc_minutes ADD COLUMN IF NOT EXISTS high double precision,
+  ADD COLUMN IF NOT EXISTS low double precision;
 """
 
 LATE_MARKETS_SQL = """
@@ -307,18 +316,72 @@ def trend_source(cur):
     return trend_at
 
 
+def extreme48(candles, at_ts, minutes=EXTREME_MINUTES):
+    """Position in the `minutes` high-low range at the candle finishing at `at_ts`. `candles` maps start ts ->
+    (close, high, low); a missing last minute carries the previous close. None without enough history."""
+    end = at_ts - 60
+    start = end - (minutes - 1) * 60
+    prior = [ts for ts in candles if ts <= end]
+    if not prior or min(candles) > start + 3600:
+        return None
+    close = candles[max(prior)][0]
+    inside = [candles[ts] for ts in candles if start <= ts <= end]
+    high = max([c if h is None else h for c, h, _ in inside] + [close])
+    low = min([c if lo is None else lo for c, _, lo in inside] + [close])
+    pos = (close - low) / (high - low) if high > low else .5
+    return {"at": at_ts, "spot": close, "high": high, "low": low, "pos": pos, "minutes": minutes,
+            "candles": len(inside)}
+
+
+def extreme_arm(base, extreme):
+    """`base` unless it buys toward a nearby 48h extreme (then skipped). Unknown = missing_trend."""
+    out = dict(base)
+    if base.get("simulated_entry") is None:
+        return out
+    if not extreme or extreme.get("missing"):
+        out.update(simulated_entry=None, skip_reason="missing_trend",
+                   extreme48={"missing": (extreme or {}).get("missing", "not_synced")})
+        return out
+    out["extreme48"] = extreme
+    side_pos = extreme["pos"] if base.get("direction") == "yes" else 1 - extreme["pos"]
+    if side_pos >= 1 - EXTREME_EDGE:
+        out.update(simulated_entry=None, skip_reason="toward_48h_extreme")
+    return out
+
+
+def extreme_source(cur):
+    """extreme_at(at_ts) from research.paper_btc_minutes: an extreme48 dict, or {"missing": reason}."""
+    cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
+    synced = cur.fetchone()[0]
+
+    def extreme_at(at_ts):
+        end = at_ts - 60
+        if synced is None or synced < end:
+            return {"missing": "not_synced"}
+        cur.execute("SELECT ts, close, high, low FROM research.paper_btc_minutes WHERE ts BETWEEN %s AND %s",
+                    (end - EXTREME_MINUTES * 60 - 3600, end))
+        rows = cur.fetchall()
+        if any(high is None or low is None for ts, _, high, low in rows if ts > end - EXTREME_MINUTES * 60):
+            return {"missing": "not_synced"}  # highs/lows not repaired yet
+        return extreme48({int(ts): (float(c), float(h), float(lo)) for ts, c, h, lo in rows}, at_ts) \
+            or {"missing": "insufficient_history"}
+    return extreme_at
+
+
 def coinbase_minutes(start_ts, end_ts):
-    """Coinbase 1-minute (start_ts, close) candles from start_ts to end_ts inclusive (at most 300)."""
+    """Coinbase 1-minute (start_ts, close, high, low) candles from start_ts to end_ts inclusive (at most 300)."""
     def iso(ts):
         return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     query = urlencode({"granularity": 60, "start": iso(start_ts), "end": iso(end_ts)})
-    return [(int(row[0]), float(row[4])) for row in paced_json(f"{COINBASE_CANDLES}?{query}")]
+    return [(int(row[0]), float(row[4]), float(row[2]), float(row[1]))
+            for row in paced_json(f"{COINBASE_CANDLES}?{query}")]
 
 
 def sync_minutes(conn, fetch=coinbase_minutes, now=None, max_requests=20):
-    """Keep research.paper_btc_minutes current for the trend guard: seeded once from research.candle_history,
-    then public Coinbase 1-minute candles up to the last finished minute, outside the open blackout, paced.
-    Returns candles added."""
+    """Keep research.paper_btc_minutes current for the trend / 48h-extreme guards: seeded once from
+    research.candle_history, then public Coinbase 1-minute candles up to the last finished minute, outside the open
+    blackout, paced. Rows stored before highs/lows were kept are repaired (candle_history in the database, the rest
+    re-fetched) within the same request budget. Returns candles added or repaired."""
     now_ts = int(now if now is not None else time.time())
     if in_blackout(now_ts):
         return 0
@@ -328,33 +391,61 @@ def sync_minutes(conn, fetch=coinbase_minutes, now=None, max_requests=20):
         last = cur.fetchone()[0]
         if last is None:
             seed = int(LATE_SINCE.timestamp()) - MINUTES_SEED_DAYS * 86400
-            cur.execute("""INSERT INTO research.paper_btc_minutes(ts, close, source)
-                           SELECT ts, (payload->>'close')::float8, 'candle_history' FROM research.candle_history
+            cur.execute("""INSERT INTO research.paper_btc_minutes(ts, close, high, low, source)
+                           SELECT ts, (payload->>'close')::float8, (payload->>'high')::float8,
+                                  (payload->>'low')::float8, 'candle_history' FROM research.candle_history
                            WHERE ts >= %s AND payload ? 'close' ON CONFLICT DO NOTHING""", (seed,))
             added += cur.rowcount
             cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
             last = cur.fetchone()[0] or seed - 60
+        cur.execute("""UPDATE research.paper_btc_minutes b SET high = (h.payload->>'high')::float8,
+                              low = (h.payload->>'low')::float8
+                       FROM research.candle_history h
+                       WHERE b.source = 'candle_history' AND b.high IS NULL AND h.ts = b.ts""")
+        added += cur.rowcount
+    requests = 0
+    while requests < max_requests:  # repair highs/lows of earlier Coinbase rows
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT min(ts) FROM research.paper_btc_minutes WHERE high IS NULL OR low IS NULL")
+            first = cur.fetchone()[0]
+        if first is None:
+            break
+        end = first + 299 * 60
+        try:
+            rows = fetch(first, end)
+        except Exception as exc:  # public endpoint; retried next loop
+            logging.warning("PAPER MINUTES repair unavailable: %s", exc)
+            return added
+        requests += 1
+        with conn, conn.cursor() as cur:
+            cur.executemany("""UPDATE research.paper_btc_minutes SET high=%s, low=%s
+                               WHERE ts=%s AND (high IS NULL OR low IS NULL)""",
+                            [(high, low, ts) for ts, _, high, low in rows if first <= ts <= end])
+            added += max(cur.rowcount, 0)
+            cur.execute("""UPDATE research.paper_btc_minutes SET high=coalesce(high, close), low=coalesce(low, close)
+                           WHERE ts BETWEEN %s AND %s AND (high IS NULL OR low IS NULL)""", (first, end))
     newest = now_ts // 60 * 60 - 120  # the candle starting here finished at least a minute ago
-    for _ in range(max_requests):
+    while requests < max_requests:
         if last >= newest:
             break
         end = min(last + 300 * 60, newest)
         try:
-            rows = [(ts, close) for ts, close in fetch(last + 60, end) if last < ts <= end and close > 0]
+            rows = [row for row in fetch(last + 60, end) if last < row[0] <= end and row[1] > 0]
         except Exception as exc:  # public endpoint; retried next loop
             logging.warning("PAPER MINUTES unavailable: %s", exc)
             break
+        requests += 1
         if not rows:
             break
         with conn, conn.cursor() as cur:
-            cur.executemany("""INSERT INTO research.paper_btc_minutes(ts, close, source) VALUES (%s,%s,'coinbase')
-                               ON CONFLICT DO NOTHING""", rows)
+            cur.executemany("""INSERT INTO research.paper_btc_minutes(ts, close, high, low, source)
+                               VALUES (%s,%s,%s,%s,'coinbase') ON CONFLICT DO NOTHING""", rows)
         added += len(rows)
-        last = max(ts for ts, _ in rows)
+        last = max(row[0] for row in rows)
     return added
 
 
-def late_observation(ticker, opened, closed, snapshots, early=None, trend_at=None):
+def late_observation(ticker, opened, closed, snapshots, early=None, trend_at=None, extreme_at=None):
     rows, strike = parse(snapshots)
     result = {"ticker": ticker, "open_time": opened.isoformat(), "close_time": closed.isoformat(),
               "strike": strike, "late_rows": sum(row[0] > 125 for row in rows), "strategies": {}}
@@ -380,6 +471,12 @@ def late_observation(ticker, opened, closed, snapshots, early=None, trend_at=Non
         has_entry = base_arm.get("simulated_entry") is not None
         trend = trend_at(entry_ts, minutes) if trend_at and has_entry else None
         result["strategies"][name] = trend_arm(base_arm, trend, key)
+    for name, base in LATE_EXTREME.items():
+        base_arm = result["strategies"][base]
+        has_entry = base_arm.get("simulated_entry") is not None
+        entry_ts = int(opened.timestamp()) + MARKET_SECONDS - 60
+        extreme = extreme_at(entry_ts) if extreme_at and has_entry else None
+        result["strategies"][name] = extreme_arm(base_arm, extreme)
     for name, base in LATE_SIDE60.items():
         result["strategies"][name] = side60_arm(result["strategies"][base], side60(rows, strike))
     return result
@@ -461,11 +558,12 @@ def collect_late(conn):
         with conn, conn.cursor() as cur:
             cur.execute(LATE_MARKETS_SQL, (LATE_SINCE, EXPERIMENT))
             markets = cur.fetchall()
-            trend_at = trend_source(cur)
+            trend_at, extreme_at = trend_source(cur), extreme_source(cur)
             for ticker, opened, closed in markets:
                 cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
                 snapshots = cur.fetchall()
-                data = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker), trend_at)
+                data = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker), trend_at,
+                                        extreme_at)
                 cur.execute("""INSERT INTO research.paper_late_observations(experiment,ticker,open_time,payload)
                                VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
                             (EXPERIMENT, ticker, opened, json.dumps(data, allow_nan=False)))
@@ -480,19 +578,19 @@ def add_missing_arms(conn):
 
     Late arms are always evaluated after settlement from stored rows, so adding one later gives the same
     result as recording it at the time. Arms already present are never changed. Returns rows updated."""
-    names = list(LATE_STRATEGIES) + list(LATE_GATED) + list(LATE_TREND) + list(LATE_SIDE60)
+    names = list(LATE_STRATEGIES) + list(LATE_GATED) + list(LATE_TREND) + list(LATE_EXTREME) + list(LATE_SIDE60)
     updated = 0
     with conn, conn.cursor() as cur:
         cur.execute("""SELECT o.ticker, o.open_time, m.close_time, o.payload->'strategies'
                        FROM research.paper_late_observations o JOIN public.markets m ON m.ticker=o.ticker
                        WHERE o.experiment=%s AND NOT (o.payload->'strategies' ?& %s)""", (EXPERIMENT, names))
         rows = cur.fetchall()
-        trend_at = trend_source(cur) if rows else None
+        trend_at, extreme_at = (trend_source(cur), extreme_source(cur)) if rows else (None, None)
         for ticker, opened, closed, present in rows:
             cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
             snapshots = cur.fetchall()
             fresh = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker),
-                                     trend_at)["strategies"]
+                                     trend_at, extreme_at)["strategies"]
             missing = {name: arm for name, arm in fresh.items() if name not in present}
             cur.execute("""UPDATE research.paper_late_observations
                            SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
@@ -518,16 +616,16 @@ def retrend(conn):
                        WHERE o.experiment=%s AND extract(epoch from o.open_time) + %s <= %s
                          AND EXISTS (SELECT 1 FROM jsonb_each(o.payload->'strategies') s
                                      WHERE s.key = ANY(%s) AND s.value->>'skip_reason' = 'missing_trend'
-                                       AND coalesce(s.value->'trend24', s.value->'trend4h')->>'missing'
+                                       AND coalesce(s.value->'trend24', s.value->'trend4h', s.value->'extreme48')->>'missing'
                                            = 'not_synced')""",
-                    (EXPERIMENT, MARKET_SECONDS - 120, synced, list(LATE_TREND)))
+                    (EXPERIMENT, MARKET_SECONDS - 120, synced, list(LATE_TREND) + list(LATE_EXTREME)))
         rows = cur.fetchall()
-        trend_at = trend_source(cur)
+        trend_at, extreme_at = trend_source(cur), extreme_source(cur)
         for ticker, opened, closed, present in rows:
             cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
             fresh = late_observation(ticker, opened, closed, cur.fetchall(), early_payload(cur, ticker),
-                                     trend_at)["strategies"]
-            redo = {name: dict(fresh[name], retrended=True) for name in LATE_TREND
+                                     trend_at, extreme_at)["strategies"]
+            redo = {name: dict(fresh[name], retrended=True) for name in list(LATE_TREND) + list(LATE_EXTREME)
                     if (present.get(name) or {}).get("skip_reason") == "missing_trend"}
             cur.execute("""UPDATE research.paper_late_observations
                            SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)

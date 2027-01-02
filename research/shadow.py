@@ -43,6 +43,9 @@ ARM_SINCE_20270102B = "2027-01-02T00:30:00+00:00"
 ARM_SINCE_20270102C = "2027-01-02T03:45:00+00:00"
 # Late 80 "not the +60 s side", deployed about 20:00 PST Jan 1: counts from the 20:15 PST market.
 ARM_SINCE_20270102D = "2027-01-02T04:15:00+00:00"
+# Sniper 48h-extreme guard (standalone and stacked on the 24h guard), deployed about 20:10 PST Jan 1: counts from the
+# 20:30 PST market.
+ARM_SINCE_20270102E = "2027-01-02T04:30:00+00:00"
 
 # Arm -> frozen label, time the rule was defined (commit time; earlier markets are replay only), and the
 # AUTO_CONTRACTS key that sizes it.
@@ -116,6 +119,15 @@ ARMS = {
         "label": "Sniper candidate (approved 2027-01-01, trend study): |gap| < $20 at 1:00 left, 50-95c, but skip "
                  "when the side agrees with a strong 24h BTC trend (|24h change| > 7-day 1-min vol x sqrt(1440))",
         "since": utc(ARM_SINCE_20270102C), "size": "sniper"},
+    "late_sniper_gap20_60s_extreme48_guard": {
+        "label": "Sniper candidate (approved 2027-01-01, batch trend study): |gap| < $20 at 1:00 left, 50-95c, but "
+                 "skip when buying toward a nearby 48h extreme (YES in the top 20% / NO in the bottom 20% of the 48h "
+                 "1-minute high-low range)",
+        "since": utc(ARM_SINCE_20270102E), "size": "sniper"},
+    "late_sniper_gap20_60s_trend24_extreme48_guard": {
+        "label": "Sniper candidate (approved 2027-01-01): the 24h trend guard plus the 48h-extreme guard - skip when "
+                 "either fires",
+        "since": utc(ARM_SINCE_20270102E), "size": "sniper"},
     "late_sniper_gap20_60s": {
         "label": "Sniper: |gap| < $20 at 1:00 left (+/-6s), 50-95c",
         "since": utc("2026-12-30T01:37:25+00:00"), "size": "sniper"},
@@ -137,6 +149,10 @@ COMPARISONS = {
     "Late 80 Early-gate same side": ("late_leader_80_90_calm", ["late_leader_80_90_calm_earlygate_sameside"]),
     "Sniper Early-gate same side": ("late_sniper_gap20_60s", ["late_sniper_gap20_60s_earlygate_sameside"]),
     "Sniper 24h trend guard": ("late_sniper_gap20_60s", ["late_sniper_gap20_60s_trend24_guard"]),
+    "Sniper 48h-extreme guard": ("late_sniper_gap20_60s", ["late_sniper_gap20_60s_extreme48_guard",
+                                                           "late_sniper_gap20_60s_trend24_extreme48_guard"]),
+    "Sniper 24h guard + 48h-extreme vs 24h guard": ("late_sniper_gap20_60s_trend24_guard",
+                                                    ["late_sniper_gap20_60s_trend24_extreme48_guard"]),
     "Late 80 not the +60s side": ("late_leader_80_90_calm", ["late_leader_80_90_calm_notside60"]),
     "Late 80 4h trend guard": ("late_leader_80_90_calm", ["late_leader_80_90_calm_trend4h_guard"]),
 }
@@ -152,7 +168,8 @@ FAMILIES = {
                   "late_leader_80_90_calm_antispike15_skipmarket", "late_leader_80_90_calm_earlygate_sameside",
                   "late_leader_80_90_calm_notside60", "late_leader_80_90_calm_trend4h_guard",
                   "late_sniper_gap20_60s", "late_sniper_gap20_60s_earlygate_sameside",
-                  "late_sniper_gap20_60s_trend24_guard"],
+                  "late_sniper_gap20_60s_trend24_guard", "late_sniper_gap20_60s_extreme48_guard",
+                  "late_sniper_gap20_60s_trend24_extreme48_guard"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],
 }
 SIZE_KEYS = ("early", "late80", "late70", "sniper")
