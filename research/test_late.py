@@ -1,9 +1,10 @@
+import math
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from research.late import (LATE_SINCE, collect_late, coverage, initialize_late, late_lines,
-                           late_observation, report_late)
+from research.late import (LATE_SINCE, TREND_MINUTES, TREND_VOL_MINUTES, collect_late, coverage, initialize_late,
+                           late_lines, late_observation, report_late, trend24)
 
 OPEN = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
 CLOSE = OPEN + timedelta(minutes=15)
@@ -143,6 +144,63 @@ class LateArmTests(unittest.TestCase):
         # No early observation: the entry is unknown, never counted as a trade.
         self.assertEqual(late_observation("KXBTC15M-LATE", OPEN, CLOSE, rows)["strategies"][gated]["skip_reason"],
                          "missing_gate")
+
+    @staticmethod
+    def minutes(entry_ts, drift):
+        """7 days + 1h of 1-minute closes: +/-0.1% alternating noise, plus `drift` per minute over the last 24h."""
+        end = entry_ts - 60
+        closes, log_price = {}, math.log(50000)
+        for k in range(TREND_VOL_MINUTES + 61):
+            ts = end - (TREND_VOL_MINUTES + 60 - k) * 60
+            log_price += (.001 if k % 2 else -.001) + (drift if ts > end - TREND_MINUTES * 60 else 0)
+            closes[ts] = math.exp(log_price)
+        return closes
+
+    def test_trend24_strength_and_history(self):
+        entry_ts = int(CLOSE.timestamp()) - 60
+        up = trend24(self.minutes(entry_ts, .00004), entry_ts)
+        self.assertTrue(up["up"] and up["strong"])  # ~+5.8% vs one 24h move of ~3.8%
+        self.assertAlmostEqual(up["vol_1m"], .001, delta=.0002)
+        flat = trend24(self.minutes(entry_ts, 0), entry_ts)
+        self.assertFalse(flat["strong"])
+        short = {ts: c for ts, c in self.minutes(entry_ts, 0).items() if ts > entry_ts - 2 * 86400}
+        self.assertIsNone(trend24(short, entry_ts))  # under 3 days of returns
+        # A missing minute carries the previous close forward.
+        gap = self.minutes(entry_ts, .00004)
+        del gap[entry_ts - 60]
+        self.assertEqual(trend24(gap, entry_ts)["spot"], gap[entry_ts - 120])
+
+    def test_sniper_trend_guard_skips_only_with_a_strong_trend(self):
+        guard = "late_sniper_gap20_60s_trend24_guard"
+        up = {0: (50010, .70, .72)}  # Sniper buys YES at 72c
+        down = {0: (49990, .28, .30)}  # Sniper buys NO at 1 - .28 = 72c
+        entry_ts = int(CLOSE.timestamp()) - 60
+        seen = []
+
+        def trend(drift):
+            def at(ts):
+                seen.append(ts)
+                return trend24(self.minutes(entry_ts, drift), ts)
+            return at
+
+        def run(points, at=None):
+            return late_observation("KXBTC15M-LATE", OPEN, CLOSE, snaps(points), None, at)["strategies"]
+        got = run(up, trend(.00004))
+        self.assertEqual(seen, [entry_ts])  # the candle finishing at 1:00 left
+        self.assertEqual(got["late_sniper_gap20_60s"]["simulated_entry"], .72)
+        self.assertEqual((got[guard]["skip_reason"], got[guard]["simulated_entry"]), ("trend24_with_side", None))
+        self.assertEqual(run(down, trend(.00004))[guard]["simulated_entry"], .72)  # against the trend: trade
+        self.assertEqual(run(down, trend(-.00004))[guard]["skip_reason"], "trend24_with_side")
+        self.assertEqual(run(up, trend(0))[guard]["simulated_entry"], .72)  # not strong: trade
+        # Unknown trend (not synced / too little history): unknown, never a trade.
+        got = run(up)
+        self.assertEqual((got[guard]["skip_reason"], got[guard]["trend24"]), ("missing_trend", {"missing": "not_synced"}))
+        got = run(up, lambda ts: {"missing": "insufficient_history"})
+        self.assertEqual(got[guard]["trend24"]["missing"], "insufficient_history")
+        # No Sniper entry: no trend lookup, same skip as the base.
+        seen.clear()
+        got = run({0: (50050, .90, .92)}, trend(.00004))
+        self.assertEqual((seen, got[guard]["skip_reason"]), ([], "gap_too_wide"))
 
     def test_trailer_and_sniper_points(self):
         # 180 s left = 720 s: trailing NO costs 1 - .62 = 38c.

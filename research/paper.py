@@ -957,7 +957,12 @@ def main():
             except Exception as exc:
                 logging.warning("PAPER GATE60 backfill unavailable: %s", exc)
             try:
-                collect_late(conn)  # database reads only: settled markets' stored late snapshots
+                from research.late import sync_minutes
+                sync_minutes(conn)  # Coinbase 1-minute closes for the Sniper 24h-trend guard
+            except Exception as exc:
+                logging.warning("PAPER MINUTES sync unavailable: %s", exc)
+            try:
+                collect_late(conn)  # settled markets' stored late snapshots (+ the minute table)
                 late = late_lines(conn)
             except Exception as exc:  # the open-time arms keep running
                 logging.warning("PAPER LATE unavailable: %s", exc)

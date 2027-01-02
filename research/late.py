@@ -3,14 +3,19 @@
 The live bot stores order-book + spot snapshots about every 5 s through close (CAPTURE_LATE_INTERVAL_S, deployed
 2026-12-29 03:30 UTC). Once a market has settled, each arm is evaluated once from those rows and recorded in
 research.paper_late_observations (the open-time observations stay immutable and untouched). Entry is the ask of the
-chosen side (YES ask, or NO ask = 1 - YES bid); fees are the taker fee, as in the other paper arms.
+chosen side (YES ask, or NO ask = 1 - YES bid); fees are the taker fee, as in the other paper arms. The only request
+is the Sniper 24h-trend guard's public Coinbase 1-minute candles (sync_minutes), paced and outside the open blackout.
 """
 import argparse
 import json
 import logging
+import math
+import time
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
-from research.paper import EXPERIMENT, SKIPF_MOVE_DOLLARS, connect, initialize, report_lines, stored_skip, summarize
+from research.paper import (COINBASE_CANDLES, EXPERIMENT, SKIPF_MOVE_DOLLARS, connect, in_blackout, initialize,
+                            paced_json, report_lines, stored_skip, summarize)
 
 LATE_SINCE = datetime(2026, 12, 29, 3, 30, tzinfo=timezone.utc)
 MARKET_SECONDS = 900
@@ -44,6 +49,14 @@ LATE_GATED = {
     "late_leader_80_90_calm_earlygate_sameside": "late_leader_80_90_calm",
     "late_sniper_gap20_60s_earlygate_sameside": "late_sniper_gap20_60s",
 }
+# Approved 2027-01-01 (trend study): the base arm, but skipped when the side it buys agrees with a strong 24h BTC
+# trend at the entry (1:00 left). Trend as in trend_study.py, from Coinbase 1-minute closes up to the candle that
+# finishes at the entry: change = close / close 24h (1440 min) earlier - 1; vol = sample std of 1-minute log returns
+# over the 7 days (10080 returns) ending there, at least 3 days (4320) present; strong = |change| > vol*sqrt(1440);
+# "with" = YES in an up move (change > 0), NO otherwise. Unknown trend = missing_trend (unknown, not a trade).
+LATE_TREND = {"late_sniper_gap20_60s_trend24_guard": "late_sniper_gap20_60s"}
+TREND_MINUTES, TREND_VOL_MINUTES, TREND_VOL_MIN = 1440, 10080, 4320
+MINUTES_SEED_DAYS = 8  # candle_history seed before LATE_SINCE (7-day volatility + margin)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS research.paper_late_observations (
@@ -51,6 +64,9 @@ CREATE TABLE IF NOT EXISTS research.paper_late_observations (
   ticker text NOT NULL, open_time timestamptz NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   payload jsonb NOT NULL, PRIMARY KEY (experiment, ticker)
+);
+CREATE TABLE IF NOT EXISTS research.paper_btc_minutes (
+  ts bigint PRIMARY KEY, close double precision NOT NULL, source text NOT NULL
 );
 """
 
@@ -224,7 +240,114 @@ def sniper_arm(rows, strike, seconds_left, max_gap, low, high):
     return arm(side, price, None if within(price, low, high) else "out_of_range", detail)
 
 
-def late_observation(ticker, opened, closed, snapshots, early=None):
+def trend24(closes, at_ts):
+    """24h trend at the Coinbase 1-minute candle finishing at `at_ts`. `closes` maps candle start ts -> close
+    (missing minutes carry the previous close forward). None without that candle, the close 24h earlier, or
+    3 days of returns."""
+    end = at_ts - 60
+    start = end - TREND_VOL_MINUTES * 60
+    seed = [ts for ts in closes if ts < start]
+    last = closes[max(seed)] if seed else None
+    series = []
+    for k in range(TREND_VOL_MINUTES + 1):
+        last = closes.get(start + 60 * k, last)
+        series.append(last)
+    now, before = series[-1], series[-1 - TREND_MINUTES]
+    if not now or not before:
+        return None
+    returns = [math.log(b / a) for a, b in zip(series, series[1:]) if a and b]
+    if len(returns) < TREND_VOL_MIN:
+        return None
+    mean = sum(returns) / len(returns)
+    vol = math.sqrt(sum((x - mean) ** 2 for x in returns) / (len(returns) - 1))
+    change = now / before - 1
+    z = abs(change) / (vol * math.sqrt(TREND_MINUTES)) if vol > 0 else None
+    if z is None:
+        return None
+    return {"at": at_ts, "spot": now, "spot_24h": before, "change": change, "move": now - before, "vol_1m": vol,
+            "z": z, "strong": z > 1, "up": change > 0, "returns": len(returns)}
+
+
+def trend_arm(base, trend):
+    """`base` unless its side agrees with a strong 24h trend (then skipped). Unknown trend = missing_trend."""
+    out = dict(base)
+    if base.get("simulated_entry") is None:
+        return out
+    if not trend or trend.get("missing"):
+        out.update(simulated_entry=None, skip_reason="missing_trend",
+                   trend24={"missing": (trend or {}).get("missing", "not_synced")})
+        return out
+    out["trend24"] = trend
+    with_trend = trend["up"] if base.get("direction") == "yes" else not trend["up"]
+    if trend["strong"] and with_trend:
+        out.update(simulated_entry=None, skip_reason="trend24_with_side")
+    return out
+
+
+def trend_source(cur):
+    """trend_at(at_ts) from research.paper_btc_minutes: a trend24 dict, or {"missing": reason}."""
+    cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
+    synced = cur.fetchone()[0]
+
+    def trend_at(at_ts):
+        end = at_ts - 60
+        if synced is None or synced < end:
+            return {"missing": "not_synced"}
+        cur.execute("SELECT ts, close FROM research.paper_btc_minutes WHERE ts BETWEEN %s AND %s",
+                    (end - TREND_VOL_MINUTES * 60 - 3600, end))
+        return trend24({int(ts): float(close) for ts, close in cur.fetchall()}, at_ts) \
+            or {"missing": "insufficient_history"}
+    return trend_at
+
+
+def coinbase_minutes(start_ts, end_ts):
+    """Coinbase 1-minute (start_ts, close) candles from start_ts to end_ts inclusive (at most 300)."""
+    def iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    query = urlencode({"granularity": 60, "start": iso(start_ts), "end": iso(end_ts)})
+    return [(int(row[0]), float(row[4])) for row in paced_json(f"{COINBASE_CANDLES}?{query}")]
+
+
+def sync_minutes(conn, fetch=coinbase_minutes, now=None, max_requests=20):
+    """Keep research.paper_btc_minutes current for the trend guard: seeded once from research.candle_history,
+    then public Coinbase 1-minute candles up to the last finished minute, outside the open blackout, paced.
+    Returns candles added."""
+    now_ts = int(now if now is not None else time.time())
+    if in_blackout(now_ts):
+        return 0
+    added = 0
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
+        last = cur.fetchone()[0]
+        if last is None:
+            seed = int(LATE_SINCE.timestamp()) - MINUTES_SEED_DAYS * 86400
+            cur.execute("""INSERT INTO research.paper_btc_minutes(ts, close, source)
+                           SELECT ts, (payload->>'close')::float8, 'candle_history' FROM research.candle_history
+                           WHERE ts >= %s AND payload ? 'close' ON CONFLICT DO NOTHING""", (seed,))
+            added += cur.rowcount
+            cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
+            last = cur.fetchone()[0] or seed - 60
+    newest = now_ts // 60 * 60 - 120  # the candle starting here finished at least a minute ago
+    for _ in range(max_requests):
+        if last >= newest:
+            break
+        end = min(last + 300 * 60, newest)
+        try:
+            rows = [(ts, close) for ts, close in fetch(last + 60, end) if last < ts <= end and close > 0]
+        except Exception as exc:  # public endpoint; retried next loop
+            logging.warning("PAPER MINUTES unavailable: %s", exc)
+            break
+        if not rows:
+            break
+        with conn, conn.cursor() as cur:
+            cur.executemany("""INSERT INTO research.paper_btc_minutes(ts, close, source) VALUES (%s,%s,'coinbase')
+                               ON CONFLICT DO NOTHING""", rows)
+        added += len(rows)
+        last = max(ts for ts, _ in rows)
+    return added
+
+
+def late_observation(ticker, opened, closed, snapshots, early=None, trend_at=None):
     rows, strike = parse(snapshots)
     result = {"ticker": ticker, "open_time": opened.isoformat(), "close_time": closed.isoformat(),
               "strike": strike, "late_rows": sum(row[0] > 125 for row in rows), "strategies": {}}
@@ -240,6 +363,11 @@ def late_observation(ticker, opened, closed, snapshots, early=None):
     gate = early_gate(early, rows)
     for name, base in LATE_GATED.items():
         result["strategies"][name] = gated_arm(result["strategies"][base], gate)
+    for name, base in LATE_TREND.items():
+        entry_ts = int(opened.timestamp()) + MARKET_SECONDS - 60
+        has_entry = result["strategies"][base].get("simulated_entry") is not None
+        trend = trend_at(entry_ts) if trend_at and has_entry else None
+        result["strategies"][name] = trend_arm(result["strategies"][base], trend)
     return result
 
 
@@ -297,10 +425,11 @@ def collect_late(conn):
         with conn, conn.cursor() as cur:
             cur.execute(LATE_MARKETS_SQL, (LATE_SINCE, EXPERIMENT))
             markets = cur.fetchall()
+            trend_at = trend_source(cur)
             for ticker, opened, closed in markets:
                 cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
                 snapshots = cur.fetchall()
-                data = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker))
+                data = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker), trend_at)
                 cur.execute("""INSERT INTO research.paper_late_observations(experiment,ticker,open_time,payload)
                                VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
                             (EXPERIMENT, ticker, opened, json.dumps(data, allow_nan=False)))
@@ -315,16 +444,19 @@ def add_missing_arms(conn):
 
     Late arms are always evaluated after settlement from stored rows, so adding one later gives the same
     result as recording it at the time. Arms already present are never changed. Returns rows updated."""
-    names = list(LATE_STRATEGIES) + list(LATE_GATED)
+    names = list(LATE_STRATEGIES) + list(LATE_GATED) + list(LATE_TREND)
     updated = 0
     with conn, conn.cursor() as cur:
         cur.execute("""SELECT o.ticker, o.open_time, m.close_time, o.payload->'strategies'
                        FROM research.paper_late_observations o JOIN public.markets m ON m.ticker=o.ticker
                        WHERE o.experiment=%s AND NOT (o.payload->'strategies' ?& %s)""", (EXPERIMENT, names))
-        for ticker, opened, closed, present in cur.fetchall():
+        rows = cur.fetchall()
+        trend_at = trend_source(cur) if rows else None
+        for ticker, opened, closed, present in rows:
             cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
             snapshots = cur.fetchall()
-            fresh = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker))["strategies"]
+            fresh = late_observation(ticker, opened, closed, snapshots, early_payload(cur, ticker),
+                                     trend_at)["strategies"]
             missing = {name: arm for name, arm in fresh.items() if name not in present}
             cur.execute("""UPDATE research.paper_late_observations
                            SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
@@ -333,7 +465,41 @@ def add_missing_arms(conn):
             updated += cur.rowcount
     if updated:
         logging.info("PAPER LATE ARMS ADDED to %s recorded markets", updated)
-    return updated + regate(conn)
+    return updated + regate(conn) + retrend(conn)
+
+
+def retrend(conn):
+    """Re-evaluate trend-guard arms recorded as missing_trend / not_synced once the minute table covers their entry
+    (the worker's candle sync runs behind the recorded markets at first). Nothing else changes. Returns rows."""
+    updated = 0
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT max(ts) FROM research.paper_btc_minutes")
+        synced = cur.fetchone()[0]
+        if synced is None:
+            return 0
+        cur.execute("""SELECT o.ticker, o.open_time, m.close_time, o.payload->'strategies'
+                       FROM research.paper_late_observations o JOIN public.markets m ON m.ticker=o.ticker
+                       WHERE o.experiment=%s AND extract(epoch from o.open_time) + %s <= %s
+                         AND EXISTS (SELECT 1 FROM jsonb_each(o.payload->'strategies') s
+                                     WHERE s.key = ANY(%s) AND s.value->>'skip_reason' = 'missing_trend'
+                                       AND s.value->'trend24'->>'missing' = 'not_synced')""",
+                    (EXPERIMENT, MARKET_SECONDS - 120, synced, list(LATE_TREND)))
+        rows = cur.fetchall()
+        trend_at = trend_source(cur)
+        for ticker, opened, closed, present in rows:
+            cur.execute(LATE_SNAPSHOTS_SQL, (ticker, MARKET_SECONDS))
+            fresh = late_observation(ticker, opened, closed, cur.fetchall(), early_payload(cur, ticker),
+                                     trend_at)["strategies"]
+            redo = {name: dict(fresh[name], retrended=True) for name in LATE_TREND
+                    if (present.get(name) or {}).get("skip_reason") == "missing_trend"}
+            cur.execute("""UPDATE research.paper_late_observations
+                           SET payload = jsonb_set(payload, '{strategies}', (payload->'strategies') || %s::jsonb)
+                           WHERE experiment=%s AND ticker=%s""",
+                        (json.dumps(redo, allow_nan=False), EXPERIMENT, ticker))
+            updated += cur.rowcount
+    if updated:
+        logging.info("PAPER LATE TREND GUARD re-evaluated on %s markets", updated)
+    return updated
 
 
 def regate(conn):

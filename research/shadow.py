@@ -39,6 +39,8 @@ ARM_SINCE_20270102A = "2027-01-02T00:15:00+00:00"
 # Early-gate "same side" Late arms, deployed about 16:20 PST Jan 1: count from the 16:30 PST market (its early
 # observation is the first recorded with gate60).
 ARM_SINCE_20270102B = "2027-01-02T00:30:00+00:00"
+# Sniper 24h-trend guard, deployed about 19:35 PST Jan 1: counts from the 19:45 PST market.
+ARM_SINCE_20270102C = "2027-01-02T03:45:00+00:00"
 
 # Arm -> frozen label, time the rule was defined (commit time; earlier markets are replay only), and the
 # AUTO_CONTRACTS key that sizes it.
@@ -99,6 +101,10 @@ ARMS = {
         "label": "Sniper candidate (approved 2027-01-01): |gap| < $20 at 1:00 left, 50-95c, but skip when the "
                  "Early skip filter fired at +60s for the same side",
         "since": utc(ARM_SINCE_20270102B), "size": "sniper"},
+    "late_sniper_gap20_60s_trend24_guard": {
+        "label": "Sniper candidate (approved 2027-01-01, trend study): |gap| < $20 at 1:00 left, 50-95c, but skip "
+                 "when the side agrees with a strong 24h BTC trend (|24h change| > 7-day 1-min vol x sqrt(1440))",
+        "since": utc(ARM_SINCE_20270102C), "size": "sniper"},
     "late_sniper_gap20_60s": {
         "label": "Sniper: |gap| < $20 at 1:00 left (+/-6s), 50-95c",
         "since": utc("2026-12-30T01:37:25+00:00"), "size": "sniper"},
@@ -119,6 +125,7 @@ COMPARISONS = {
     "Sniper": (None, ["late_sniper_gap20_60s"]),
     "Late 80 Early-gate same side": ("late_leader_80_90_calm", ["late_leader_80_90_calm_earlygate_sameside"]),
     "Sniper Early-gate same side": ("late_sniper_gap20_60s", ["late_sniper_gap20_60s_earlygate_sameside"]),
+    "Sniper 24h trend guard": ("late_sniper_gap20_60s", ["late_sniper_gap20_60s_trend24_guard"]),
 }
 UNKNOWN_REASONS = ("missing", "data_unavailable", "backfill_skip_unavailable", "quote_precedes_signal")
 MIN_ENTRIES, MIN_DAYS = 100, 14  # prospective evidence before human review; never applied automatically
@@ -130,7 +137,8 @@ FAMILIES = {
               "early_frozen_20261231_cap69_lock75", "early_frozen_20261231_cap69_marks45to120"],
     "late_main": ["late_leader_80_90_calm", "late_leader_80_90_early_calm", "late_leader_80_90_calm_antispike15",
                   "late_leader_80_90_calm_antispike15_skipmarket", "late_leader_80_90_calm_earlygate_sameside",
-                  "late_sniper_gap20_60s", "late_sniper_gap20_60s_earlygate_sameside"],
+                  "late_sniper_gap20_60s", "late_sniper_gap20_60s_earlygate_sameside",
+                  "late_sniper_gap20_60s_trend24_guard"],
     "late70": ["late_leader_70_80_last90", "late_leader_70_80_early_calm"],
 }
 SIZE_KEYS = ("early", "late80", "late70", "sniper")
