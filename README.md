@@ -110,6 +110,7 @@ The contract-size settings accept either a fixed count or a percentage of availa
 | `BTC_LATE_MODE` | None | `off` | Not yet deployed | `off` does nothing; `shadow` records only; `on` may enter. |
 | `BTC_LATE_PRICE_BUFFER_CENTS` | None | `0` | Not set | Add 0–10 whole cents to the late taker limit, capped by the rule's maximum. |
 | `BTC_LATE_ANTISPIKE_CENTS` | None | `0` (off) | Not set | Late 80 only, 0–50 cents. Skip a qualifying snapshot when the leader's price rose by at least this much over the prior 60 seconds (`late_antispike`); later snapshots can still trade. No snapshot near 60 s back: trade. |
+| `BTC_LATE_ANTISPIKE_SCOPE` | None | `snapshot` | Not set | What a Late 80 spike skips: `snapshot` skips only that snapshot and keeps watching; `market` takes no more Late 80 entries in that market (`late_antispike_market`). Sniper, Late 70 and Early are unaffected. |
 | `BTC_LATE_CONTRACTS` | None | `10` | `100` (supplied startup log) | Shared fallback size for enabled late rules. The balance check may reduce each order. |
 | `BTC_LATE_CONTRACTS_SNIPER` | None | `BTC_LATE_CONTRACTS` | Not set | Sniper size, as a whole count or cash percentage. |
 | `BTC_LATE_CONTRACTS_80` | None | `BTC_LATE_CONTRACTS` | Not yet deployed | Requested size for the 80–90¢ calm rule. |

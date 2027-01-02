@@ -469,7 +469,7 @@ def startup():
                      late.contracts_80 if late.leader.enabled else "off",
                      late.contracts_70 if late.leader70.enabled else "off",
                      late.contracts_sniper if late.sniper.enabled else "off", late.price_buffer_cents,
-                     late.antispike_cents or "off")
+                     "%s (%s)" % (late.antispike_cents, late.antispike_scope) if late.antispike_cents else "off")
             LOG.debug("trade late rules | %s", " | ".join("%s=%s" % kv for kv in late.describe().items()))
         if rules is not None:
             LOG.info("trade safety | Early size=%s | kill switch=%s | daily loss limit=%s | deploy loss limit=%s",

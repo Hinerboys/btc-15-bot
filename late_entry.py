@@ -51,6 +51,7 @@ class Settings:
     sniper_gap: Decimal
     leader_require_calm: bool = True
     antispike_cents: int = 0
+    antispike_scope: str = "snapshot"
 
     @property
     def leader70(self):
@@ -79,6 +80,7 @@ class Settings:
             "BTC_LATE_LEADER_RANGE_MIN_SPOTS": self.range_spots,
             "BTC_LATE_LEADER_RANGE_MAX_START_GAP_S": self.range_gap,
             "BTC_LATE_ANTISPIKE_CENTS": self.antispike_cents or "off",
+            "BTC_LATE_ANTISPIKE_SCOPE": self.antispike_scope,
             "BTC_LATE_SNIPER_ENABLED": "on" if self.sniper.enabled else "off",
             "BTC_LATE_SNIPER_TARGET_S_TO_CLOSE": self.sniper_target,
             "BTC_LATE_SNIPER_TOLERANCE_S": self.sniper_tolerance,
@@ -114,6 +116,9 @@ class Settings:
             high = number(name + "_MAX_PRICE_CENTS", high, low, 99)
             return Rule(enabled(name, "1"), low, high)
 
+        scope = raw("ANTISPIKE_SCOPE", "snapshot")
+        if scope not in ("snapshot", "market"):
+            raise ValueError("BTC_LATE_ANTISPIKE_SCOPE must be snapshot or market")
         mode = raw("MODE", "off")
         if mode not in ("off", "shadow", "on"):
             raise ValueError("BTC_LATE_MODE must be off, shadow, or on")
@@ -138,7 +143,7 @@ class Settings:
                    rule("SNIPER", 50, 95), target,
                    number("SNIPER_TOLERANCE_S", 6, 0, min(target, 900 - target)),
                    number("SNIPER_MAX_STRIKE_GAP_USD", 20, Decimal("0.0001"), 1000000, Decimal),
-                   antispike_cents=number("ANTISPIKE_CENTS", 0, 0, 50))
+                   antispike_cents=number("ANTISPIKE_CENTS", 0, 0, 50), antispike_scope=scope)
 
 
 def _describe_size(size):
@@ -215,9 +220,11 @@ class Evaluator:
                          "no snapshot %d+/-%ds earlier | allowed", name, at, direction, ask,
                          ANTISPIKE_LOOKBACK_S, ANTISPIKE_TOLERANCE_S)
             elif rise * 100 >= limit:
-                LOG.info("late antispike | rule=%s | at=%ss | side=%s | ask=%s | reason=late_antispike | "
-                         "rise_cents=%s | limit_cents=%d | skipped", name, at, direction, ask,
-                         _cents(rise), limit)
+                market = self.settings.antispike_scope == "market"
+                LOG.info("late antispike | rule=%s | at=%ss | side=%s | ask=%s | reason=%s | "
+                         "rise_cents=%s | limit_cents=%d | %s", name, at, direction, ask,
+                         "late_antispike_market" if market else "late_antispike", _cents(rise), limit,
+                         "market skipped" if market else "skipped")
         return rise is not None and rise * 100 >= limit
 
     def _leader_in_window(self, now, name, rule, start_s, end_s, *, calm, antispike=0):
@@ -234,6 +241,9 @@ class Evaluator:
                 if not _in_band(ask, rule):
                     continue
                 if antispike and self._antispike_blocks(name, at, direction, ask, antispike):
+                    if s.antispike_scope == "market":
+                        # the first spike ends this rule for the market; advance() never evaluates it again
+                        return Verdict(name, "late_antispike_market", row, direction, ask, self.strike)
                     spiked = True
                     continue
                 if not calm:

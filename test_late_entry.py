@@ -224,3 +224,55 @@ def test_antispike_applies_to_late80_only():
 def test_antispike_setting_range(value):
     with pytest.raises(ValueError, match="BTC_LATE_ANTISPIKE_CENTS must be between 0 and 50"):
         late.Settings.from_env({"BTC_LATE_ANTISPIKE_CENTS": value})
+
+
+def spiky_market(scope):
+    """Like live KXBTC15M-27JAN011330-30 (10:25 AM PST Jan 1): spikes at 600/605/610 s, then an 80c snapshot at 615 s
+    whose minute-earlier price was also 80c."""
+    extra = {} if scope is None else {"BTC_LATE_ANTISPIKE_SCOPE": scope}
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", BTC_LATE_ANTISPIKE_CENTS="15", **extra)
+    for t in range(420, 600, 5):
+        assert ev.observe(snapshot(t, ask="0.65" if t < 555 else "0.80")) == []
+    spikes = [ev.observe(snapshot(t, ask=ask)) for t, ask in ((600, "0.87"), (605, "0.84"), (610, "0.83"))]
+    return ev, spikes, ev.observe(snapshot(615, ask="0.80"))
+
+
+def test_antispike_market_scope_takes_no_late80_entry_after_the_first_spike(caplog):
+    caplog.set_level(logging.INFO)
+    ev, spikes, later = spiky_market("market")
+    [[v], [], []] = spikes
+    assert (v.rule, v.reason, v.ask, v.row["seconds_from_open"]) == ("leader", "late_antispike_market", D("0.87"), 600)
+    assert later == [] and ev.advance(900) == []            # the 80c snapshot at 615 s never buys
+    assert caplog.text.count("reason=late_antispike_market | rise_cents=22 | limit_cents=15 | market skipped") == 1
+
+
+def test_antispike_snapshot_scope_is_the_default_and_keeps_watching():
+    for scope in (None, "snapshot"):
+        ev, spikes, later = spiky_market(scope)
+        assert spikes == [[], [], []]
+        assert [(v.reason, v.ask, v.row["seconds_from_open"]) for v in later] == [("trigger", D("0.80"), 615)]
+    assert late.Settings.from_env({}).antispike_scope == "snapshot"
+
+
+def test_antispike_market_scope_without_a_spike_trades_as_before():
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", BTC_LATE_ANTISPIKE_CENTS="15", BTC_LATE_ANTISPIKE_SCOPE="market")
+    calm_history(ev)
+    assert [v.reason for v in ev.observe(snapshot(600))] == ["trigger"]
+
+
+def test_antispike_market_scope_leaves_sniper_and_late70_alone():
+    env = dict(BTC_LATE_ANTISPIKE_CENTS="1", BTC_LATE_ANTISPIKE_SCOPE="market", BTC_LATE_CONTRACTS_70="2")
+    ev = evaluator(BTC_LATE_SNIPER_ENABLED="off", **env)
+    for t in range(700, 810, 5):
+        ev.observe(snapshot(t, ask="0.50"))
+    assert [(v.rule, v.reason) for v in ev.observe(snapshot(810, ask="0.75"))] == [("leader70", "trigger")]
+    sniper = evaluator(BTC_LATE_LEADER_ENABLED="off", **env)
+    for t in range(780, 840, 5):
+        sniper.observe(snapshot(t, ask="0.50"))
+    assert [(v.rule, v.reason) for v in sniper.observe(snapshot(840, ask="0.85"))] == [("sniper", "trigger")]
+
+
+def test_antispike_scope_setting():
+    assert late.Settings.from_env({"BTC_LATE_ANTISPIKE_SCOPE": "Market"}).antispike_scope == "market"
+    with pytest.raises(ValueError, match="BTC_LATE_ANTISPIKE_SCOPE must be snapshot or market"):
+        late.Settings.from_env({"BTC_LATE_ANTISPIKE_SCOPE": "ticker"})
